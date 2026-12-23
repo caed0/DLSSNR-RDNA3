@@ -1,3 +1,18 @@
+// CC_SMALL_FP8_OPTIMIZED / CC_SILVER_AARDWOLD_OPTIMIZED: NR_FIXP, the window's probability matrix is one fixed
+// 64x64 e4m3 table a layer ([query][key], 16384 bytes after the bias; written by the host for fixed-attention.txt's
+// pipelines) read as the PV product's B fragments - no QK^T, no softmax, the Q/K projections dead. NR_VOMERGE: with one
+// head, P (V Wo) = (P V) Wo whatever P is, so the V and output projections are one matrix (in the V rows of qkv.bin,
+// fitted at install with the weights); the f32 context is added to the residual instead of the output projection.
+// With NR_FIXP or with the layer's own softmax (CC_SILVER_AARDWOLD_OPTIMIZED's decoder layers).
+//
+// gfx11 note: the table lives in wgt_e4m3, which on this part holds each e4m3 code as the f16 of the same value
+// (e4m3_emul.glsl). One element per code, so the shader's offsets are the same expressions the FP8 parts use.
+#ifndef NR_VOMERGE
+#define NR_VOMERGE 0
+#endif
+#if NR_VOMERGE && (NR_HWAVES || NR_CONTEXT_LDS || NR_HEADS != 1)
+#error "NR_VOMERGE: one-wave one-head C=32 bodies only"
+#endif
 // The per-item body of fswin_t.comp, moved here unchanged so that the
 // persistent kernels can instantiate it once per live-tile mask (NR_EDGE_BODIES).
 // Everything it declares is local to one instantiation. NR_LIVE (set by the
@@ -356,6 +371,17 @@
             const uint qb = qix + (uint(nrhw_h * 2) + hh) * 16u;
             float lo_[8], hi_[8];
             for (int j = 0; j < 8; ++j) { lo_[j] = v_[j]; hi_[j] = v_[8 + j]; }
+#if NR_SWI4_ROT == 8
+            // H8 on each 8-channel block, unnormalised (+-1), in RDNA4's butterfly order (fswin_body.glsl there): the
+            // int4 weights carry the rotation and its 1/sqrt(8), the quantisers the other 1/sqrt(8). Written out (ACO
+            // keeps the loop form rolled and indexed arrays become select chains).
+#define NR_BF_(v, a, c) { const float t_ = v[a]; v[a] = t_ + v[c]; v[c] = t_ - v[c]; }
+#define NR_H8_(v) NR_BF_(v, 0, 1) NR_BF_(v, 2, 3) NR_BF_(v, 4, 5) NR_BF_(v, 6, 7) NR_BF_(v, 0, 2) NR_BF_(v, 1, 3) \
+    NR_BF_(v, 4, 6) NR_BF_(v, 5, 7) NR_BF_(v, 0, 4) NR_BF_(v, 1, 5) NR_BF_(v, 2, 6) NR_BF_(v, 3, 7)
+            NR_H8_(lo_) NR_H8_(hi_)
+#undef NR_H8_
+#undef NR_BF_
+#endif
             const uvec2 w2 = uvec2(nr_s4pack(lo_, qb), nr_s4pack(hi_, qb + 8u));
             const uint a4 = NR_LXB_ NR_SWI4_X4 + uint(m) * uint(NR_C * 2) + uint(nrhw_h / 2) * 128u + lane * 4u + uint(nrhw_h % 2) * 2u;
             lds_y4[a4] = w2.x; lds_y4[a4 + 1u] = w2.y;
@@ -1442,6 +1468,9 @@
         const int hh = nrhw_h;
 #else
     NR_OPB cq[NR_MF][NR_CF];
+#if NR_VOMERGE
+    NR_ACCF nr_ctxf[NR_MF][NR_CF];
+#endif
     for (int hh = 0; hh < NR_HEADS; ++hh) {
 #endif
 #if NR_K_REGS
@@ -2435,6 +2464,24 @@
 #endif
         }
 #endif
+#if defined(NR_FIXP) && NR_FIXP   // the fixed probabilities replace P
+#if NR_HWAVES
+#error "NR_FIXP: one-wave C=32 bodies only"
+#endif
+        // [query][key] e4m3 after the bias, read as the PV product's B fragments: no QK^T, no softmax, no Q/K.
+        for (int m = 0; m < NR_MF; ++m) for (int j = 0; j < NR_JF; ++j) {
+            NR_LOAD_B(pb[m][j], wgt_e4m3, pc.b_off * 4u + 16384u + (tok0 + uint(m) * 16u) * 64u + uint(j) * 16u, 64u);
+#if NR_KV_LDS_SWAP
+            // The upper lane half computes V^T's odd rows, which lds_v holds with their keys pair-swapped (to agree with
+            // the softmax's register-built P^T, NR_OPPUT): the table's P^T, read from memory in plain key order, takes
+            // the same swap there, or those rows multiply each key's value by its neighbour's probability.
+            if (nr_hi)
+                for (int c = 0; c < 16; c += 2) {
+                    const NR_E4M3 t = pb[m][j][c]; pb[m][j][c] = pb[m][j][c + 1]; pb[m][j][c + 1] = t;
+                }
+#endif
+        }
+#endif
 #if !(NR_HWAVES && NR_EXP_NOHI_HEAD)
         // ctx^T = V^T . P^T; this head's output occupies channel fragments
         // [hh*NR_DF, (hh+1)*NR_DF) of the concatenated C rows.
@@ -2457,6 +2504,11 @@
                 if (NR_ACC_F16 > 0 && (j + 1) % NR_ACC_F16 == 0)
                     for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
             }
+#if NR_VOMERGE
+            // The V and output projections are one matrix: this f32 context is the layer's output and joins the
+            // residual in stage 6 instead of going through the quantiser and pc.op_off.
+            for (int m = 0; m < NR_MF; ++m) nr_ctxf[m][hh * NR_DF + e] = a[m];
+#endif
             for (int m = 0; m < NR_MF; ++m) NR_MGA(m) {
 #if NR_CONTEXT_LDS || NR_HWAVES
                 NR_STAGE_FRAG out_context;
@@ -2697,6 +2749,10 @@
             a[m][c]=nr_round_f16(wgt_f32[pc.ars_off+uint(n)*16u+NR_ROW(c)]*NR_Y(m,n,c));
 #endif
 #endif
+#if NR_VOMERGE
+        // V and the output projection are one matrix: the f32 context is the projection's answer, already added.
+        for (int m = 0; m < NR_MF; ++m) a[m] = a[m] + nr_ctxf[m][n];
+#else
         for (int k = 0; k < NR_CF; ++k) {
 #if NR_HWAVES
             NR_FRAG_B cqk[NR_MF];
@@ -2719,6 +2775,7 @@
             if (NR_ACC_F16 > 0 && (k + 1) % NR_ACC_F16 == 0)
                 for (int m = 0; m < NR_MF; ++m) NR_RND(a[m])
         }
+#endif
 #endif
         // Again element-wise: `ars` is per accumulator row and `y` has been in
         // registers since stage 2. The block's output leaves ColumnMajor,

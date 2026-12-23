@@ -1,3 +1,4 @@
+#include "nr_path_u8.hpp"
 #include "nr_runtime.hpp"
 #include "nr_gpu_completion.hpp"
 #include "nr_native_plan.hpp"
@@ -10,11 +11,10 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <exception>
 #include <mutex>
 #include "nr_ini_network.hpp"
-#if NR_INT4
-#include "nr_ini_int4.hpp"
-#endif
+#include "nr_ini_int4.hpp"   // [CC_SILVER_AARDWOLD_OPTIMIZED] / [CC_SMALL_FP8_OPTIMIZED] Layers
 #ifdef _WIN32
 extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*, char*, unsigned long);
 #endif
@@ -182,7 +182,8 @@ Transfer transfer_mode(VkFormat format) {
         case VK_FORMAT_R32G32B32A32_SFLOAT: return Transfer::Identical;
         // Only an *_SRGB frame needs the private UNORM image: a UNORM frame's own
         // blit is the same UNORM <-> float conversion, without the two copies.
-        case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: return Transfer::Encoded;
+        case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+            return Transfer::Encoded;
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM:
         case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
@@ -229,6 +230,7 @@ VkFormat encoded_format(VkFormat format) {
     switch(format) {
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
         case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         default: return format;
     }
 }
@@ -245,9 +247,9 @@ constexpr float kTemporalReject = 0.50f;
 // the model's own f16 weight <post block>.layer0.blend_scale (the post kernel's
 // +104 pointer; the DLL looks it up next to the layer's weights). Both models
 // are pinned by their SHA-256, so these are constants: 310.8.0 block70 0x39EB,
-// the 310.9 small model's block30 0x3A23. TemporalConfig::history_strength scales it.
+// CC_SMALL_FP8's (310.9) block30 0x3A23. TemporalConfig::history_strength scales it.
 constexpr float kPostBlendScale = 0.73974609375f;
-constexpr float kPostBlendScaleSmall = 0.76708984375f;
+constexpr float kPostBlendScaleSmallFp8 = 0.76708984375f;
 // The pre block's push, PushFSwin + PushPreImage (nr_graph.cpp).
 constexpr uint32_t kPrePushBytes = sizeof(PushFSwin) + sizeof(PushPreImage);
 constexpr uint32_t kPreSeedAt = sizeof(PushFSwin) + offsetof(PushPreImage, seed);
@@ -297,11 +299,30 @@ struct Temporal {
     // model extent) when the package has the *hp variants; else an empty image.
     nrvk::Context::Image hpass{};
     bool hp{};
-    // (research NR_HIST16=1): the one-pass history images in RGBA16F.
+    // The one-pass history images in RGBA16F, as NVIDIA's DLL keeps its own (dlssnr_prev_output, RGBA16F): half the
+    // bytes (4K: 2 x 66 MB instead of 2 x 133). [Network] History Precision = 32 (live, Runtime::set_history_f16) or
+    // NR_HIST16=0 keeps RGBA32F. h16_ok: the folder has the RGBA16F post (and its grade twin where the RGBA32F one
+    // has one); then both posts are built - post_pp the RGBA32F history's, post16_pp the RGBA16F one's, the same sets -
+    // and a switch is new history images and the sets pointing at them (Impl::switch_history), no build.
     bool h16{};
+    bool h16_ok{}, h16_want{true};
+    nrvk::Kernel post16_pp[2], post16_grade_pp[2];
+    // the grade twins in closed form (*_grade_accel.spv, [Network] Style Grade Acceleration): Impl::accel_of
+    nrvk::Kernel post16_grade_accel_pp[2];
     bool pingpong{};
     uint32_t hcur{};
-    nrvk::Context::Image& hist(uint32_t i) { return i ? history_b : history; }
+    // the history images rotate among the features (NR passes, layers) instead of one bound pair with every
+    // feature's own image copied in and out at each change (4K RGBA16F: two 66 MB copies per change, 3 passes ~1.3 ms
+    // a frame). A feature reads the image that holds its last frame (hread) and its post writes a free one (hwrite),
+    // which becomes the feature's; the one it read is free again. One feature: hist(0) / hist(1) in turn, as before.
+    // N features: N + 1 images (extra = the third and later), sets for each (read, write) pair made when first used.
+    std::vector<nrvk::Context::Image> extra;
+    struct Var { nrvk::Kernel pre, post, post_grade, post16, post16_grade, post_grade_accel, post16_grade_accel; };
+    std::map<std::pair<uint32_t, uint32_t>, Var> vars;
+    uint32_t hread{}, hwrite{1};
+    bool hfresh{};   // hread starts from zeros this recording (a feature without history yet)
+    uint32_t hist_count() const { return 2u + uint32_t(extra.size()); }
+    nrvk::Context::Image& hist(uint32_t i) { return i == 0 ? history : i == 1 ? history_b : extra[i - 2u]; }
     // Where the engine's depth is put, so the consumer has one descriptor
     // whether a game supplies depth or not. Allocated always and left cleared
     // when it is not; the shader is told which by the parameter buffer rather
@@ -309,11 +330,16 @@ struct Temporal {
     // depth.
     nrvk::Context::Image depth{};
     nrvk::Buffer params;
+    // The pre block's own copy of `params` (binding 6 of the temporal pre): the same bytes but the gate, which is
+    // Controls::pre_history's - the post reads `params`, its gate closed at history strength 0. No shader tells the two
+    // blocks' gates apart; they read the same term from two buffers.
+    nrvk::Buffer pre_params;
     nrvk::Kernel luma_kernel[2][kTemporalLevels];
     nrvk::Kernel flow_kernel[2][kTemporalLevels];
     nrvk::Kernel pre, post;
     // post / post_pp with the Style grade (temporal_post_*_grade.spv), when the folder has them.
     nrvk::Kernel post_grade, post_grade_pp[2];
+    nrvk::Kernel post_grade_accel, post_grade_accel_pp[2];
     const nrvk::Kernel* original_pre{};
     const nrvk::Kernel* original_post{};
     float history_strength{1.0f};
@@ -338,26 +364,184 @@ struct Temporal {
         if (pre.device) pre.destroy();
         if (post.device) post.destroy();
         if (post_grade.device) post_grade.destroy();
+        if (post_grade_accel.device) post_grade_accel.destroy();
         for (unsigned c = 0; c < 2; ++c) {
             if (pre_pp[c].device) pre_pp[c].destroy();
             if (post_pp[c].device) post_pp[c].destroy();
             if (post_grade_pp[c].device) post_grade_pp[c].destroy();
+            if (post16_pp[c].device) post16_pp[c].destroy();
+            if (post16_grade_pp[c].device) post16_grade_pp[c].destroy();
+            if (post_grade_accel_pp[c].device) post_grade_accel_pp[c].destroy();
+            if (post16_grade_accel_pp[c].device) post16_grade_accel_pp[c].destroy();
         }
         if (history_b.handle) ctx.destroy(history_b);
+        for (auto& v : vars)
+            for (nrvk::Kernel* k : {&v.second.pre, &v.second.post, &v.second.post_grade, &v.second.post16,
+                                    &v.second.post16_grade, &v.second.post_grade_accel, &v.second.post16_grade_accel})
+                if (k->device) k->destroy();
+        vars.clear();
+        for (auto& e : extra) { e.sampler = VK_NULL_HANDLE; ctx.destroy(e); }   // (the sampler is history's)
+        extra.clear();
         if (hpass.handle) ctx.destroy(hpass);
         // flow0_sampled aliases flow[0]; only its sampler is ours to free.
         if (motion_sampler) vkDestroySampler(ctx.device, motion_sampler, nullptr);
         if (motion_point_sampler) vkDestroySampler(ctx.device, motion_point_sampler, nullptr);
         ctx.destroy(history);
         ctx.destroy(params);
+        ctx.destroy(pre_params);
     }
 };
 
 struct Runtime::Impl {
-    NetworkModel network = NetworkModel::Original;
+    uint64_t abandoned_seen = 0;   // nr::gpu::split_runs_abandoned as this runtime last saw it (record_all)
+    NetworkModel network = NetworkModel::SilverAardwold;
     float post_blend_scale = kPostBlendScale;   // this network's blend_scale
     NrSession session;
     nrvk::Kernel alpha, mask_pre, mask_resolve;
+    // The input copy (tex_in) and the answer image (surf0) when a frame first needs them (--lazy-images): until then
+    // 1x1 stand-ins fill the descriptors. A frame sampled in place needs no input copy and one whose answer is stored
+    // in place no answer image - most game frames (4K RGBA16F: 2 x 66 MB). NVIDIA's DLL makes its colour snapshot
+    // on demand as well. The kernels' sets from before go to retired_pools (a recording in flight may hold them), the
+    // stand-ins to retired_images; both with the runtime.
+    std::vector<VkDescriptorPool> retired_pools;
+    std::vector<nrvk::Context::Image> retired_images;
+    // The noise table (NrSession::noise_buf) once frames keep seed 0: consecutive recordings whose pre block ran
+    // seed 0 (the first after a reset is every feature's, so it takes two), and the table then made at the start
+    // of the next recording - before its in-place sets, which bind t.pre_buffers. The stand-in to retired_buffers.
+    uint32_t seed0_run{};
+    bool want_noise{};
+    std::vector<nrvk::Buffer> retired_buffers;
+    void make_noise(VkCommandBuffer cmd) {
+        auto& s = session;
+        want_noise = false;
+        if (s.noise_real || s.noise_jobs.empty() || !s.noise_fill.device) return;
+        const nrvk::Buffer stand = s.noise_buf;
+        nrvk::Buffer made = s.ctx.buffer(s.noise_bytes());
+        s.noise_fill.retarget_buffer(stand.handle, made.handle, retired_pools);
+        s.noise_buf = made;
+        // after whatever the queue ran before reads binding 5 again, the fill, then its barrier (fill_noise)
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                             nullptr, 0, nullptr);
+        s.fill_noise(cmd);
+        for (auto& kv : s.kern) kv.second.retarget_buffer(stand.handle, made.handle, retired_pools);
+        auto& t = temporal;
+        nrvk::Kernel* ks[] = {&mask_pre, &t.pre, &t.pre_pp[0], &t.pre_pp[1]};
+        for (nrvk::Kernel* k : ks) k->retarget_buffer(stand.handle, made.handle, retired_pools);
+        for (VkBuffer& b : t.pre_buffers) if (b == stand.handle) b = made.handle;
+        retired_buffers.push_back(stand);
+        s.noise_real = true;
+        nr::logf("[nr] noise table made (%.1f MB): frames keep the network's seed 0", double(s.noise_bytes()) / 1e6);
+    }
+    void materialize(VkCommandBuffer cmd, bool want_tex_in, bool want_surf0) {
+        auto& s = session;
+        if (!(want_tex_in && !s.tex_in_real) && !(want_surf0 && !s.surf0_real)) return;
+        const bool defer = s.ctx.defer_transitions;
+        s.ctx.defer_transitions = true;   // inside a recording: the first transitions are recorded below, into cmd
+        auto rebind = [&](nrvk::Context::Image& im, nrvk::Context::Image made) {
+            const nrvk::Context::Image stand = im;
+            im = made;
+            for (auto& kv : s.kern) kv.second.retarget(stand, im, retired_pools);
+            auto& t = temporal;
+            nrvk::Kernel* ks[] = {&alpha, &mask_pre, &mask_resolve, &post_grade, &t.pre, &t.post, &t.post_grade,
+                                  &t.pre_pp[0], &t.pre_pp[1], &t.post_pp[0], &t.post_pp[1],
+                                  &t.post_grade_pp[0], &t.post_grade_pp[1], &t.post16_pp[0], &t.post16_pp[1],
+                                  &t.post16_grade_pp[0], &t.post16_grade_pp[1], &post_grade_accel, &t.post_grade_accel,
+                                  &t.post_grade_accel_pp[0], &t.post_grade_accel_pp[1], &t.post16_grade_accel_pp[0],
+                                  &t.post16_grade_accel_pp[1]};
+            for (nrvk::Kernel* k : ks) k->retarget(stand, im, retired_pools);
+            for (auto& row : t.luma_kernel) for (auto& k : row) k.retarget(stand, im, retired_pools);
+            retired_images.push_back(stand);
+        };
+        try {
+            if (want_tex_in && !s.tex_in_real) {
+                rebind(s.tex_in, s.real_tex_in());
+                s.tex_in_real = true;
+                nr::logf("[nr] input copy made (%ux%u): a frame not sampled in place", s.tex_in.w, s.tex_in.h);
+            }
+            if (want_surf0 && !s.surf0_real) {
+                rebind(s.surf0, s.real_surf0());
+                s.surf0_real = true;
+                nr::logf("[nr] answer image made (%ux%u): an answer not stored in place", s.surf0.w, s.surf0.h);
+            }
+        } catch (...) { s.ctx.defer_transitions = defer; throw; }
+        s.ctx.defer_transitions = defer;
+        if (!s.ctx.pending.empty()) {
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                                 0, nullptr, uint32_t(s.ctx.pending.size()), s.ctx.pending.data());
+            s.ctx.pending.clear();
+        }
+    }
+    // [Network] History Precision changed (Runtime::set_history_f16): history images in the other format, cleared,
+    // every temporal kernel's set pointing at them (the sampled read of hist(c) in the [c] kernels, the storage write
+    // of hist(c) in the post's [c ^ 1] ones), the old images retired. Each feature's own image goes too and every
+    // history starts afresh (latch off): a switch is a cut, as a network switch is.
+    bool switch_history(VkCommandBuffer cmd) {
+        auto& t = temporal;
+        auto& s = session;
+        if (!t.enabled || !t.pingpong || t.hp || !t.h16_ok || t.h16 == t.h16_want) return false;
+        drop_rotation();   // the images beyond the pair and their sets go; every feature starts afresh below
+        const VkFormat fmt = t.h16_want ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
+        nrvk::Context::Image old[2] = {t.history, t.history_b}, made[2];
+        const bool defer = s.ctx.defer_transitions;
+        s.ctx.defer_transitions = true;   // inside a recording: the first transitions go into cmd
+        try {
+            for (unsigned c = 0; c < 2; ++c) {
+                made[c] = s.ctx.image(old[c].w, old[c].h, fmt, true);
+                vkDestroySampler(s.ctx.device, made[c].sampler, nullptr);
+                made[c].sampler = old[c].sampler;   // the LINEAR sampler the history is read with, now the new image's
+                s.ctx.transition(made[c], VK_IMAGE_LAYOUT_GENERAL);
+            }
+        } catch (...) { s.ctx.defer_transitions = defer; throw; }
+        s.ctx.defer_transitions = defer;
+        if (!s.ctx.pending.empty()) {
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                                 0, nullptr, uint32_t(s.ctx.pending.size()), s.ctx.pending.data());
+            s.ctx.pending.clear();
+        }
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (unsigned c = 0; c < 2; ++c)
+            vkCmdClearColorImage(cmd, made[c].handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                           VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr,
+                             0, nullptr);
+        auto store = [](nrvk::Context::Image im) { im.sampler = VK_NULL_HANDLE; return im; };
+        for (unsigned c = 0; c < 2; ++c) {
+            nrvk::Kernel* reads[] = {&t.pre_pp[c], &t.post_pp[c], &t.post_grade_pp[c], &t.post16_pp[c],
+                                     &t.post16_grade_pp[c], &t.post_grade_accel_pp[c], &t.post16_grade_accel_pp[c]};
+            for (nrvk::Kernel* k : reads) k->retarget(old[c], made[c], retired_pools);
+            nrvk::Kernel* writes[] = {&t.post_pp[c ^ 1u], &t.post_grade_pp[c ^ 1u], &t.post16_pp[c ^ 1u],
+                                      &t.post16_grade_pp[c ^ 1u], &t.post_grade_accel_pp[c ^ 1u],
+                                      &t.post16_grade_accel_pp[c ^ 1u]};
+            for (nrvk::Kernel* k : writes) k->retarget(store(old[c]), store(made[c]), retired_pools);
+        }
+        t.history = made[0];
+        t.history_b = made[1];
+        t.hist_store[0] = store(made[0]);
+        t.hist_store[1] = store(made[1]);
+        for (unsigned c = 0; c < 2; ++c) {
+            old[c].sampler = VK_NULL_HANDLE;   // the new image's now
+            retiring.emplace_back(old[c], recordings + kRetireAfter, gpu_uses);
+        }
+        for (auto& f : features) {
+            if (f.second.history.handle) retiring.emplace_back(f.second.history, recordings + kRetireAfter, gpu_uses);
+            f.second.history = {};
+            f.second.cleared = false;
+            f.second.latch = false;
+        }
+        t.latch = false;
+        t.h16 = t.h16_want;
+        nr::logf("[nr] history images %s ([Network] History Precision %s): the history starts afresh",
+                 t.h16 ? "RGBA16F" : "RGBA32F", t.h16 ? "16" : "32");
+        return true;
+    }
     // Tag history with its input domain, per feature. A global counter would reset alternating layers that use
     // different encodings even when neither layer's settings changed.
     struct InputDomain {
@@ -382,24 +566,6 @@ struct Runtime::Impl {
     // (the native plan's padded one) and Model Resolution.
     std::vector<std::string> share_arguments;
     uint32_t work_w{}, work_h{};
-    // ---- temporal reuse (RuntimeConfig::reuse, Controls::reuse_every) -----------------------------------
-    //
-    // After a network frame: `reuse_edit` = answer - what the network was shown (RGBA16F, model extent).
-    // On a frame that skips the network: the motion since then is accumulated in `reuse_acc` (RG32F at the
-    // motion field's extent, uv units, two images because composition reads the previous one at other
-    // pixels), and the answer is rebuilt from this frame's own `tex_in` and the warped edit. One state
-    // per runtime: it belongs to the first feature that used it, others run the network as usual.
-    bool reuse{};
-    nrvk::Context::Image reuse_edit{}, reuse_acc[2]{};
-    nrvk::Kernel reuse_store, reuse_motion[2], reuse_warp[2], reuse_stat, reuse_stat_acc[2];
-    nrvk::Buffer reuse_stat_buffer{};   // host visible: the previous frames' mean motion, pixels of the model extent
-    uint64_t reuse_gate_trips{}, reuse_skipped{}, reuse_ran{};
-    double reuse_motion_sum{}; uint64_t reuse_motion_samples{}; float reuse_motion_peak{};
-    bool reuse_have{};              // an edit is stored
-    uint32_t reuse_since{};         // frames that skipped the network since it ran
-    uint32_t reuse_acc_cur{};       // which accumulator holds the latest accumulation
-    uint64_t reuse_feature{};       // the feature that owns the stored edit
-    bool reuse_owned{};
     // The post block restores the frame's alpha (and the 8-bit rounding) in its
     // own store, so the alpha pass is skipped: native compose, one pass, no
     // Model Resolution - there the answer is the post block's output as it is.
@@ -483,21 +649,185 @@ struct Runtime::Impl {
         bool cleared{};
         InputDomain input{};   // the encoding its history was made under
         uint32_t seed{};       // Temporal::seed
+        int slot{-1};          // the history image holding its last frame (Temporal::hist), -1 none yet
     };
     std::map<uint64_t, FeatureState> features;
-    FeatureState make_feature() {
-        FeatureState made{};
+    std::shared_ptr<FeatureOwners> owners;   // the session's registry (TemporalConfig::owners)
+    // A feature's own history image is made when it first has to leave the bound history (another feature binds
+    // over it) - never while it is the only one, which is every single-layer caller: there it would only hold the
+    // zeros its first frame starts from (4K: a whole RGBA16F image). A feature without one has never been
+    // swapped out, so binding it means starting from zeros (record_all clears the bound history).
+    FeatureState make_feature() { return FeatureState{}; }
+    void ensure_history(FeatureState& f) {
+        if (f.history.handle) return;
         const auto& h = temporal.history;
-        try {
-            made.history = session.ctx.image(h.w, h.h, h.format, true, false);
-
-        } catch (...) {
-            if (made.history.handle) session.ctx.destroy(made.history);
-            throw;
-        }
-        return made;
+        f.history = session.ctx.image(h.w, h.h, h.format, true, false);
+        f.cleared = false;   // still UNDEFINED: record_all brings it to GENERAL before its first copy
     }
     uint64_t bound_feature{};
+    // Frame reuse: each feature's last recording's history slots (read, written); the history weight hook
+    std::map<uint64_t, std::pair<uint32_t, uint32_t>> slot_pairs;
+    Runtime::HistoryWeightHook weight_hook;
+    // History rotation (Temporal::extra): on for the one-pass ping-pong history (the product's), off for the
+    // research NR_HPASS path, which keeps the copies.
+    bool rotation() const { return temporal.pingpong && !temporal.hp; }
+    bool slot_taken(uint32_t i, const FeatureState* except) const {
+        for (const auto& f : features) if (&f.second != except && f.second.slot == int(i)) return true;
+        return false;
+    }
+    // A free image other than `not_this`, preferring `want`; made (UNDEFINED -> GENERAL in cmd) when none is free.
+    uint32_t free_slot(VkCommandBuffer cmd, const FeatureState* fs, uint32_t want, uint32_t not_this) {
+        auto& t = temporal;
+        if (want < t.hist_count() && want != not_this && !slot_taken(want, fs)) return want;
+        for (uint32_t i = 0; i < t.hist_count(); ++i)
+            if (i != not_this && !slot_taken(i, fs)) return i;
+        nrvk::Context::Image im = session.ctx.image(t.history.w, t.history.h, t.history.format, true, false);
+        vkDestroySampler(session.ctx.device, im.sampler, nullptr);
+        im.sampler = t.history.sampler;   // LINEAR, history's (borrowed)
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = im.handle; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &b);
+        im.layout = VK_IMAGE_LAYOUT_GENERAL;
+        t.extra.push_back(im);
+        return t.hist_count() - 1u;
+    }
+    // This recording's history pair for feature `fs` (null: the unnamed caller, hist(hcur) / hist(hcur ^ 1)).
+    void select_history(VkCommandBuffer cmd, FeatureState* fs) {
+        auto& t = temporal;
+        if (!rotation() || !fs) { t.hread = t.hcur; t.hwrite = t.hcur ^ 1u; t.hfresh = false; return; }
+        t.hfresh = fs->slot < 0;
+        // a feature without history takes hist(hcur) when it is free, as the bound history it used to clear
+        t.hread = t.hfresh ? free_slot(cmd, fs, t.hcur, ~0u) : uint32_t(fs->slot);
+        t.hwrite = free_slot(cmd, fs, t.hread < 2u ? t.hread ^ 1u : ~0u, t.hread);
+        if (!(t.hread < 2u && t.hwrite == (t.hread ^ 1u))) variant(t.hread, t.hwrite);
+    }
+    // pre_pp / post_pp for a pair other than (0, 1) and (1, 0): copies of pre_pp[0] / post*_pp[0] with the history
+    // read (hist(0)) and write (hist_store[1]) bindings pointing at hist(r) / hist(w).
+    static void clone_kernel(const nrvk::Kernel& base, nrvk::Kernel& out,
+                             const std::vector<std::pair<VkImageView, nrvk::Context::Image>>& changes) {
+        out = base;
+        out.pool = VK_NULL_HANDLE; out.set = VK_NULL_HANDLE;
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = 1; dpi.poolSizeCount = uint32_t(base.pool_sizes.size()); dpi.pPoolSizes = base.pool_sizes.data();
+        NRVK_CHECK(vkCreateDescriptorPool(base.device, &dpi, nullptr, &out.pool));
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = out.pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &base.dsl;
+        NRVK_CHECK(vkAllocateDescriptorSets(base.device, &dai, &out.set));
+        std::vector<VkCopyDescriptorSet> copies(base.binding_ids.size());
+        for (size_t b = 0; b < base.binding_ids.size(); ++b) {
+            copies[b] = {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
+            copies[b].srcSet = base.set; copies[b].srcBinding = base.binding_ids[b];
+            copies[b].dstSet = out.set; copies[b].dstBinding = base.binding_ids[b];
+            copies[b].descriptorCount = 1;
+        }
+        vkUpdateDescriptorSets(base.device, 0, nullptr, uint32_t(copies.size()), copies.data());
+        std::vector<VkDescriptorImageInfo> infos(base.image_views.size());
+        std::vector<VkWriteDescriptorSet> w;
+        for (uint32_t i = 0; i < uint32_t(base.image_views.size()); ++i)
+            for (const auto& ch : changes)
+                if (base.image_views[i] == ch.first) {
+                    infos[i] = {ch.second.sampler, ch.second.view, VK_IMAGE_LAYOUT_GENERAL};
+                    out.image_views[i] = ch.second.view;
+                    VkWriteDescriptorSet x{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                    x.dstSet = out.set; x.dstBinding = base.buffer_bindings + i; x.descriptorCount = 1;
+                    x.descriptorType = ch.second.sampler ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                                         : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                    x.pImageInfo = &infos[i];
+                    w.push_back(x);
+                    break;
+                }
+        vkUpdateDescriptorSets(base.device, uint32_t(w.size()), w.data(), 0, nullptr);
+    }
+    Temporal::Var& variant(uint32_t r, uint32_t w) {
+        auto& t = temporal;
+        auto it = t.vars.find({r, w});
+        if (it != t.vars.end()) return it->second;
+        Temporal::Var& v = t.vars[{r, w}];
+        nrvk::Context::Image rd = t.hist(r), wr = t.hist(w);
+        wr.sampler = VK_NULL_HANDLE;   // the storage view the post writes
+        const VkImageView read0 = t.hist(0).view, write1 = t.hist(1).view;
+        const std::vector<std::pair<VkImageView, nrvk::Context::Image>> pre_ch{{read0, rd}};
+        clone_kernel(t.pre_pp[0], v.pre, pre_ch);
+        // post_pp[0]: hist(0) sampled (read), hist(1) storage (write) - matched by view and kind
+        const auto post = [&](const nrvk::Kernel& base, nrvk::Kernel& out) {
+            if (!base.device) return;
+            clone_kernel(base, out, {{read0, rd}});
+            // the write binding: the storage descriptor showing hist(1)'s view (after the read was moved, a read of
+            // hist(1) - r == 1 - shows hist(1)'s view too: only the storage one is the write)
+            std::vector<VkDescriptorImageInfo> one(1, VkDescriptorImageInfo{VK_NULL_HANDLE, wr.view, VK_IMAGE_LAYOUT_GENERAL});
+            for (uint32_t i = 0; i < uint32_t(base.image_views.size()); ++i) {
+                if (base.image_views[i] != write1) continue;
+                VkWriteDescriptorSet x{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                x.dstSet = out.set; x.dstBinding = base.buffer_bindings + i; x.descriptorCount = 1;
+                x.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; x.pImageInfo = one.data();
+                vkUpdateDescriptorSets(base.device, 1, &x, 0, nullptr);
+                out.image_views[i] = wr.view;
+            }
+        };
+        post(t.post_pp[0], v.post);
+        post(t.post_grade_pp[0], v.post_grade);
+        post(t.post16_pp[0], v.post16);
+        post(t.post16_grade_pp[0], v.post16_grade);
+        post(t.post_grade_accel_pp[0], v.post_grade_accel);
+        post(t.post16_grade_accel_pp[0], v.post16_grade_accel);
+        return v;
+    }
+    const nrvk::Kernel& pre_for(uint32_t r, uint32_t w) {
+        auto& t = temporal;
+        return r < 2u && (!rotation() || w == (r ^ 1u)) ? t.pre_pp[r] : variant(r, w).pre;
+    }
+    nrvk::Kernel& post_for(uint32_t r, uint32_t w, bool h16) {
+        auto& t = temporal;
+        if (r < 2u && (!rotation() || w == (r ^ 1u))) return h16 ? t.post16_pp[r] : t.post_pp[r];
+        Temporal::Var& v = variant(r, w);
+        return h16 ? v.post16 : v.post;
+    }
+    // The grade twin of a post kernel post_for returned (null: none).
+    nrvk::Kernel* grade_of(const nrvk::Kernel* k) {
+        auto& t = temporal;
+        for (unsigned c = 0; c < 2; ++c) {
+            if (k == &t.post_pp[c]) return &t.post_grade_pp[c];
+            if (k == &t.post16_pp[c]) return &t.post16_grade_pp[c];
+        }
+        for (auto& v : t.vars) {
+            if (k == &v.second.post) return &v.second.post_grade;
+            if (k == &v.second.post16) return &v.second.post16_grade;
+        }
+        return nullptr;
+    }
+    // The closed-form twin of a grade kernel ([Network] Style Grade Acceleration), when it was built; else g itself.
+    const nrvk::Kernel* accel_of(const nrvk::Kernel* g) {
+        auto& t = temporal;
+        const nrvk::Kernel* a = nullptr;
+        if (g == &post_grade) a = &post_grade_accel;
+        else if (g == &t.post_grade) a = &t.post_grade_accel;
+        for (unsigned c = 0; c < 2 && !a; ++c) {
+            if (g == &t.post_grade_pp[c]) a = &t.post_grade_accel_pp[c];
+            if (g == &t.post16_grade_pp[c]) a = &t.post16_grade_accel_pp[c];
+        }
+        for (auto& v : t.vars) {
+            if (a) break;
+            if (g == &v.second.post_grade) a = &v.second.post_grade_accel;
+            if (g == &v.second.post16_grade) a = &v.second.post16_grade_accel;
+        }
+        return a && a->device ? a : g;
+    }
+    // The history images and sets beyond the pair, all at once (a precision switch).
+    void drop_rotation() {
+        auto& t = temporal;
+        for (auto& v : t.vars)
+            for (nrvk::Kernel* k : {&v.second.pre, &v.second.post, &v.second.post_grade, &v.second.post16,
+                                    &v.second.post16_grade, &v.second.post_grade_accel, &v.second.post16_grade_accel})
+                if (k->pool) { retired_pools.push_back(k->pool); k->pool = VK_NULL_HANDLE; k->set = VK_NULL_HANDLE; k->shared.reset(); }
+        t.vars.clear();
+        for (auto& e : t.extra) { e.sampler = VK_NULL_HANDLE; retiring.emplace_back(e, recordings + kRetireAfter, gpu_uses); }
+        t.extra.clear();
+        for (auto& f : features) f.second.slot = -1;
+    }
     // Released features, and the recording count at which their images may be
     // destroyed. Never a wait: the render thread that releases a feature must
     // not block on the GPU, and OptiScaler has already parked the feature for 32
@@ -523,6 +853,13 @@ struct Runtime::Impl {
     bool style_grade{};
     // [Network] Style Grade (Runtime::set_style_grade): false = the post block without the grade, as 0.0.6 ran it
     bool style_grade_on{true};
+    // The grade in closed form (g_fswinimagepost32_grade_accel.spv and the temporal *_grade_accel twins, built when the
+    // folder has them: style_grade_accel); [Network] Style Grade Acceleration (Runtime::set_style_grade_acceleration):
+    // true (default) dispatches them for Natural / Cinematic, false the table form (*_grade.spv) as before.
+    nrvk::Kernel post_grade_accel;
+    bool style_grade_accel{};
+    bool style_grade_accel_on{true};
+    int grade_form_said{};   // the grade's form last said in the log (1 step by step, 2 closed form)
     nrvk::Context::Image encoded;
     // An 8-bit frame: the answer is rounded as frame_image.py does before the
     // format-converting blit (alpha pass or the post block's store).
@@ -532,9 +869,13 @@ struct Runtime::Impl {
     // for *_SRGB) and a plain copy fills it; see the graph's --tex-in-format.
     bool direct_in{};
 #if NR_INT4
-    bool int4_mixed{};   // the int4 mixed network (Runtime::int4_mixed)
+    bool int4{};   // CC_SILVER_AARDWOLD_OPTIMIZED's int4 layers (Runtime::int4)
 #endif
-    bool experimental{};   // CC_SMALL_FP8_EXPERIMENTAL (Runtime::experimental)
+    int layers{};  // an optimized network's level (Runtime::layers)
+    bool small_fp8_optimized{};   // CC_SMALL_FP8_OPTIMIZED (Runtime::experimental)
+    bool small_fp8_performance{};   // it at Performance or Ultra Performance (CC_SMALL_FP8_OPTIMIZED-performance/)
+    bool small_fp8_ultra{};   // it at Ultra Performance (Runtime::layers: kLayersUltra; CC_SMALL_FP8_OPTIMIZED-ultra/)
+    bool silver_aardwold_optimized{};   // CC_SILVER_AARDWOLD_OPTIMIZED (Runtime::optimized)
     // The post block stores into an image in the frame's (UNORM) format and the
     // write-back is a copy; see the graph's --out0-format.
     bool direct_out{};
@@ -648,8 +989,8 @@ struct Runtime::Impl {
     // Any of colour (with its depth) and motion may be null: that one is our
     // own image, bound as in the sets made at creation.
     const DirectSrc* direct_source(VkImage colour, VkFormat format, VkImage depth, VkImage motion,
-                                   VkFormat mformat, uint32_t c, bool store = false, VkImage target = VK_NULL_HANDLE,
-                                   bool plain = false) {
+                                   VkFormat mformat, uint32_t c, uint32_t cw, bool store = false,
+                                   VkImage target = VK_NULL_HANDLE, bool plain = false) {
         if (!colour && !motion) return nullptr;
         auto& s = session; auto& t = temporal;
         const VkDevice dev = s.ctx.device;
@@ -701,23 +1042,26 @@ struct Runtime::Impl {
                 // (nr_graph.cpp), the caller's colour for tex_in.
                 const VkBuffer a = s.act.handle, w = s.wgt.handle;
                 nrvk::Context::Image surf1 = s.surf1;
-                d.pre[0] = kernel_set(dev, d.pool, *plain_pre, {a, a, w, w, w, a}, {&cim});
+                d.pre[0] = kernel_set(dev, d.pool, *plain_pre, {a, a, w, w, w, s.noise_buf.handle}, {&cim});
                 d.post[0] = kernel_set(dev, d.pool, *plain_post, {a, a, w, w, w}, {&surf0, &surf1, &cim});
                 ok = d.pre[0] && d.post[0];
             } else {
             // One pass: this parity's ping-pong pre and post. More (no ping-pong, `c` 0): the pre and post
             // every pass runs, the model's write going to surf1 as in their own sets.
-            const nrvk::Kernel& pre_k = t.pingpong ? t.pre_pp[c] : t.pre;
-            const nrvk::Kernel& post_k = t.pingpong ? t.post_pp[c] : t.post;
+            // this recording's history pair (c read, cw written; Temporal::hread / hwrite), its sets in [0]
+            const nrvk::Kernel& pre_k = t.pingpong ? pre_for(c, cw) : t.pre;
+            const nrvk::Kernel& post_k = t.pingpong ? post_for(c, cw, false) : t.post;
             nrvk::Context::Image surf1 = s.surf1;
-            nrvk::Context::Image* written = t.pingpong ? &t.hist_store[c ^ 1u] : &surf1;
-            d.pre[c] = t.hp ? kernel_set(dev, d.pool, pre_k, t.pre_buffers, {&cim, &mim, &t.hist(c), &dim, &t.hpass})
+            nrvk::Context::Image hw = t.pingpong ? t.hist(cw) : surf1;
+            hw.sampler = t.pingpong ? VK_NULL_HANDLE : hw.sampler;
+            nrvk::Context::Image* written = t.pingpong ? &hw : &surf1;
+            d.pre[0] = t.hp ? kernel_set(dev, d.pool, pre_k, t.pre_buffers, {&cim, &mim, &t.hist(c), &dim, &t.hpass})
                             : kernel_set(dev, d.pool, pre_k, t.pre_buffers, {&cim, &mim, &t.hist(c), &dim});
-            d.post[c] = t.hp ? kernel_set(dev, d.pool, post_k, t.post_buffers,
+            d.post[0] = t.hp ? kernel_set(dev, d.pool, post_k, t.post_buffers,
                                           {&surf0, written, &cim, &mim, &t.hist(c), &t.hpass})
                              : kernel_set(dev, d.pool, post_k, t.post_buffers,
                                           {&surf0, written, &cim, &mim, &t.hist(c)});
-            ok = d.pre[c] && d.post[c];
+            ok = d.pre[0] && d.post[0];
             }
         }
         if (!ok) {
@@ -954,6 +1298,7 @@ struct Runtime::Impl {
         for (auto& r : retiring) if (r.first.handle) session.ctx.destroy(r.first);
         if (mask_pre.device) mask_pre.destroy();
         if (post_grade.device) post_grade.destroy();
+        if (post_grade_accel.device) post_grade_accel.destroy();
         if (mask_resolve.device) mask_resolve.destroy();
         if (timing) { vkDestroyQueryPool(s.ctx.device, timing, nullptr); timing = VK_NULL_HANDLE; }
         if (check.buf.handle) s.ctx.destroy(check.buf);
@@ -967,6 +1312,11 @@ struct Runtime::Impl {
         s.ctx.destroy(mask_rect);
         if (s.runner.ctx) s.runner.destroy();
         for (auto& entry : s.kern) if (entry.second.device) entry.second.destroy();
+        for (VkDescriptorPool p : retired_pools) vkDestroyDescriptorPool(s.ctx.device, p, nullptr);
+        for (auto& im : retired_images) s.ctx.destroy(im);
+        if (s.noise_fill.device) s.noise_fill.destroy();
+        for (auto& b : retired_buffers) s.ctx.destroy(b);
+        s.ctx.destroy(s.noise_buf);
         s.ctx.destroy(s.tex_in); s.ctx.destroy(s.surf0); s.ctx.destroy(s.surf1);
         s.ctx.destroy(encoded);
         // The arenas go with the last runtime that uses them (NrSession::arenas, the resize path).
@@ -1057,7 +1407,8 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     const VkFormat unorm = encoded_format(config.colour_format);
     impl_->transfer = transfer;
     impl_->round_u8 = config.colour_format == VK_FORMAT_R8G8B8A8_UNORM || config.colour_format == VK_FORMAT_R8G8B8A8_SRGB ||
-                      config.colour_format == VK_FORMAT_B8G8R8A8_UNORM || config.colour_format == VK_FORMAT_B8G8R8A8_SRGB;
+                      config.colour_format == VK_FORMAT_B8G8R8A8_UNORM || config.colour_format == VK_FORMAT_B8G8R8A8_SRGB ||
+                      config.colour_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 || config.colour_format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
     impl_->colour_format = config.colour_format;
     const auto root = std::filesystem::canonical(config.root);
     // An installed copy keeps everything it loads in dlssnr-amd/ beside the DLL:
@@ -1071,15 +1422,15 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     const uint32_t mw = config.width, mh = config.height;
     impl_->mw = mw; impl_->mh = mh;
     // The model: the caller's choice over DLSSNR_MODEL over dlssnr-amd.ini [Network] Model; none of them: the
-    // small model. Its weights (dlssnr-small.bin, made by install.sh from the 310.9 DLL) are only in an installed
-    // tree; missing: the original model, and the log says why.
-    NetworkModel network = NetworkModel::Small;
-    bool experimental = false;
-    const std::filesystem::path xroot = data / "experimental";
+    // CC_SMALL_FP8. Its weights (CC_SMALL_FP8.bin, made by install.sh from the 310.9 DLL) are only in an installed
+    // tree; missing: CC_SILVER_AARDWOLD, and the log says why.
+    NetworkModel network = NetworkModel::SmallFp8;
+    bool small_fp8_optimized = false, silver_aardwold_optimized = false;
+    const std::filesystem::path xroot = data / "CC_SMALL_FP8_OPTIMIZED", oroot = data / "CC_SILVER_AARDWOLD_OPTIMIZED";
     {
         std::string env;
 #ifdef _WIN32
-        { char b[16] = {}; const unsigned long n = GetEnvironmentVariableA("DLSSNR_MODEL", b, sizeof b); if (n && n < sizeof b) env = b; }
+        { char b[64] = {}; const unsigned long n = GetEnvironmentVariableA("DLSSNR_MODEL", b, sizeof b); if (n && n < sizeof b) env = b; }
 #endif
         if (env.empty()) if (const char* e = std::getenv("DLSSNR_MODEL")) env = e;
         const int ev = env.empty() ? -1 : nr::network_value(env);
@@ -1087,41 +1438,61 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         const int iv = config.network >= 0 || ev >= 0 ? -1 : nr::ini_network((data.parent_path() / "dlssnr-amd.ini").string());
         const char* from = config.network >= 0 ? "caller" : ev >= 0 ? "DLSSNR_MODEL" : iv >= 0 ? "dlssnr-amd.ini" : "default";
         const int v = config.network >= 0 ? config.network : ev >= 0 ? ev : iv;
-        if (v == 0) network = NetworkModel::Original;
+        if (v == 0) network = NetworkModel::SilverAardwold;
         std::error_code ec;
-        // CC_SMALL_FP8_EXPERIMENTAL: the small model with its own weights (dlssnr-small-experimental.bin, made by
-        // install.sh from the small model) and shaders (experimental/shaders); anything missing: the small model.
+        // CC_SMALL_FP8_OPTIMIZED: CC_SMALL_FP8 with its own weights (CC_SMALL_FP8_OPTIMIZED.bin, made by install.sh
+        // from CC_SMALL_FP8.bin) and shaders (CC_SMALL_FP8_OPTIMIZED/shaders: Quality; Performance below); anything
+        // missing: CC_SMALL_FP8.
         if (v == 2) {
             const char* missing = !installed ? "not an installed tree"
                 : !std::filesystem::is_regular_file(xroot / "shaders" / "fixed-attention.txt", ec) ||
-                          !std::filesystem::is_directory(xroot / "shaders" / "temporal", ec) ? "dlssnr-amd/experimental/ is incomplete"
-                : !std::filesystem::is_regular_file(data / "dlssnr-small-experimental.bin", ec)
-                          ? "dlssnr-amd/dlssnr-small-experimental.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)"
+                          !std::filesystem::is_directory(xroot / "shaders" / "temporal", ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/ is incomplete"
+                : !std::filesystem::is_regular_file(data / "CC_SMALL_FP8_OPTIMIZED.bin", ec)
+                          ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)"
                 : nullptr;
             if (missing) {
-                nr::logf("[nr] CC_SMALL_FP8_EXPERIMENTAL (%s) but %s: CC_SMALL_FP8", from, missing);
+                nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (%s) but %s: CC_SMALL_FP8", from, missing);
                 impl_->network_note = missing;
             } else {
-                experimental = true;
+                small_fp8_optimized = true;
             }
         }
-        const char* missing = network != NetworkModel::Small || experimental ? nullptr
+        // CC_SILVER_AARDWOLD_OPTIMIZED: CC_SILVER_AARDWOLD with its own weights (CC_SILVER_AARDWOLD_OPTIMIZED.bin, made by
+        // install.sh from CC_SILVER_AARDWOLD.bin) and shaders (CC_SILVER_AARDWOLD_OPTIMIZED/shaders; with its int4 layers its
+        // level's folder, below); anything missing: CC_SILVER_AARDWOLD as it is.
+        if (v == 3) {
+            network = NetworkModel::SilverAardwold;
+            const char* missing = !installed ? "not an installed tree"
+                : !std::filesystem::is_regular_file(oroot / "shaders" / "fixed-attention.txt", ec) ||
+                          !std::filesystem::is_directory(oroot / "shaders" / "temporal", ec) ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/ is incomplete"
+                : !std::filesystem::is_regular_file(data / "CC_SILVER_AARDWOLD_OPTIMIZED.bin", ec)
+                          ? "dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED.bin is missing (run install.sh again)"
+                : nullptr;
+            if (missing) {
+                nr::logf("[nr] CC_SILVER_AARDWOLD_OPTIMIZED (%s) but %s: CC_SILVER_AARDWOLD", from, missing);
+                impl_->network_note = missing;
+            } else {
+                silver_aardwold_optimized = true;
+            }
+        }
+        const char* missing = network != NetworkModel::SmallFp8 || small_fp8_optimized ? nullptr
             : !installed ? "not an installed tree"
-            : !std::filesystem::is_regular_file(data / "dlssnr-small.bin", ec) ? "dlssnr-amd/dlssnr-small.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)"
+            : !std::filesystem::is_regular_file(data / "CC_SMALL_FP8.bin", ec) ? "dlssnr-amd/CC_SMALL_FP8.bin is missing (install.sh --dll with the 310.9 nvngx_dlssnr.dll)"
             : nullptr;
         if (missing) {
-            nr::logf("[nr] small model (%s) but %s: original model", from, missing);
+            nr::logf("[nr] CC_SMALL_FP8 (%s) but %s: CC_SILVER_AARDWOLD", from, missing);
             impl_->network_note = missing;
-            network = NetworkModel::Original;
+            network = NetworkModel::SilverAardwold;
         } else {
-            nr::logf("[nr] %s model (%s)", network == NetworkModel::Small ? experimental ? "small experimental" : "small"
-                                                                         : "original", from);
+            nr::logf("[nr] network %s (%s)", network == NetworkModel::SmallFp8 ? small_fp8_optimized ? "CC_SMALL_FP8_OPTIMIZED" : "CC_SMALL_FP8"
+                                       : silver_aardwold_optimized ? "CC_SILVER_AARDWOLD_OPTIMIZED" : "CC_SILVER_AARDWOLD", from);
         }
-        if (network != NetworkModel::Small) experimental = false;
+        if (network != NetworkModel::SmallFp8) small_fp8_optimized = false;
     }
     impl_->network = network;
-    impl_->experimental = experimental;
-    impl_->post_blend_scale = network == NetworkModel::Small ? kPostBlendScaleSmall : kPostBlendScale;
+    impl_->small_fp8_optimized = small_fp8_optimized;
+    impl_->silver_aardwold_optimized = silver_aardwold_optimized;
+    impl_->post_blend_scale = network == NetworkModel::SmallFp8 ? kPostBlendScaleSmallFp8 : kPostBlendScale;
     // [Network] Motion Without Depth = 1, the default: the pre block reads each pixel's own motion vector, as NVIDIA's
     // DLLs (310.8, 310.9) do - their host never binds the depth, so the kernel's nearest-of-five depth pick never runs
     // there (measured on an RTX 5090); it is also the closer and steadier one at moving edges (edge band vs NVIDIA,
@@ -1133,6 +1504,14 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         impl_->motion_without_depth = !(v == "0" || v == "false" || v == "off" || v == "no");
         if (!impl_->motion_without_depth)
             nr::logf("[nr] motion vectors read where the depth picks (dlssnr-amd.ini [Network] Motion Without Depth = 0)");
+    }
+    // [Network] History Precision: 16 (the default) the history images RGBA16F, 32 RGBA32F (live afterwards:
+    // Runtime::set_history_f16). NR_HIST16 in the environment wins.
+    {
+        std::string v = nr::ini_network_key((data.parent_path() / "dlssnr-amd.ini").string(), "history precision");
+        for (auto& ch : v) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        impl_->temporal.h16_want = !(v == "32" || v == "fp32" || v == "full" || v == "rgba32f");
+        if (const char* e = std::getenv("NR_HIST16")) impl_->temporal.h16_want = std::atoi(e) != 0;
     }
     const auto native = make_native_plan(mw, mh, network);
     std::string plan_name = "compiled native descriptor";
@@ -1148,7 +1527,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             }
             return result;
         };
-        std::ifstream provided(path); std::istringstream expected(native.text);
+        std::ifstream provided(nr::u8::path(path)); std::istringstream expected(native.text);
         if (!provided || tokens(provided) != tokens(expected))
             throw std::invalid_argument("explicit plan does not match native source-sized descriptor plan");
         plan_name = path.string();
@@ -1177,7 +1556,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     s.ctx.registry_only = config.deferred;
     // Built inside a recording in another runtime's network memory: the images from that memory's heap, in the region
     // the runtime built there before this one did not use (nrvk::ImageHeap). Made, or made again bigger, here.
-    if (config.deferred && config.share && config.share->slot) {
+    if (config.deferred && config.share && config.share->slot && !config.own_act) {   // (own_act: images of its own)
         // Never allocated here (a big allocation is a long stall on this thread): the heap is made in the background
         // (Runtime::image_heap_wanted, allocate_image_heap); until it is there, or when it is too small for this size,
         // the images take memory of their own.
@@ -1198,57 +1577,142 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     }
     s.ctx.require_matrix_config();
 #if NR_INT4
-    // int4_mixed ([Int4Mixed] in dlssnr-amd.ini; DLSSNR_INT4 wins over the ini, the caller's choice - the in-game
-    // switch - over both). Installed, it needs dlssnr-amd/int4/ (shaders, quantisers, settings.txt), the weights the
-    // installer made (dlssnr-amd/dlssnr-int4.bin) and VK_KHR_pipeline_binary on the device (the int4 layer adds it);
-    // anything missing: the default network, and the log says why.
+    // CC_SILVER_AARDWOLD_OPTIMIZED's level of optimized layers (the caller's choice - the in-game switch - over
+    // DLSSNR_INT4 over dlssnr-amd.ini [CC_SILVER_AARDWOLD_OPTIMIZED] Layers; none of them: Ultra Performance). Balanced, Performance and Ultra
+    // Performance run int4 layers; installed, they need their data directory (CC_SILVER_AARDWOLD_OPTIMIZED-balanced/,
+    // CC_SILVER_AARDWOLD_OPTIMIZED-performance/, CC_SILVER_AARDWOLD_OPTIMIZED-ultra/:
+    // shaders, quantisers, settings.txt), the int4 weights the installer made (CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin, one file for the three:
+    // their int4 layers' FP8 weights are the same; Ultra Performance's tables cover the others'), Performance and Ultra
+    // Performance their own FP8 weights for some layers (the "performance/" entries of the optimized pack) and
+    // VK_KHR_pipeline_binary on the device (the int4 layer adds it); anything missing: Quality, and the log says why.
     bool int4 = false;
     std::string int4_env;
 #ifdef _WIN32
     { char b[16] = {}; const unsigned long n = GetEnvironmentVariableA("DLSSNR_INT4", b, sizeof b); if (n && n < sizeof b) int4_env = b; }
 #endif
     if (int4_env.empty()) if (const char* e = std::getenv("DLSSNR_INT4")) int4_env = e;
-    if (config.int4_mixed >= 0) int4_env = config.int4_mixed ? "1" : "0";
-    const char* int4_from = config.int4_mixed >= 0 ? "switch" : int4_env.empty() ? "dlssnr-amd.ini" : "DLSSNR_INT4";
-    if (int4_env.empty()) {
-        // no Enabled: on (nr_ini_int4.hpp) - but only an installed tree has int4 data; a development tree stays off
-        const int iv = nr::ini_int4((data.parent_path() / "dlssnr-amd.ini").string()).enabled;
-        int4_env = iv == 0 ? "0" : iv == 1 || installed ? "1" : "";
+    const char* int4_from = config.layers >= 0 ? "switch" : int4_env.empty() ? "dlssnr-amd.ini" : "DLSSNR_INT4";
+    int level = config.layers >= 0 ? config.layers : nr::layers_value(int4_env);
+    if (config.layers < 0 && int4_env.empty()) {
+        // no Layers: Ultra Performance (nr_ini_int4.hpp) - but only an installed tree has int4 data; a development
+        // tree stays at Quality
+        const int iv = nr::ini_layers((data.parent_path() / "dlssnr-amd.ini").string(), "cc_silver_aardwold_optimized");
+        level = iv >= 0 ? iv : installed ? nr::kLayersDefault : nr::kLayersQuality;
     }
-    // What the build reads for int4 (nr_build_cfg.hpp): installed, only this map - empty for the default network, so
+    if (level < 0) level = nr::kLayersQuality;   // DLSSNR_INT4 neither a level nor a level's word
+    // What the build reads for int4 (nr_build_cfg.hpp): installed, only this map - empty without int4 layers, so
     // nothing in the environment reaches it; a development tree keeps reading the environment.
     std::map<std::string, std::string> int4_cfg;
-    const std::filesystem::path i4root = data / "int4";
-    if (int4_env == "1") {
+    std::filesystem::path i4root = data / (level == nr::kLayersPerformance ? "CC_SILVER_AARDWOLD_OPTIMIZED-performance"
+                                           : level == nr::kLayersUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED-ultra"
+                                           : "CC_SILVER_AARDWOLD_OPTIMIZED-balanced");
+    std::filesystem::path i4weights = data / "CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin";
+    if (level >= nr::kLayersBalanced && (silver_aardwold_optimized || !installed)) {
         std::error_code ec;
-        const char* missing = network == NetworkModel::Small ? "the small model has no int4 network"
+        const std::string incomplete = "dlssnr-amd/" + i4root.filename().string() + "/ is incomplete";
+        const std::string no_weights = "dlssnr-amd/" + i4weights.filename().string() + " is missing (run install.sh again)";
+        const char* missing = network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8 has no int4 layers"
             : !installed ? "not an installed tree"
             : !std::filesystem::is_directory(i4root / "shaders" / "temporal", ec) || !std::filesystem::is_directory(i4root / "vit", ec) ||
-                      !std::filesystem::is_regular_file(i4root / "settings.txt", ec) ? "dlssnr-amd/int4/ is incomplete"
-            : !std::filesystem::is_regular_file(data / "dlssnr-int4.bin", ec) ? "dlssnr-amd/dlssnr-int4.bin is missing (run install.sh again)"
+                      !std::filesystem::is_regular_file(i4root / "settings.txt", ec) ? incomplete.c_str()
+            : !std::filesystem::is_regular_file(i4weights, ec) ? no_weights.c_str()
             : !s.ctx.pipeline_binary ? "the game's Vulkan device has no VK_KHR_pipeline_binary"
             : nullptr;
         if (missing) {
-            nr::logf("[nr] int4_mixed requested (%s) but %s: default network", int4_from, missing);
+            nr::logf("[nr] optimized layers %s requested (%s) but %s: CC_SILVER_AARDWOLD_OPTIMIZED at quality",
+                     nr::layers_word(level), int4_from, missing);
             impl_->network_note = missing;
             if (installed && !s.ctx.pipeline_binary)   // the usual cause: the layer is not (or not at this path) in the launch options
                 nr::logf("[nr] the launch options need VK_ADD_LAYER_PATH=\"%s\" VK_INSTANCE_LAYERS=VK_LAYER_DLSSNR_int4 "
-                         "(install.sh prints the whole line)", (i4root / "layer").string().c_str());
+                         "(install.sh prints the whole line)", (data / "int4" / "layer").string().c_str());
         } else {
             int4 = true;
             int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
             if (std::filesystem::is_directory(i4root / "swin", ec)) int4_cfg["NR_SWI4_DIR"] = (i4root / "swin").string();
-            int4_cfg["NR_I4_WEIGHTS"] = (data / "dlssnr-int4.bin").string();
+            int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
             // the rewritten pipeline binaries (nrvk.hpp create_iu4), keyed by driver like pipeline.cache
             std::filesystem::create_directories(i4root / "pipeline-binaries", ec);
             if (!ec) int4_cfg["NR_I4_CACHE"] = (i4root / "pipeline-binaries").string();
             const auto t = slurp((i4root / "settings.txt").string());
             nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
-            nr::logf("[nr] int4_mixed network (%s)", int4_from);
+            nr::logf("[nr] CC_SILVER_AARDWOLD_OPTIMIZED (layers: %s) (%s)", nr::layers_word(level), int4_from);
         }
     }
-    impl_->int4_mixed = int4;
+    impl_->int4 = int4;
+    impl_->layers = int4 ? level : nr::kLayersQuality;
 #endif
+    // CC_SMALL_FP8_OPTIMIZED's level (the caller's choice - the in-game switch - over dlssnr-amd.ini
+    // [CC_SMALL_FP8_OPTIMIZED] Layers; none of them: Quality): Performance runs its own shaders
+    // (CC_SMALL_FP8_OPTIMIZED-performance/: the
+    // fixed-attention pre block, the ViT's pooled keys on 4K-class frames but 5120x1440) and the "performance/" entries of
+    // CC_SMALL_FP8_OPTIMIZED.bin; its shaders missing: Quality, and the log says why. Ultra Performance: Performance's
+    // weights with the ViT's int4 layers - their data directory CC_SMALL_FP8_OPTIMIZED-ultra/ (shaders, tables,
+    // settings.txt; vit-sink/
+    // for the 1440p-class frames), the int4 weights the installer made (CC_SMALL_FP8_OPTIMIZED_INT4.bin, _SINK.bin) and VK_KHR_pipeline_binary,
+    // as CC_SILVER_AARDWOLD_OPTIMIZED's int4 levels; anything missing: Performance, and the log says why.
+    const std::filesystem::path sroot = data / "CC_SMALL_FP8_OPTIMIZED-performance";
+    if (small_fp8_optimized) {
+        int lv = config.layers;
+        if (lv < 0) {
+            const int iv = nr::ini_layers((data.parent_path() / "dlssnr-amd.ini").string(), "cc_small_fp8_optimized");
+            lv = iv >= 0 ? iv : nr::kSmallFp8LayersDefault;
+        }
+        const int want = nr::network_with_layers(nr::kSmallFp8Optimized, lv);
+        bool perf = want != nr::kSmallFp8Optimized, ultra = want == nr::kSmallFp8OptimizedUltra;
+        std::error_code ec;
+        if (perf && (!std::filesystem::is_regular_file(sroot / "shaders" / "vit-kv-pool.txt", ec) ||
+                     !std::filesystem::is_directory(sroot / "shaders" / "temporal", ec))) {
+            nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: performance) requested but dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/ is "
+                     "incomplete: quality");
+            impl_->network_note = "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete";
+            perf = ultra = false;
+        }
+#if NR_INT4
+        if (ultra) {
+            const std::filesystem::path uroot = data / "CC_SMALL_FP8_OPTIMIZED-ultra", uweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4.bin";
+            const char* missing = !installed ? "not an installed tree"
+                : !std::filesystem::is_directory(uroot / "shaders" / "temporal", ec) || !std::filesystem::is_directory(uroot / "vit", ec) ||
+                          !std::filesystem::is_regular_file(uroot / "settings.txt", ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
+                : !std::filesystem::is_regular_file(uweights, ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin is missing (run install.sh again)"
+                : !s.ctx.pipeline_binary ? "the game's Vulkan device has no VK_KHR_pipeline_binary"
+                : nullptr;
+            if (missing) {
+                nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: ultra performance) requested but %s: performance", missing);
+                impl_->network_note = missing;
+                if (installed && !s.ctx.pipeline_binary)
+                    nr::logf("[nr] the launch options need VK_ADD_LAYER_PATH=\"%s\" VK_INSTANCE_LAYERS=VK_LAYER_DLSSNR_int4 "
+                             "(install.sh prints the whole line)", (data / "int4" / "layer").string().c_str());
+                ultra = false;
+            } else {
+                int4 = true; i4root = uroot; i4weights = uweights;
+                int4_cfg.clear();
+                int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+                int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
+                // at rasters padded only from the image's edge (1440p class) the later ViT blocks' own tables and weights
+                // (nr_graph.cpp g_vit_sink); without them the int4 layers stay off there and Performance runs
+                const std::filesystem::path sweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin";
+                if (std::filesystem::is_directory(i4root / "vit-sink", ec) && std::filesystem::is_regular_file(sweights, ec)) {
+                    int4_cfg["NR_I4_DIR_SINK"] = (i4root / "vit-sink").string();
+                    int4_cfg["NR_I4_WEIGHTS_SINK"] = sweights.string();
+                } else {
+                    nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED ultra performance: no int4 weights for 1440p-class frames "
+                             "(CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin; run install.sh again): Performance there");
+                }
+                std::filesystem::create_directories(i4root / "pipeline-binaries", ec);
+                if (!ec) int4_cfg["NR_I4_CACHE"] = (i4root / "pipeline-binaries").string();
+                const auto t = slurp((i4root / "settings.txt").string());
+                nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
+            }
+        }
+        impl_->int4 = int4;
+#else
+        ultra = false;
+#endif
+        nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: %s)", ultra ? "ultra performance" : perf ? "performance" : "quality");
+        impl_->small_fp8_performance = perf;
+        impl_->small_fp8_ultra = ultra;
+        impl_->layers = ultra ? nr::kLayersUltra : perf ? nr::kLayersPerformance : nr::kLayersQuality;
+    }
     // Where the pass's own cost is measured. Two queries per ring slot. A queue
     // family is allowed to report no timestamp bits - then there is no pool, and
     // every accessor answers zero rather than a number made up from a clock.
@@ -1275,14 +1739,17 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         "--spv-dir", network_shaders.string(),
         "--host-boundary", arena_reuse() ? "--reuse" : "--no-reuse", "--source-width", std::to_string(mw),
         "--source-height", std::to_string(mh), "--accumulation", config.accumulation,
-        "--pipeline-cache", (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache").string()};
-    if (experimental)   // CC_SMALL_FP8_EXPERIMENTAL: its own shaders and its own pipeline cache
+        "--pipeline-cache", (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache").string(),
+        "--lazy-images"};
+    if (small_fp8_optimized || silver_aardwold_optimized) {   // CC_SMALL_FP8_OPTIMIZED, CC_SILVER_AARDWOLD_OPTIMIZED: their own shaders and pipeline caches
+        const std::filesystem::path own = small_fp8_optimized ? impl_->small_fp8_performance ? sroot : xroot : oroot;
         for (size_t i = 0; i + 1 < arguments.size(); ++i) {
-            if (arguments[i] == "--spv-dir") arguments[i + 1] = (xroot / "shaders").string();
-            if (arguments[i] == "--pipeline-cache") arguments[i + 1] = (xroot / "pipeline.cache").string();
+            if (arguments[i] == "--spv-dir") arguments[i + 1] = (own / "shaders").string();
+            if (arguments[i] == "--pipeline-cache") arguments[i + 1] = (own / "pipeline.cache").string();
         }
+    }
 #if NR_INT4
-    if (int4)   // the int4 network: its own shaders and its own pipeline cache
+    if (int4)   // with the int4 layers: their own shaders and pipeline cache
         for (size_t i = 0; i + 1 < arguments.size(); ++i) {
             if (arguments[i] == "--spv-dir") arguments[i + 1] = (i4root / "shaders").string();
             if (arguments[i] == "--pipeline-cache") arguments[i + 1] = (i4root / "pipeline.cache").string();
@@ -1290,12 +1757,22 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
 #endif
     // The weights as one file (linux/package/model-tools/pack_model.py); the names inside are
     // the relative paths the graph asks for under --unpacked.
+#if NR_INT4
+    const bool perf_pack = int4 && impl_->layers >= nr::kLayersPerformance;   // Performance / Ultra Performance: the
+                                                                              // pack's "performance/" entries
+#else
+    const bool perf_pack = false;
+#endif
     if (installed) {
-        const auto pack = data / (experimental ? "dlssnr-small-experimental.bin"
-                                  : network == NetworkModel::Small ? "dlssnr-small.bin" : "dlssnr.bin");
+        const auto pack = data / (small_fp8_optimized ? "CC_SMALL_FP8_OPTIMIZED.bin"
+                                  : silver_aardwold_optimized ? "CC_SILVER_AARDWOLD_OPTIMIZED.bin"
+                                  : network == NetworkModel::SmallFp8 ? "CC_SMALL_FP8.bin" : "CC_SILVER_AARDWOLD.bin");
         if (!std::filesystem::is_regular_file(pack))
             throw std::runtime_error("missing " + pack.string() + " (run install.sh again)");
         arguments.push_back("--model-pack"); arguments.push_back(pack.string());
+        if ((silver_aardwold_optimized && perf_pack) || (small_fp8_optimized && impl_->small_fp8_performance)) {
+            arguments.push_back("--model-pack-variant"); arguments.push_back("performance");
+        }
     }
     // One pass at the frame's own extent, not linear: every kernel only samples
     // the input image, so it can be the frame's own format filled by a copy.
@@ -1324,12 +1801,12 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         // format (NR_OUT0_NOFORMAT), which Vulkan 1.3 allows for a format with
         // STORAGE_WRITE_WITHOUT_FORMAT.
         const bool store_matches_blit = impl_->round_u8 || config.colour_format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-            config.colour_format == VK_FORMAT_R16G16B16A16_UNORM || config.colour_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+            config.colour_format == VK_FORMAT_R16G16B16A16_UNORM || config.colour_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+            config.colour_format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
         VkFormatProperties3 f3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
         VkFormatProperties2 f2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &f3};
         vkGetPhysicalDeviceFormatProperties2(host.physical, unorm, &f2);
         impl_->direct_out = NR_DIRECT_OUT && NR_POST_ALPHA && impl_->direct_in && store_matches_blit &&
-                            !config.reuse &&
                             mask_config.width == 0 &&
                             (f3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT) &&
                             (f3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT);
@@ -1366,8 +1843,9 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                 mh <= c.source_h) {
                 s.share = c.graph;
                 s.share_slot = c.slot;
+                s.want_own_act = config.own_act;
             }
-            else if (config.deferred)   // inside a recording: no whole build here (the caller builds in the background)
+            else if (config.deferred || config.own_act)   // inside a recording: no whole build here (the caller builds in the background)
                 throw std::runtime_error("the network cannot be shared at this extent or format");
             else
                 nr::logf("[nr] the %ux%u network cannot be shared at %ux%u; building one", c.source_w, c.source_h, mw, mh);
@@ -1397,6 +1875,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     impl_->width = config.width; impl_->height = config.height;
     const auto adapters = std::filesystem::canonical(config.adapter_shaders.empty()
         ? network_shaders / "runtime" : std::filesystem::path(config.adapter_shaders));
+    nrvk::set_compute_blit_spirv((adapters / "runtime_blit.spv").string());   // (nrvk::blit on compute-only lists)
     const auto adapter_rel = adapters.lexically_relative(root);
     if (adapter_rel.empty() || *adapter_rel.begin() == "..")
         throw std::invalid_argument("adapter shaders must be inside NR root");
@@ -1404,7 +1883,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // the control mask, or a graph without the fused post block).
     impl_->alpha.create(s.ctx, (adapters / "runtime_alpha.spv").string(), {}, 12, {&s.surf0, &s.tex_in});
     auto require_variant_profile = [&](const std::filesystem::path& directory) {
-        std::ifstream manifest(directory / "shader-constants.txt");
+        std::ifstream manifest(nr::u8::path(directory / "shader-constants.txt"));
         uint32_t profile = 0;
         if (manifest) {
             const auto values = nr::detail::read_shader_manifest(manifest);
@@ -1428,7 +1907,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         if (s.kern.count(pre_name)) {
             impl_->original_pre=&s.kern.at(pre_name);
             k.create(s.ctx,(adapters/"mask_pre_fp32.spv").string(),
-                {s.act.handle,s.act.handle,s.wgt.handle,s.wgt.handle,s.wgt.handle,s.act.handle,impl_->mask_rect.handle},
+                {s.act.handle,s.act.handle,s.wgt.handle,s.wgt.handle,s.wgt.handle,s.noise_buf.handle,impl_->mask_rect.handle},
                 sizeof(PushFSwin)+sizeof(PushPreImage),{&s.tex_in,&impl_->mask_image});
         } else if (s.kern.count("imgin16fast")) {
             impl_->original_pre=&s.kern.at("imgin16fast");
@@ -1455,16 +1934,23 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                                  {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle},
                                  impl_->graph_post->push_range, {&s.surf0, &s.surf1, &s.tex_in});
         impl_->style_grade = true;
+        const std::filesystem::path accel_spv = grade_spv.parent_path() / "g_fswinimagepost32_grade_accel.spv";
+        impl_->style_grade_accel = std::filesystem::exists(accel_spv);
+        if (impl_->style_grade_accel)
+            impl_->post_grade_accel.create(s.ctx, accel_spv.string(),
+                                           {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle},
+                                           impl_->graph_post->push_range, {&s.surf0, &s.surf1, &s.tex_in});
     }
+    impl_->owners = temporal_config.owners;
     if (temporal_config.enable) {
         auto& t = impl_->temporal;
         auto shaders = std::filesystem::canonical(temporal_config.shaders.empty()
             ? (installed ? data / "shaders/temporal" : root / "build/linux/rdna4/network/temporal")
             : std::filesystem::path(temporal_config.shaders));
-        if (experimental) shaders = std::filesystem::canonical(xroot / "shaders" / "temporal");
+        if (small_fp8_optimized) shaders = std::filesystem::canonical((impl_->small_fp8_performance ? sroot : xroot) / "shaders" / "temporal");
+        if (silver_aardwold_optimized) shaders = std::filesystem::canonical(oroot / "shaders" / "temporal");
 #if NR_INT4
-        // The int4 network's temporal pre/post variants are built with its defines (hard-swish, whose scale
-        // NR_HS_FOLDPP folds into the pre/post weights): int4/shaders/temporal, never the default ones.
+        // with the int4 layers, the temporal pre/post variants built with their network's defines: <level>/shaders/temporal
         if (int4) shaders = std::filesystem::canonical(i4root / "shaders" / "temporal");
 #endif
         require_variant_profile(shaders);
@@ -1510,8 +1996,11 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             NRVK_CHECK(vkCreateSampler(s.ctx.device, &si, nullptr, &sampler));
             return sampler;
         };
-        t.h16 = std::getenv("NR_HIST16") && std::atoi(std::getenv("NR_HIST16")) &&
-                std::filesystem::exists(shaders / "temporal_post_fp32h16.spv");
+        // (and its Style-grade twin where the RGBA32F one has it, or the grade would go)
+        t.h16_ok = std::filesystem::exists(shaders / "temporal_post_fp32h16.spv") &&
+                   (!std::filesystem::exists(shaders / "temporal_post_fp32_grade.spv") ||
+                    std::filesystem::exists(shaders / "temporal_post_fp32h16_grade.spv"));
+        t.h16 = t.h16_ok && t.h16_want;
         const VkFormat hist_format = t.h16 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT;
         t.history = s.ctx.image(mw, mh, hist_format, true);
         vkDestroySampler(s.ctx.device, t.history.sampler, nullptr);
@@ -1535,8 +2024,11 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         t.flow0_sampled = t.flow[0];
         t.flow0_sampled.sampler = t.motion_sampler;
         // Single channel and float: a depth buffer's value is all this reads, and
-        // the blit converts whatever the game hands over.
-        t.depth = s.ctx.image(mw, mh, VK_FORMAT_R32_SFLOAT, true);
+        // the blit converts whatever the game hands over. With Motion Without Depth (the default, as NVIDIA's DLLs,
+        // which never bind a depth) nothing copies into it or samples it (game_depth is false, the pre block's depth
+        // branch is off): a 1x1 image fills the descriptor (4K: 33 MB).
+        t.depth = impl_->motion_without_depth ? s.ctx.image(1, 1, VK_FORMAT_R32_SFLOAT, true)
+                                              : s.ctx.image(mw, mh, VK_FORMAT_R32_SFLOAT, true);
         vkDestroySampler(s.ctx.device, t.depth.sampler, nullptr);
         t.depth.sampler = linear_sampler();
         s.ctx.transition(t.depth, VK_IMAGE_LAYOUT_GENERAL);
@@ -1548,6 +2040,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                                      {&t.depth, &depth_store});
         }
         t.params = s.ctx.buffer(48);
+        t.pre_params = s.ctx.buffer(48);
 
         for (unsigned p = 0; p < 2; ++p) {
             for (unsigned k = 0; k < kTemporalLevels; ++k) {
@@ -1592,7 +2085,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         nrvk::Context::Image (&hist_store)[2] = t.hist_store;
         hist_store[0] = storage_of(t.hist(0)); hist_store[1] = storage_of(t.hist(1));
         t.pre_buffers = {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle,
-                         s.act.handle, t.params.handle};
+                         s.noise_buf.handle, t.pre_params.handle};   // binding 5: the noise table (image_input.glsl)
         t.post_buffers = {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle,
                           t.params.handle};
         for (unsigned c = 0; c < (t.pingpong ? 2u : 1u); ++c) {
@@ -1603,15 +2096,13 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
             const bool tp_nh = pre_nh && std::filesystem::exists(shaders / "temporal_pre_fp32nh.spv");
             // (research NR_HPASS=1): the pre block hands the post its history.
             const std::string pre_spv = std::string(tp_nh ? "temporal_pre_fp32nh" : "temporal_pre_fp32") + (t.hp ? "hp.spv" : ".spv");
-            pre.create(s.ctx, (shaders / pre_spv).string(),
-                       {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle,
-                        s.act.handle, t.params.handle},
+            pre.create(s.ctx, (shaders / pre_spv).string(), t.pre_buffers,
                        sizeof(PushFSwin) + sizeof(PushPreImage),
                        t.hp ? std::vector<nrvk::Context::Image*>{&s.tex_in, &t.flow0_sampled, &t.hist(c), &t.depth, &t.hpass}
                             : std::vector<nrvk::Context::Image*>{&s.tex_in, &t.flow0_sampled, &t.hist(c), &t.depth});
             // The post variant reads the same parameter buffer, the motion field and
             // the history the pre variant does: its blend is gated by the same term.
-            const std::string post_name = t.hp ? "temporal_post_fp32hp" : t.h16 ? "temporal_post_fp32h16" : "temporal_post_fp32";
+            const std::string post_name = t.hp ? "temporal_post_fp32hp" : "temporal_post_fp32";
             const std::vector<nrvk::Context::Image*> post_images = t.hp
                 ? std::vector<nrvk::Context::Image*>{&s.surf0, t.pingpong ? &hist_store[c ^ 1u] : &s.surf1, &s.tex_in,
                                                      &t.flow0_sampled, &t.hist(c), &t.hpass}
@@ -1628,11 +2119,42 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
                          t.params.handle},
                         sizeof(PushFSwin) + sizeof(PushUps) + sizeof(PushImageTail), post_images);
             else impl_->style_grade = false;
+            // and its closed-form twin (Style Grade Acceleration); a folder without them grades in the table form
+            if (impl_->style_grade && impl_->style_grade_accel && std::filesystem::exists(shaders / (post_name + "_grade_accel.spv")))
+                (t.pingpong ? t.post_grade_accel_pp[c] : t.post_grade_accel).create(s.ctx,
+                        (shaders / (post_name + "_grade_accel.spv")).string(),
+                        {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle,
+                         t.params.handle},
+                        sizeof(PushFSwin) + sizeof(PushUps) + sizeof(PushImageTail), post_images);
+            else impl_->style_grade_accel = false;
+            // The RGBA16F history's post (History Precision 16), over the same images: the sets are the same,
+            // only the history store's format differs (Impl::switch_history).
+            if (t.h16_ok && !t.hp && t.pingpong) {
+                t.post16_pp[c].create(s.ctx, (shaders / "temporal_post_fp32h16.spv").string(),
+                        {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle, t.params.handle},
+                        sizeof(PushFSwin) + sizeof(PushUps) + sizeof(PushImageTail), post_images);
+                if (impl_->style_grade)
+                    t.post16_grade_pp[c].create(s.ctx, (shaders / "temporal_post_fp32h16_grade.spv").string(),
+                        {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle, t.params.handle},
+                        sizeof(PushFSwin) + sizeof(PushUps) + sizeof(PushImageTail), post_images);
+                if (impl_->style_grade && impl_->style_grade_accel) {
+                    if (std::filesystem::exists(shaders / "temporal_post_fp32h16_grade_accel.spv"))
+                        t.post16_grade_accel_pp[c].create(s.ctx, (shaders / "temporal_post_fp32h16_grade_accel.spv").string(),
+                            {s.act.handle, s.act.handle, s.wgt.handle, s.wgt.handle, s.wgt.handle, t.params.handle},
+                            sizeof(PushFSwin) + sizeof(PushUps) + sizeof(PushImageTail), post_images);
+                    else impl_->style_grade_accel = false;
+                }
+            }
         }
+        if (!t.post16_pp[0].device) t.h16_ok = t.h16 = false;
         t.history_strength = temporal_config.history_strength;
         t.enabled = true;
         // Later-pass histories are allocated when a caller actually runs those passes.
     }
+    // Style Grade Acceleration needs every grade twin in closed form; a shader folder without them grades step by step
+    if (impl_->style_grade && !impl_->style_grade_accel)
+        nr::logf("[nr] Style grade acceleration: the shader folder has no *_grade_accel pipelines; Natural and "
+                 "Cinematic are graded step by step");
     if(transfer != Transfer::Identical) {
         for(VkFormat format : {transfer == Transfer::Encoded ? unorm : config.colour_format,
                                VK_FORMAT_R32G32B32A32_SFLOAT}) {
@@ -1664,35 +2186,6 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         NRVK_CHECK(vkBindImageMemory(host.device,im.handle,im.memory,0));
         s.ctx.transition(im,VK_IMAGE_LAYOUT_GENERAL);
     }
-    if (config.reuse) {
-        if (!impl_->temporal.enabled || mask_config.width)
-            throw std::invalid_argument("temporal reuse needs the temporal path and no control mask");
-        auto& t = impl_->temporal;
-        impl_->reuse = true;
-        impl_->reuse_edit = s.ctx.image(mw, mh, VK_FORMAT_R16G16B16A16_SFLOAT, false);
-        s.ctx.transition(impl_->reuse_edit, VK_IMAGE_LAYOUT_GENERAL);
-        for (auto& a : impl_->reuse_acc) {
-            a = s.ctx.image(t.lw[0], t.lh[0], VK_FORMAT_R32G32_SFLOAT, false);
-            s.ctx.transition(a, VK_IMAGE_LAYOUT_GENERAL);
-        }
-        impl_->reuse_stat_buffer = s.ctx.buffer(16, true);
-        std::memset(impl_->reuse_stat_buffer.mapped, 0, 16);
-        impl_->reuse_stat.create(s.ctx, (adapters / "runtime_reuse_stat.spv").string(), {impl_->reuse_stat_buffer.handle}, 28,
-                                 {&t.flow[0]});
-        for (unsigned k = 0; k < 2; ++k)
-            impl_->reuse_stat_acc[k].create(s.ctx, (adapters / "runtime_reuse_stat.spv").string(),
-                                            {impl_->reuse_stat_buffer.handle}, 28, {&impl_->reuse_acc[k]});
-        impl_->reuse_store.create(s.ctx, (adapters / "runtime_reuse_store.spv").string(), {}, 8,
-                                  {&s.tex_in, &s.surf0, &impl_->reuse_edit});
-        for (unsigned k = 0; k < 2; ++k) {
-            // writes acc[k], composes onto acc[k ^ 1]
-            impl_->reuse_motion[k].create(s.ctx, (adapters / "runtime_reuse_motion.spv").string(), {}, 20,
-                                          {&t.flow[0], &impl_->reuse_acc[k ^ 1], &impl_->reuse_acc[k]});
-            impl_->reuse_warp[k].create(s.ctx, (adapters / "runtime_reuse_warp.spv").string(),
-                                        {impl_->reuse_stat_buffer.handle}, 24,
-                                        {&s.tex_in, &s.surf0, &impl_->reuse_edit, &impl_->reuse_acc[k]});
-        }
-    }
     impl_->post_alpha = NR_POST_ALPHA && s.kern.count("fswinimagepost32");
     timer.mark("adapters");
     // Built: from here on the caller serialises this runtime's submits itself.
@@ -1704,7 +2197,7 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     // runtimes built inside frames in this memory has to hold (Runtime::image_heap_wanted).
     if (!config.share && s.arenas && !config.plan_only) {
         const double px = double(config.width) * double(config.height);
-        const double hist = double(impl_->temporal.history.w) * impl_->temporal.history.h * 16;
+        const double hist = double(impl_->temporal.history.w) * impl_->temporal.history.h * (impl_->temporal.h16 ? 8 : 16);
         s.arenas->bytes_per_px = (double(s.ctx.image_bytes) + hist) / px * 1.05;
         s.arenas->max_px = px * std::max(1.0, config.capacity);   // the frames its arena has room for; px_unfit beyond
     }
@@ -1712,7 +2205,13 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
              timer.text().c_str());
 }
 
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+    if (impl_ && impl_->owners) {   // (the features it recorded last are nobody's now: their next runtime starts them)
+        std::lock_guard<std::mutex> l(impl_->owners->m);
+        for (auto it = impl_->owners->owner.begin(); it != impl_->owners->owner.end();)
+            if (it->second == this) it = impl_->owners->owner.erase(it); else ++it;
+    }
+}
 
 std::shared_ptr<const RuntimeCore> Runtime::share_for(uint32_t width, uint32_t height) const {
     const auto& s = impl_->session;
@@ -1776,11 +2275,13 @@ const void* Runtime::network_id() const { return impl_->session.arenas.get(); }
 
 std::shared_ptr<ActArenaRef> Runtime::act_arena() const {
     const auto& s = impl_->session;
+    if (s.own_act) return std::make_shared<ActArenaRef>(ActArenaRef{s.own_act});   // (RuntimeConfig::own_act)
     if (!s.arenas || !s.arenas->act) return nullptr;
     return std::make_shared<ActArenaRef>(ActArenaRef{s.arenas->act});
 }
 const void* Runtime::act_id() const {
     const auto& s = impl_->session;
+    if (s.own_act) return s.own_act.get();
     return s.arenas ? static_cast<const void*>(s.arenas->act.get()) : nullptr;
 }
 uint64_t act_arena_bytes(const ActArenaRef& a) { return a.act ? a.act->cap : 0; }
@@ -1891,6 +2392,11 @@ void release_network(const RuntimeCore& core, std::vector<uint8_t>&& weights) {
     vkDestroyBuffer(a->device, a->wgt.handle, nullptr);
     vkFreeMemory(a->device, a->wgt.memory, nullptr);
     a->wgt = nrvk::Buffer{};
+    if (a->wgt_e.handle) {   // RDNA3: the FP16 twin, made again from the bytes at reload
+        vkDestroyBuffer(a->device, a->wgt_e.handle, nullptr);
+        vkFreeMemory(a->device, a->wgt_e.memory, nullptr);
+        a->wgt_e = nrvk::Buffer{};
+    }
     a->act_want = a->act_need ? a->act_need : a->act ? a->act->cap : a->act_want;
     a->act.reset();
     a->loaded = 0;
@@ -1914,24 +2420,26 @@ bool reload_network(const HostDevice& host, const RuntimeCore& core, const std::
         if (act && act->act && act->act->device == a->device && act->act->cap >= a->act_want) {
             arena = act->act;
         } else {
-            auto g = std::make_shared<GraphAct>();
-            g->device = a->device; g->cap = size_t(double(a->act_want) * std::max(1.0, slack) + 255) / 256 * 256;
-            nr::vram::Scope kind(nr::vram::kActivations);
-            g->buf = ctx.buffer(g->cap);   // freed by ~GraphAct if what follows throws
-            arena = std::move(g);
+            arena = make_act(ctx, size_t(double(a->act_want) * std::max(1.0, slack) + 255) / 256 * 256);
         }
     }
-    nrvk::Buffer w = [&] {
-        nr::vram::Scope kind(nr::vram::kWeights);
-        return ctx.buffer(a->wgt_cap);
-    }();
+    nrvk::Buffer w{}, twin{};
     try {
+        nr::vram::Scope kind(nr::vram::kWeights);
+        w = ctx.buffer(a->wgt_cap);
         ctx.upload(w, 0, a->host_weights.data(), a->host_weights.size());
+        if (NR_ARCH_RDNA3) {
+            twin = ctx.buffer(VkDeviceSize(a->wgt_cap) * 2);
+            upload_weight_twin(ctx, twin, a->host_weights.size(),
+                               [&](size_t off, uint8_t* out, size_t n) { std::memcpy(out, a->host_weights.data() + off, n); });
+        }
     } catch (...) {
-        ctx.destroy(w);
+        if (w.handle) ctx.destroy(w);
+        if (twin.handle) ctx.destroy(twin);
         throw;
     }
     a->wgt = w;
+    a->wgt_e = twin;
     a->act = std::move(arena);
     a->loaded = 0;   // the tail and the noise fields: the first recording (retarget)
     std::vector<uint8_t>().swap(a->host_weights);
@@ -1958,6 +2466,17 @@ bool Runtime::owns_image_memory() const {
     return impl_->session.share && !impl_->heap;
 }
 
+bool Runtime::history_slots(uint64_t feature, ColourFrame* read, ColourFrame* write) const {
+    const auto it = impl_->slot_pairs.find(feature);
+    if (it == impl_->slot_pairs.end()) return false;
+    auto& t = impl_->temporal;
+    const auto& r = t.hist(it->second.first);
+    const auto& w = t.hist(it->second.second);
+    *read = {}; read->image = r.handle; read->format = r.format; read->width = r.w; read->height = r.h;
+    *write = {}; write->image = w.handle; write->format = w.format; write->width = w.w; write->height = w.h;
+    return true;
+}
+void Runtime::set_history_weight_hook(HistoryWeightHook hook) { impl_->weight_hook = std::move(hook); }
 bool Runtime::carry_history(VkCommandBuffer cmd, const Runtime& from, uint64_t feature) {
     auto& t = impl_->temporal;
     auto& ft = from.impl_->temporal;
@@ -1968,11 +2487,43 @@ bool Runtime::carry_history(VkCommandBuffer cmd, const Runtime& from, uint64_t f
     if (from.impl_->heap) from.impl_->heap->uses[from.impl_->heap_region].touch();
     const auto fit = from.impl_->features.find(feature);
     if (fit == from.impl_->features.end() || !fit->second.latch) return false;
-    // What the feature's next frame would have read there: the bound history, or its own image.
-    const nrvk::Context::Image& src = from.impl_->bound_feature == feature ? ft.hist(ft.hcur) : fit->second.history;
+    // What the feature's next frame would have read there: the bound history, or its own image (rotation: the
+    // image its slot names).
+    if (from.impl_->rotation() && fit->second.slot < 0) return false;
+    const nrvk::Context::Image& src = from.impl_->rotation() ? ft.hist(uint32_t(fit->second.slot))
+                                      : from.impl_->bound_feature == feature ? ft.hist(ft.hcur) : fit->second.history;
     if (!src.handle) return false;
     auto& s = impl_->session;
     auto it = impl_->features.find(feature);
+    if (impl_->rotation()) {   // into the image this runtime's next recording of the feature reads
+        if (it == impl_->features.end()) it = impl_->features.emplace(feature, impl_->make_feature()).first;
+        Impl::FeatureState& fs = it->second;
+        if (fs.slot < 0) fs.slot = int(impl_->free_slot(cmd, &fs, t.hcur, ~0u));
+        nrvk::Context::Image& dst = t.hist(uint32_t(fs.slot));
+        barrier(cmd, src.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        barrier(cmd, dst.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageBlit b{};
+        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {int32_t(src.w), int32_t(src.h), 1};
+        b.dstOffsets[1] = {int32_t(dst.w), int32_t(dst.h), 1};
+        const VkFilter filter = impl_->filters_linearly(src.format) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        nrvk::blit(s.ctx.physical, s.ctx.device, cmd, src.handle, src.format, VK_IMAGE_LAYOUT_GENERAL, dst.handle,
+                   dst.format, VK_IMAGE_LAYOUT_GENERAL, 1, &b, filter);
+        barrier(cmd, dst.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        barrier(cmd, src.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0);
+        fs.cleared = true;
+        fs.latch = true;
+        fs.seed = fit->second.seed;
+        fs.parity = fit->second.parity;
+        fs.input = fit->second.input;
+        return true;
+    }
     if (it == impl_->features.end()) {
         Impl::FeatureState made{};
         // sampled as well, as temporal.history is: the temporal kernels read a feature's history through a sampler
@@ -1995,7 +2546,8 @@ bool Runtime::carry_history(VkCommandBuffer cmd, const Runtime& from, uint64_t f
     b.srcOffsets[1] = {int32_t(src.w), int32_t(src.h), 1};
     b.dstOffsets[1] = {int32_t(dst.w), int32_t(dst.h), 1};
     const VkFilter filter = impl_->filters_linearly(src.format) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    vkCmdBlitImage(cmd, src.handle, VK_IMAGE_LAYOUT_GENERAL, dst.handle, VK_IMAGE_LAYOUT_GENERAL, 1, &b, filter);
+    nrvk::blit(s.ctx.physical, s.ctx.device, cmd, src.handle, src.format, VK_IMAGE_LAYOUT_GENERAL, dst.handle, dst.format,
+               VK_IMAGE_LAYOUT_GENERAL, 1, &b, filter);
     barrier(cmd, dst.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -2019,12 +2571,20 @@ bool Runtime::stale() const {
 uint32_t Runtime::model_width() const { return impl_->mw; }
 uint32_t Runtime::model_height() const { return impl_->mh; }
 NetworkModel Runtime::network() const { return impl_->network; }
-bool Runtime::experimental() const { return impl_->experimental; }
+bool Runtime::small_fp8_optimized() const { return impl_->small_fp8_optimized; }
+bool Runtime::silver_aardwold_optimized() const { return impl_->silver_aardwold_optimized; }
 #if NR_INT4
-bool Runtime::int4_mixed() const { return impl_->int4_mixed; }
+bool Runtime::int4() const { return impl_->int4; }
 #endif
+int Runtime::layers() const { return impl_->layers; }
 
 void Runtime::set_style_grade(bool on) { impl_->style_grade_on = on; }
+bool Runtime::style_grade_active() const { return impl_->style_grade && impl_->style_grade_on; }
+void Runtime::set_style_grade_acceleration(bool on) { impl_->style_grade_accel_on = on; }
+bool Runtime::style_grade_accelerated() const {
+    return impl_->style_grade && impl_->style_grade_on && impl_->style_grade_accel && impl_->style_grade_accel_on;
+}
+void Runtime::set_history_f16(bool on) { if (!std::getenv("NR_HIST16")) impl_->temporal.h16_want = on; }
 
 void Runtime::set_history_strength(float v) {
     if (impl_->temporal.enabled) impl_->temporal.history_strength = v < 0.f ? 0.f : (v > 1.f ? 1.f : v);
@@ -2032,16 +2592,12 @@ void Runtime::set_history_strength(float v) {
 
 void Runtime::release_feature(uint64_t feature) {
     if (!feature) return;
-    impl_->plain_seeds.erase(feature);
-    // Temporal reuse belongs to the feature that first used it; a host that rebuilds its feature (OptiScaler
-    // does when a setting changes) would otherwise find the stored edit owned by a feature that is gone, and
-    // the network would run on every frame from then on.
-    if (impl_->reuse_owned && impl_->reuse_feature == feature) {
-        impl_->reuse_owned = false;
-        impl_->reuse_feature = 0;
-        impl_->reuse_have = false;
-        impl_->reuse_since = 0;
+    if (impl_->owners) {
+        std::lock_guard<std::mutex> l(impl_->owners->m);
+        const auto o = impl_->owners->owner.find(feature);
+        if (o != impl_->owners->owner.end() && o->second == this) impl_->owners->owner.erase(o);
     }
+    impl_->plain_seeds.erase(feature);
     auto it = impl_->features.find(feature);
     if (it == impl_->features.end()) return;
     if (it->second.history.handle)
@@ -2050,6 +2606,29 @@ void Runtime::release_feature(uint64_t feature) {
     for (auto& p : it->second.estimator_luma)
         if (p.handle) impl_->retiring.emplace_back(p, impl_->recordings + Impl::kRetireAfter, impl_->gpu_uses);
     impl_->features.erase(it);
+    // Rotation: the images beyond what the features left need (theirs and one to write) go, from the last
+    if (impl_->rotation()) {
+        auto& t = impl_->temporal;
+        uint32_t owned = 0;
+        for (const auto& f : impl_->features) if (f.second.slot >= 0) ++owned;
+        while (!t.extra.empty() && t.hist_count() > std::max(owned + 1u, 2u) &&
+               !impl_->slot_taken(t.hist_count() - 1u, nullptr)) {
+            const uint32_t last = t.hist_count() - 1u;
+            for (auto v = t.vars.begin(); v != t.vars.end();) {
+                if (v->first.first != last && v->first.second != last) { ++v; continue; }
+                for (nrvk::Kernel* k : {&v->second.pre, &v->second.post, &v->second.post_grade, &v->second.post16,
+                                        &v->second.post16_grade, &v->second.post_grade_accel,
+                                        &v->second.post16_grade_accel})
+                    if (k->pool) { impl_->retired_pools.push_back(k->pool); k->pool = VK_NULL_HANDLE; k->shared.reset(); }
+                v = t.vars.erase(v);
+            }
+            nrvk::Context::Image e = t.extra.back();
+            e.sampler = VK_NULL_HANDLE;
+            impl_->retiring.emplace_back(e, impl_->recordings + Impl::kRetireAfter, impl_->gpu_uses);
+            t.extra.pop_back();
+            if (t.hcur >= t.hist_count()) t.hcur = 0;
+        }
+    }
     // The bound history keeps whatever this feature left in it; the next
     // feature to record copies its own state over the top, and a feature that
     // is gone has no state to write back.
@@ -2130,19 +2709,61 @@ EngineResult Runtime::record_engine(VkCommandBuffer cmd, const EngineFrame& fram
     return result;
 }
 
+uint32_t Runtime::network_steps() const { return uint32_t(impl_->session.steps.size()); }
+
+void Runtime::touch_submission() {
+    impl_->gpu_uses.touch();
+    if (impl_->heap) impl_->heap->uses[impl_->heap_region].touch();
+}
+
+EngineResult Runtime::record_engine_split(VkCommandBuffer cmd, const EngineFrame& frame,
+                                         const Controls& c, NetworkSplit& split) {
+    if (!impl_->temporal.enabled || !frame.motion.image)
+        throw std::invalid_argument("split NR requires the engine temporal path");
+    if (!split.second || split.second == cmd || !c.enabled || !c.apply_model)
+        throw std::invalid_argument("invalid split NR command buffers or controls");
+    const auto& s = impl_->session;
+    uint32_t floor = 0;   // (each further cut at or after the one before)
+    for (NetworkSplit* cut = &split; cut; cut = cut->next) {
+        if (cut != &split && (!cut->second || cut->second == cmd))
+            throw std::invalid_argument("invalid split NR command buffers or controls");
+        const size_t wanted = std::min<size_t>(std::max(cut->before_step, floor), s.steps.size());
+        // Tile-counter chains are indivisible. A persistent run is already one step.
+        size_t best = 0, distance = s.steps.size() + 1;
+        for (size_t i = 0; i <= s.steps.size(); ++i) {
+            if (i && i < s.steps.size() && i - 1 < s.runner.no_barrier_after.size() && s.runner.no_barrier_after[i - 1])
+                continue;
+            if (i < floor) continue;
+            const size_t d = i > wanted ? i - wanted : wanted - i;
+            if (d < distance) { best = i; distance = d; }
+        }
+        cut->actual_before_step = uint32_t(best); floor = uint32_t(best);
+    }
+    EngineResult result{};
+    TemporalFrame temporal{frame.reset, frame.feature};
+    result.frame = record_all(cmd, frame.colour, c, nullptr, &temporal, &result.history_consumed, &frame, &split).frame;
+    return result;
+}
+
 ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& frame, const Controls& c,
                              const ControlMaskFrame* mask, const TemporalFrame* temporal,
-                             bool* history_consumed, const EngineFrame* engine) {
+                             bool* history_consumed, const EngineFrame* engine, NetworkSplit* split) {
     impl_->gpu_uses.touch();
     if (impl_->heap) impl_->heap->uses[impl_->heap_region].touch();
     if (stale()) throw std::logic_error("a runtime whose images another one has taken over (Runtime::stale)");
     // images made while recording (a feature's history) are this network's (NR Control's VRAM breakdown)
 #if NR_INT4
-    const bool int4 = impl_->int4_mixed;
+    const bool int4 = impl_->int4;
+    const int layers = impl_->layers;
 #else
     const bool int4 = false;
+    const int layers = 0;
 #endif
-    nr::vram::Scope owner(nr::vram::kUnset, impl_->experimental ? 3 : impl_->network == NetworkModel::Small ? 0 : int4 ? 2 : 1);
+    nr::vram::Scope owner(nr::vram::kUnset, impl_->small_fp8_optimized ? impl_->small_fp8_ultra ? nr::kSmallFp8OptimizedUltra
+                                                                  : impl_->small_fp8_performance ? nr::kSmallFp8OptimizedPerformance
+                                                                  : nr::kSmallFp8Optimized
+                                            : impl_->network == NetworkModel::SmallFp8 ? 0
+                                            : impl_->silver_aardwold_optimized ? nr::network_with_layers(2, int4 ? layers : 0) : 1);
     validate(c);
     if (!cmd || !frame.image || frame.format != impl_->colour_format ||
         frame.width != impl_->width || frame.height != impl_->height ||
@@ -2166,6 +2787,18 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     // the one fallible allocation of a recording - a new feature's
     // history image - before anything is recorded, so a failure leaves the caller's
     // images in the layouts it gave and its fallback (seed copy, in place) sound.
+    // (a record that fails - throws - after it took its feature from another runtime: the feature is nobody's then, so its
+    // next runtime neither carries from this one nor restarts its history on this one's account)
+    struct OwnerRollback {
+        FeatureOwners* fo = nullptr; uint64_t feature = 0; const Runtime* self = nullptr;
+        const int at = std::uncaught_exceptions();
+        ~OwnerRollback() {
+            if (!fo || std::uncaught_exceptions() <= at) return;
+            std::lock_guard<std::mutex> l(fo->m);
+            const auto it = fo->owner.find(feature);
+            if (it != fo->owner.end() && it->second == self) fo->owner.erase(it);
+        }
+    } owner_rollback;
     if (c.enabled && temporal && impl_->temporal.enabled) {
         // Every caller of a shared runtime should name its layer's feature; a caller without one still runs (its history
         // may restart while named callers share the runtime) rather than failing the frame.
@@ -2174,10 +2807,45 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             if (!said) { said = true; nr::logf("[nr] a shared runtime has a caller without a layer feature: its history may restart"); }
         }
         if (temporal->feature) {
+            // The feature recorded last by another runtime of the session (another network extent - a dynamic resolution -
+            // or another network): what it left here earlier is not the frame before's. Carried from that runtime
+            // ([Network] Resize History), else it starts afresh (as a Reset: NVIDIA's DLL at a new extent).
+            if (impl_->owners) {
+                // (the lock held through the carry: a runtime going away takes it before it leaves the registry)
+                std::lock_guard<std::mutex> l(impl_->owners->m);
+                Runtime*& o = impl_->owners->owner[temporal->feature];
+                Runtime* const last = o;
+                o = this;
+                if (last != this) { owner_rollback.fo = impl_->owners.get(); owner_rollback.feature = temporal->feature; owner_rollback.self = this; }
+                if (last && last != this) {
+                    // (only the same network's history: another network's - a switch - is a cut, as before)
+                    const bool carried = impl_->owners->resize_history.load(std::memory_order_relaxed) &&
+                                         last->network_id() == network_id() && carry_history(cmd, *last, temporal->feature);
+                    if (!carried) {
+                        auto was = impl_->features.find(temporal->feature);
+                        if (was != impl_->features.end()) was->second.latch = false;
+                    }
+                    const uint64_t n = impl_->owners->switches.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (carried) impl_->owners->carried.fetch_add(1, std::memory_order_relaxed);
+                    if (n <= 8)
+                        nr::logf("[nr] feature #%llu: now on the network at %ux%u (it ran at %ux%u): its history %s%s",
+                                 (unsigned long long)temporal->feature, impl_->mw, impl_->mh, last->impl_->mw,
+                                 last->impl_->mh, carried ? "carried over, scaled (Resize History = 1)"
+                                                          : "starts afresh (as NVIDIA's at a new extent)",
+                                 n == 8 ? "; not logged again" : "");
+                }
+            }
             auto it = impl_->features.find(temporal->feature);
             if (it == impl_->features.end())
                 it = impl_->features.emplace(temporal->feature, impl_->make_feature()).first;
+            // This recording binds this feature over another: the other one's state leaves the bound history
+            // into its own image, made now if it never left before.
+            if (!impl_->rotation() && impl_->bound_feature && impl_->bound_feature != temporal->feature) {
+                auto bound = impl_->features.find(impl_->bound_feature);
+                if (bound != impl_->features.end()) impl_->ensure_history(bound->second);
+            }
             auto& f = it->second;
+            impl_->select_history(cmd, &f);   // this recording's history pair
             if (!engine && f.estimator_luma.empty()) {
                 std::vector<nrvk::Context::Image> made(kTemporalLevels);
                 try {
@@ -2193,6 +2861,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             }
         } else {
             impl_->unnamed_temporal_used = true;
+            impl_->select_history(cmd, nullptr);
         }
     }
     ControlMaskResult result{};
@@ -2211,7 +2880,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     }
     // Timed from here: a disabled pass records nothing and is not a cost.
     const uint32_t timing_slot = impl_->timing_slot;
-    if (impl_->timing_ok) {
+    if (impl_->timing_ok && !split) {
         vkCmdResetQueryPool(cmd, impl_->timing, timing_slot * impl_->timing_stride, impl_->timing_stride);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, impl_->timing, timing_slot * impl_->timing_stride);
     }
@@ -2251,6 +2920,12 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         s.ctx.pending.clear();
     }
     // The resize path: the network memory made ready for this runtime's plan when another one used it last.
+    // A run in parts left unfinished somewhere (nr::gpu::split_runs_abandoned): this network's arena made afresh too
+    if (const uint64_t a = nr::gpu::split_runs_abandoned.load(std::memory_order_acquire); a != impl_->abandoned_seen) {
+        impl_->abandoned_seen = a;
+        if (s.own_act) s.own_act->loaded = 0;   // (retarget zero-fills it)
+        else if (s.arenas && s.arenas->act) s.arenas->act->loaded = 0;
+    }
     s.retarget(cmd);
     impl_->controls(effective);
     impl_->check_read();
@@ -2268,53 +2943,16 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                 tgt->after == VK_IMAGE_LAYOUT_PREINITIALIZED))
         throw std::invalid_argument("invalid NR target frame");
     const VkImage wb = tgt ? tgt->image : frame.image;
-    // Temporal reuse: does this frame take part, and does it skip the network? Decided once, here, from the
-    // controls and the stored state; everything below only reads `reuse_frame` and `reuse_skip`.
-    // The motion is the engine's, or the fallback estimator's when the game provides none (record_temporal).
-    bool reuse_frame = impl_->reuse && temporal && c.reuse_every >= 2 && c.apply_model && passes == 1 &&
-                       !mask;
-    if (reuse_frame) {
-        if (!impl_->reuse_owned) { impl_->reuse_owned = true; impl_->reuse_feature = temporal->feature; }
-        else if (impl_->reuse_feature != temporal->feature) reuse_frame = false;
-    }
-    bool reuse_skip = false;
-    if (reuse_frame) {
-        reuse_skip = impl_->reuse_have && !temporal->reset && impl_->reuse_since + 1 < uint32_t(c.reuse_every);
-        // The motion of the previous frames, as the last finished stat dispatch left it, carried for as many
-        // frames as the edit would have to be.
-            const float moved = *static_cast<const volatile float*>(impl_->reuse_stat_buffer.mapped);
-        if (moved == moved && moved >= 0.0f) {
-            const float per1080 = moved * 1920.0f / float(impl_->mw);
-            impl_->reuse_motion_sum += per1080; ++impl_->reuse_motion_samples;
-            impl_->reuse_motion_peak = std::max(impl_->reuse_motion_peak, per1080);
-        }
-        if (reuse_skip) {
-            const float limit = c.reuse_gate * float(impl_->mw) / 1920.0f;
-            if (!(moved * float(impl_->reuse_since + 1) <= limit)) {   // also true of NaN
-                reuse_skip = false;
-                info.reuse_gated = true;
-                ++impl_->reuse_gate_trips;
-            }
-        }
-        if (!impl_->reuse_have || temporal->reset) impl_->reuse_since = 0;
-    } else if (impl_->reuse && (!temporal || !impl_->reuse_owned || impl_->reuse_feature == temporal->feature)) {
-        // Reuse is not in use by the feature that owns the stored edit (or by a frame that has no feature):
-        // the edit goes stale as soon as a frame is answered another way.
-        impl_->reuse_have = false;
-        impl_->reuse_since = 0;
-    }
-    // The network frame after skipped ones has no usable history: its predecessor in the history image is
-    // the last network frame, several frames of motion back.
-    const bool reuse_after_skip = reuse_frame && !reuse_skip && impl_->reuse_since > 0;
     // The caller's colour (and depth) sampled in place, when this frame allows
     // it: see Impl::DirectSrc. Null means the copies below, as always.
     const Impl::DirectSrc* ds = nullptr;
     // post_alpha: no alpha pass - after the network only the write-back touches the frame.
     const bool colour_direct =
-        NR_DIRECT_SAMPLE && !impl_->reuse && !impl_->direct_src_failed && impl_->post_alpha && engine &&
+        NR_DIRECT_SAMPLE && !impl_->direct_src_failed && impl_->post_alpha && engine &&
         temporal && !mask && passes == 1 &&
         impl_->temporal.pingpong && impl_->transfer != Transfer::Encoded &&
-        (frame.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && frame.width == nw && frame.height == nh;
+        (frame.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && frame.width == nw && frame.height == nh &&
+        (!frame.image_width || frame.image_width == frame.width) && (!frame.image_height || frame.image_height == frame.height);
     // the depth in place is a separate question. A depth that still needs its blit or
     // conversion (render-resolution guides after SR, a subrect, depth/stencil) goes through
     // t.depth as before, and the colour is sampled in place (and the answer stored) anyway.
@@ -2329,7 +2967,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     // linearly filterable format, whatever the pass count (every pass reads the
     // frame's vectors), as NVIDIA's DLL reads them.
     const bool motion_direct =
-        NR_DIRECT_MOTION && !impl_->reuse && !impl_->motion_src_failed && engine && temporal && !mask && engine->motion.image &&
+        NR_DIRECT_MOTION && !impl_->motion_src_failed && engine && temporal && !mask && engine->motion.image &&
         (engine->motion.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && impl_->filters_linearly(engine->motion.format);
     // (research NR_DIRECT_STORE=1): the post block stores into the frame itself.
     // With a separate target (storage-capable) the post block stores into it and the
@@ -2345,24 +2983,34 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     // the plain path (no temporal, no engine frame) samples the caller's colour in place
     // too - the input copy goes. Research switch NR_PLAIN_DIRECT=0 turns it off.
     static const bool plain_env = !(std::getenv("NR_PLAIN_DIRECT") && !std::atoi(std::getenv("NR_PLAIN_DIRECT")));
-    const bool plain_direct = plain_env && !impl_->reuse && !temporal && !engine && !mask && passes == 1 && impl_->plain_pre &&
+    const bool plain_direct = plain_env && !temporal && !engine && !mask && passes == 1 && impl_->plain_pre &&
         impl_->plain_post && !impl_->direct_src_failed && impl_->post_alpha &&
         impl_->transfer != Transfer::Encoded && (frame.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-        frame.width == nw && frame.height == nh;
+        frame.width == nw && frame.height == nh &&
+        (!frame.image_width || frame.image_width == frame.width) && (!frame.image_height || frame.image_height == frame.height);
     const bool plain_store = plain_direct && impl_->direct_out && c.apply_model && frame.format == s.surf0.format &&
         direct_store_env != 0 && (direct_store_env == 1 || wide) &&
         (frame.usage & VK_IMAGE_USAGE_STORAGE_BIT);
+    // What this frame copies through our own images: made now, before the in-place sets below bind them.
+    impl_->materialize(cmd, !colour_direct && !plain_direct, !store_direct && !plain_store);
+    if (impl_->want_noise) impl_->make_noise(cmd);
+    // [Network] History Precision changed: before anything binds the history (the pair chosen again)
+    if (impl_->switch_history(cmd) && temporal && impl_->temporal.enabled) {
+        auto it = temporal->feature ? impl_->features.find(temporal->feature) : impl_->features.end();
+        impl_->select_history(cmd, it != impl_->features.end() ? &it->second : nullptr);
+    }
     const Impl::DirectSrc* sets = nullptr;
     if (plain_direct)
         sets = impl_->direct_source(frame.image, frame.format, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                    VK_FORMAT_UNDEFINED, 0, plain_store, VK_NULL_HANDLE, true);
+                                    VK_FORMAT_UNDEFINED, 0, 1, plain_store, VK_NULL_HANDLE, true);
     else if (colour_direct || motion_direct)
         sets = impl_->direct_source(colour_direct ? frame.image : VK_NULL_HANDLE, frame.format,
                                     depth_in_place ? engine->depth.image : VK_NULL_HANDLE,
                                     motion_direct ? engine->motion.image : VK_NULL_HANDLE,
-                                    engine->motion.format, impl_->temporal.hcur, store_direct,
+                                    engine->motion.format, impl_->temporal.hread, impl_->temporal.hwrite, store_direct,
                                     tgt ? tgt->image : VK_NULL_HANDLE);
     if (sets && sets->cview) ds = sets;
+    if (!ds) impl_->materialize(cmd, true, true);   // the frame could not be sampled in place: the copies
     const bool stored = ds && ds->store;
     const bool depth_direct = ds && ds->dview != VK_NULL_HANDLE;   // the caller's depth bound in place
     const bool mv_direct = sets && sets->mview;
@@ -2403,16 +3051,16 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         barrier(cmd,encoded.handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
-        vkCmdBlitImage(cmd,encoded.handle,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       colour_dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_NEAREST);
+        nrvk::blit(s.ctx.physical, s.ctx.device, cmd, encoded.handle, encoded.format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   colour_dst, s.tex_in.format, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
         barrier(cmd,encoded.handle,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT);
     } else if (impl_->transfer == Transfer::DirectBlit) {
         // FP16 / 16-bit UNORM / 10-bit packed: no sRGB transfer function to route
         // around, so the blit's own format conversion is the whole of it.
-        vkCmdBlitImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       colour_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        nrvk::blit(s.ctx.physical, s.ctx.device, cmd, frame.image, frame.format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   colour_dst, s.tex_in.format, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
     } else {
         vkCmdCopyImage(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        colour_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -2455,7 +3103,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         }
         fs = &it->second;
     }
-    bool gate = false, flow_open = false;
+    bool gate = false;
     uint32_t pre_seed = 0;
     if (temporal) {
         // The original's gate, all three terms, resolved here and nowhere else:
@@ -2463,9 +3111,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         // all.
         Impl::InputDomain& previous = fs ? fs->input : impl_->input_single;
         const bool domain_changed = !(input == previous);
-        const bool history_open = (fs ? fs->latch : t.latch) && !temporal->reset && !domain_changed;
-        gate = history_open && !reuse_after_skip;
-        flow_open = history_open;
+        gate = (fs ? fs->latch : t.latch) && !temporal->reset && !domain_changed;
         previous = input;
         // The pre block's noise seed, the DLL's rule: a counter in the pre node
         // (+0xc8) handed to the kernel and then incremented (0x180060f44), zeroed
@@ -2501,8 +3147,9 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             mv.srcOffsets[1] = {int32_t(engine->motion_x + engine->motion.width),
                                 int32_t(engine->motion_y + engine->motion.height), 1};
             mv.dstOffsets[1] = {int32_t(t.lw[0]), int32_t(t.lh[0]), 1};
-            vkCmdBlitImage(cmd, engine->motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           t.flow[0].handle, VK_IMAGE_LAYOUT_GENERAL, 1, &mv, VK_FILTER_LINEAR);
+            nrvk::blit(s.ctx.physical, s.ctx.device, cmd, engine->motion.image, engine->motion.format,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.flow[0].handle, t.flow[0].format, VK_IMAGE_LAYOUT_GENERAL,
+                       1, &mv, VK_FILTER_LINEAR);
             barrier(cmd, t.flow[0].handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -2568,8 +3215,9 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                 // a depth that is on neither surface, which is precisely the
                 // edge this tap exists to get right. Vulkan also forbids linear
                 // filtering on a depth aspect.
-                vkCmdBlitImage(cmd, engine->depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               t.depth.handle, VK_IMAGE_LAYOUT_GENERAL, 1, &d, VK_FILTER_NEAREST);
+                nrvk::blit(s.ctx.physical, s.ctx.device, cmd, engine->depth.image, engine->depth.format,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t.depth.handle, t.depth.format, VK_IMAGE_LAYOUT_GENERAL,
+                           1, &d, VK_FILTER_NEAREST);
                 barrier(cmd, t.depth.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -2599,9 +3247,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             dispatch(cmd, t.luma_kernel[p][k], (t.lw[k]+7)/8, (t.lh[k]+7)/8, 1, &lp, sizeof lp);
             compute_barrier(cmd);
         }
-        // The estimator's flow also runs on the network frame after skipped ones, whose history gate is closed:
-        // the motion of that frame is what the gate reads next.
-        if (flow_open && !engine) {
+        if (gate && !engine) {
             for (int k = int(kTemporalLevels) - 1; k >= 0; --k) {
                 const bool first = unsigned(k) == kTemporalLevels - 1, last = k == 0;
                 Temporal::FlowPush fp{t.lw[k], t.lh[k],
@@ -2625,10 +3271,14 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                              : engine ? engine->motion_x + engine->motion.width : 1;
         const uint32_t mth = engine && engine->motion_texture_height ? engine->motion_texture_height
                              : engine ? engine->motion_y + engine->motion.height : 1;
-        const float params[12] = {gate ? 1.0f : 0.0f,
+        // [0]: the gate - the post's closed at history strength 0 (a layer's Post history), the pre's (pre_params) with
+        // Controls::pre_history. A closed gate is what the original does without a history: the pre's history features
+        // hold this frame's colour, the post blends nothing in (its arithmetic then the production one).
+        const float post_strength = c.history_strength >= 0.f ? std::clamp(c.history_strength, 0.f, 1.f) : t.history_strength;
+        float params[12] = {gate && post_strength > 0.f ? 1.0f : 0.0f,
                                   engine ? engine->motion_scale_x : 1.0f,
                                   engine ? engine->motion_scale_y : 1.0f,
-                                  (c.history_strength >= 0.f ? std::clamp(c.history_strength, 0.f, 1.f) : t.history_strength) * impl_->post_blend_scale,
+                                  post_strength * impl_->post_blend_scale,
                                   float(t.history.w), float(t.history.h),
                                   have_depth ? 1.0f : 0.0f,
                                   have_depth && engine->depth_inverted ? 1.0f : 0.0f,
@@ -2636,14 +3286,21 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                                   mv_direct ? float(engine->motion.height) / float(mth) : 1.0f,
                                   mv_direct ? float(engine->motion_x) / float(mtw) : 0.0f,
                                   mv_direct ? float(engine->motion_y) / float(mth) : 0.0f};
-        VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-        b.srcAccessMask=VK_ACCESS_SHADER_READ_BIT;b.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
-        b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-        b.buffer=t.params.handle;b.size=VK_WHOLE_SIZE;
-        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&b,0,nullptr);
+        VkBufferMemoryBarrier b[2]{{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER}};
+        for (int i = 0; i < 2; ++i) {
+            b[i].srcAccessMask=VK_ACCESS_SHADER_READ_BIT;b[i].dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+            b[i].srcQueueFamilyIndex=b[i].dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+            b[i].buffer=i ? t.pre_params.handle : t.params.handle;b[i].size=VK_WHOLE_SIZE;
+        }
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,2,b,0,nullptr);
         vkCmdUpdateBuffer(cmd,t.params.handle,0,sizeof params,params);
-        b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,1,&b,0,nullptr);
+        const float post_gate = params[0];
+        params[0] = gate && c.pre_history ? 1.0f : 0.0f;
+        vkCmdUpdateBuffer(cmd,t.pre_params.handle,0,sizeof params,params);
+        params[0] = post_gate;
+        for (int i = 0; i < 2; ++i) { b[i].srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;b[i].dstAccessMask=VK_ACCESS_SHADER_READ_BIT; }
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,2,b,0,nullptr);
+        if (impl_->weight_hook) impl_->weight_hook(cmd, t.params.handle, 3u * 4u, params[3]);
     }
     if (!temporal && !mask) {
         // No motion source: the seed is 0 unless Controls::noise_every_frame, then the DLL's counter.
@@ -2654,11 +3311,50 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
     // Bind this feature's history: copy the previously bound feature's state out
     // and this one's in. Only on a change, so the single-feature case records
     // nothing at all here.
-    if (fs && impl_->bound_feature != temporal->feature) {
+    if (fs && impl_->rotation()) {
+        // no copies - the feature's own image is read where it is; one without history yet reads a cleared one
+        if (t.hfresh) {
+            const nrvk::Context::Image& h = t.hist(t.hread);
+            barrier(cmd, h.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkClearColorValue zero{};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cmd, h.handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            barrier(cmd, h.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            fs->cleared = true;
+        }
+        impl_->bound_feature = temporal->feature;
+    } else if (fs && impl_->bound_feature != temporal->feature) {
         if (impl_->bound_feature) {
             auto prev = impl_->features.find(impl_->bound_feature);
-            if (prev != impl_->features.end()) copy_general(t.hist(t.hcur), prev->second.history);
+            if (prev != impl_->features.end() && prev->second.history.handle) {
+                if (!prev->second.cleared) {   // made at the start of this recording: still UNDEFINED
+                    barrier(cmd, prev->second.history.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                    prev->second.history.layout = VK_IMAGE_LAYOUT_GENERAL;
+                    prev->second.cleared = true;
+                }
+                copy_general(t.hist(t.hcur), prev->second.history);
+            }
         }
+        if (!fs->history.handle) {
+            // Never swapped out: it starts from zeros - what copying its cleared image in gave.
+            const nrvk::Context::Image& h = t.hist(t.hcur);
+            barrier(cmd, h.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkClearColorValue zero{};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(cmd, h.handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            barrier(cmd, h.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+            fs->cleared = true;
+            impl_->bound_feature = temporal->feature;
+        } else {
         if (!fs->cleared) {
             // A fresh feature's image is whatever the allocator left there. The
             // gate is closed on its first frame so nothing reads it, but an
@@ -2679,36 +3375,30 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         }
         copy_general(fs->history, t.hist(t.hcur));
         impl_->bound_feature = temporal->feature;
+        }
+    }
+    // EngineFrame::history: the caller's history for this run, into the image this recording reads.
+    if (engine && engine->history.image && fs && gate) {
+        nrvk::Context::Image& dst = t.hist(impl_->rotation() ? t.hread : t.hcur);
+        auto& s = impl_->session;
+        barrier(cmd, engine->history.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        barrier(cmd, dst.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageBlit b{};
+        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {int32_t(engine->history.width), int32_t(engine->history.height), 1};
+        b.dstOffsets[1] = {int32_t(dst.w), int32_t(dst.h), 1};
+        nrvk::blit(s.ctx.physical, s.ctx.device, cmd, engine->history.image, engine->history.format, VK_IMAGE_LAYOUT_GENERAL,
+                   dst.handle, dst.format, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+        barrier(cmd, dst.handle, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     }
     // The pass (one: a caller stacks passes as runs of its own).
-    if (reuse_frame) {
-        struct { uint32_t w, h; float sx, sy, px, py; uint32_t word; } sp{t.lw[0], t.lh[0], engine ? engine->motion_scale_x : 1.0f,
-                                                                         engine ? engine->motion_scale_y : 1.0f, float(nw), float(nh), 0u};
-        dispatch(cmd, impl_->reuse_stat, 1, 1, 1, &sp, sizeof sp);
-        compute_barrier(cmd);
-        reuse_skip ? ++impl_->reuse_skipped : ++impl_->reuse_ran;
-    }
-    if (reuse_skip) {
-        // No network. The answer is this frame's own input plus the stored edit carried by the motion since.
-        const bool first = impl_->reuse_since == 0;
-        const uint32_t next = first ? 0u : impl_->reuse_acc_cur ^ 1u;
-        struct { uint32_t w, h; float sx, sy; uint32_t first; } mp{t.lw[0], t.lh[0], engine ? engine->motion_scale_x : 1.0f,
-                                                                  engine ? engine->motion_scale_y : 1.0f, first ? 1u : 0u};
-        dispatch(cmd, impl_->reuse_motion[next], (t.lw[0] + 7) / 8, (t.lh[0] + 7) / 8, 1, &mp, sizeof mp);
-        compute_barrier(cmd);
-        // the accumulated motion's mean length, for the fade
-        struct { uint32_t w, h; float sx, sy, px, py; uint32_t word; } ap{t.lw[0], t.lh[0], 1.0f, 1.0f, float(nw), float(nh), 1u};
-        dispatch(cmd, impl_->reuse_stat_acc[next], 1, 1, 1, &ap, sizeof ap);
-        compute_barrier(cmd);
-        struct { uint32_t w, h, mw, mh, round_u8; float limit; } wp{nw, nh, t.lw[0], t.lh[0], uint32_t(impl_->round_u8),
-                                                                   c.reuse_gate * float(nw) / 1920.0f};
-        dispatch(cmd, impl_->reuse_warp[next], (nw + 7) / 8, (nh + 7) / 8, 1, &wp, sizeof wp);
-        compute_barrier(cmd);
-        impl_->reuse_acc_cur = next;
-        ++impl_->reuse_since;
-        info.reused = true;
-    }
-    for (uint32_t pass = 0; pass < (reuse_skip ? 0u : passes); ++pass) {
+    NetworkSplit* cut = split;   // (the next cut to reach)
+    for (uint32_t pass = 0; pass < passes; ++pass) {
         ColourFrame shot_in{}, shot_out{};
         const bool snapshot = c.model_capture && pass + 1 == passes;
         if (snapshot) {
@@ -2721,11 +3411,18 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             shot_out.before = shot_out.after = VK_IMAGE_LAYOUT_GENERAL;
             c.model_capture(cmd, shot_in, shot_out, false);
         }
-        const bool time_net = impl_->timing_ok && impl_->split_timing;
+        const bool time_net = impl_->timing_ok && impl_->split_timing && !split;
         const uint32_t net_query = timing_slot * impl_->timing_stride + 2 + 2 * pass;
         if (c.network_timestamp) c.network_timestamp(cmd, true);
         if (time_net) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing, net_query);
         for (size_t i = 0; i < s.steps.size(); ++i) {
+            while (cut && i == cut->actual_before_step) {   // (a network timestamp: the part ends, the next begins)
+                compute_barrier(cmd);
+                if (c.network_timestamp) c.network_timestamp(cmd, false);
+                cmd = cut->second; cut = cut->next;
+                compute_barrier(cmd);
+                if (c.network_timestamp) c.network_timestamp(cmd, true);
+            }
             const auto& step = s.steps[i];
             const nrvk::Kernel* use = step.k;
             if (mask && step.k==impl_->original_pre) use = &impl_->mask_pre;
@@ -2734,11 +3431,11 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             else if (!temporal && ds && step.k==impl_->plain_pre) set = ds->pre[0];
             else if (!temporal && ds && step.k==impl_->plain_post) set = ds->post[0];
             else if (temporal && step.k==t.original_pre) {
-                use = t.pingpong ? &t.pre_pp[t.hcur] : &t.pre;
-                if (sets) set = sets->pre[t.hcur];
+                use = t.pingpong ? &impl_->pre_for(t.hread, t.hwrite) : &t.pre;
+                if (sets) set = sets->pre[0];
             } else if (temporal && step.k==t.original_post) {
-                use = t.pingpong ? &t.post_pp[t.hcur] : &t.post;
-                if (sets) set = sets->post[t.hcur];
+                use = !t.pingpong ? &t.post : &impl_->post_for(t.hread, t.hwrite, t.h16);
+                if (sets) set = sets->post[0];
             }
             const void* push = step.push;
             // A Style in the post block's push (bits 28-29, set only when the grade pipelines exist): its grade
@@ -2750,21 +3447,36 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                     if (!set) set = use->set;
                     if (use == impl_->graph_post) use = &impl_->post_grade;
                     else if (use == &t.post) use = &t.post_grade;
-                    else if (use == &t.post_pp[0] || use == &t.post_pp[1]) use = &t.post_grade_pp[use - t.post_pp];
+                    else if (nrvk::Kernel* g = impl_->grade_of(use)) use = g;
                     else throw std::runtime_error("Style grade: no grade pipeline for this post block");
+                    // Style Grade Acceleration: the same grade in closed form (its twin, the same set)
+                    const nrvk::Kernel* table = use;
+                    if (impl_->style_grade_accel && impl_->style_grade_accel_on) use = impl_->accel_of(use);
+                    const int form = use != table ? 2 : 1;   // (said in the log when it changes)
+                    if (form != impl_->grade_form_said) {
+                        impl_->grade_form_said = form;
+                        nr::logf("[nr] Style grade: %s", form == 2 ? "in closed form (Style Grade Acceleration)" : "step by step");
+                    }
                 }
             }
             // This frame's noise seed, computed in the shader: the precomputed
             // field is seed 0's.
             uint8_t pre_push[kPrePushBytes];
-            if ((temporal ? step.k == t.original_pre : !mask && step.k == impl_->plain_pre) && pre_seed) {
+            const bool pre_step = temporal ? step.k == t.original_pre
+                                           : mask ? step.k == impl_->original_pre : step.k == impl_->plain_pre;
+            if (pre_step && (pre_seed || (s.noise_real && !s.noise_jobs.empty()))) {
                 if (step.push_bytes != kPrePushBytes)
                     throw std::runtime_error("temporal pre block: unexpected push size");
-                const uint32_t no_field = 0;
+                // seed 0 reads the table when there is one (NrSession::noise_buf); any other seed computes
+                const uint32_t field = pre_seed ? 0u : s.noise_jobs.front().off;
                 std::memcpy(pre_push, push, kPrePushBytes);
-                std::memcpy(pre_push + kPreSeedAt, &pre_seed, 4);
-                std::memcpy(pre_push + kPreNoiseFieldAt, &no_field, 4);
+                if (pre_seed) std::memcpy(pre_push + kPreSeedAt, &pre_seed, 4);
+                std::memcpy(pre_push + kPreNoiseFieldAt, &field, 4);
                 push = pre_push;
+            }
+            if (pre_step && !s.noise_real && !s.noise_jobs.empty()) {
+                impl_->seed0_run = pre_seed ? 0u : impl_->seed0_run + 1u;
+                if (impl_->seed0_run >= 2u) impl_->want_noise = true;
             }
             dispatch(cmd, *use, step.gx, step.gy, step.gz, push, step.push_bytes, set);
             // Execution-only between network steps when the arena is coherent,
@@ -2772,31 +3484,33 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             // stays full, because the passes that follow it are not part of
             // either contract - they were not built with device-scoped loads
             // and the arena is not the only thing they read.
-            const bool last = i + 1 >= s.steps.size();
+            const bool last = i + 1 >= s.steps.size() || (cut && i + 1 == cut->actual_before_step);
             // C=512 dispatches joined by tile counters (nr_graph.cpp NR_TCHAIN) have no barrier.
             if (!last && i < s.runner.no_barrier_after.size() && s.runner.no_barrier_after[i]) continue;
             compute_barrier(cmd, s.runner.exec_barrier && !last,
                             s.runner.inv_barrier && !last);
         }
+        while (cut && cut->actual_before_step == s.steps.size()) {
+            compute_barrier(cmd);
+            if (c.network_timestamp) c.network_timestamp(cmd, false);
+            cmd = cut->second; cut = cut->next;
+            compute_barrier(cmd);
+            if (c.network_timestamp) c.network_timestamp(cmd, true);
+        }
         if (time_net) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing, net_query + 1);
         if (c.network_timestamp) c.network_timestamp(cmd, false);
         if (snapshot) c.model_capture(cmd, shot_in, shot_out, true);
-    }
-    if (reuse_frame && !reuse_skip) {
-        // Keep this network frame's edit for the frames that skip it.
-        struct { uint32_t w, h; } sp{nw, nh};
-        dispatch(cmd, impl_->reuse_store, (nw + 7) / 8, (nh + 7) / 8, 1, &sp, sizeof sp);
-        compute_barrier(cmd);
-        impl_->reuse_have = true;
-        impl_->reuse_since = 0;
     }
     if (temporal) {
         // The latch is set after every recorded frame and `reset` never clears
         // it: reset suppresses consumption, it does not un-write the buffer.
         if (fs) { fs->latch = true; fs->parity ^= 1u; }
         else { t.latch = true; t.parity ^= 1u; }
-        // The post variant wrote this frame's history into the other image.
-        if (t.pingpong && !reuse_skip) t.hcur ^= 1u;
+        // The post variant wrote this frame's history into the other image (hwrite, now the feature's).
+        if (t.pingpong) {
+            t.hcur = t.hwrite;
+            if (fs && impl_->rotation()) { impl_->slot_pairs[temporal->feature] = {t.hread, t.hwrite}; fs->slot = int(t.hwrite); }
+        }
         if (history_consumed) *history_consumed = gate;
     }
     impl_->check_record(cmd);
@@ -2808,7 +3522,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         s.ctx.destroy(impl_->retiring[i].first);
         impl_->retiring.erase(impl_->retiring.begin() + long(i));
     }
-    info.network_dispatches = reuse_skip ? 0u : uint32_t(s.steps.size()) * passes;
+    info.network_dispatches = uint32_t(s.steps.size()) * passes;
     if (c.apply_model) {
         if (mask) {
             struct { uint32_t w,h;float intensity; } push{frame.width,frame.height,c.intensity};
@@ -2842,8 +3556,8 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
             barrier(cmd,encoded.handle,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
-            vkCmdBlitImage(cmd,out,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           encoded.handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_NEAREST);
+            nrvk::blit(s.ctx.physical, s.ctx.device, cmd, out, s.surf0.format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       encoded.handle, encoded.format, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
             barrier(cmd,encoded.handle,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
@@ -2853,8 +3567,8 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
                     VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT);
         } else if (impl_->transfer == Transfer::DirectBlit) {
-            vkCmdBlitImage(cmd, out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           wb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+            nrvk::blit(s.ctx.physical, s.ctx.device, cmd, out, s.surf0.format, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, wb,
+                       tgt ? tgt->format : frame.format, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
         } else {
             vkCmdCopyImage(cmd, out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            wb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -2896,7 +3610,7 @@ ControlMaskResult Runtime::record_all(VkCommandBuffer cmd, const ColourFrame& fr
         impl_->incheck.end(s.ctx, cmd, tgt && (tgt->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? *tgt : frame, *engine, impl_->temporal.flow[0], impl_->temporal.depth,
                            depth_direct, game_depth && !impl_->depth_unread,
                            history_consumed && *history_consumed, impl_->mw, impl_->mh, mv_direct);
-    if (impl_->timing_ok) {
+    if (impl_->timing_ok && !split) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, impl_->timing,
                             timing_slot * impl_->timing_stride + 1);
         impl_->slot_passes[timing_slot] = impl_->split_timing ? passes : 0;
@@ -2918,13 +3632,6 @@ void set_input_check(bool on, const std::string& folder, int pictures) {
                      folder.empty() ? "(none)" : folder.c_str());
 }
 
-bool Runtime::reuse_allowed() const { return impl_->reuse; }
-Runtime::ReuseCounts Runtime::reuse_counts() {
-    const ReuseCounts n{impl_->reuse_ran, impl_->reuse_skipped, impl_->reuse_gate_trips, impl_->reuse_motion_sum,
-                        impl_->reuse_motion_samples, impl_->reuse_motion_peak};
-    impl_->reuse_motion_sum = 0; impl_->reuse_motion_samples = 0; impl_->reuse_motion_peak = 0;
-    return n;
-}
 float Runtime::last_gpu_ms() const { return impl_->gpu_ms; }
 float Runtime::average_gpu_ms() const { return impl_->gpu_ms_avg; }
 float Runtime::average_network_ms() const { return impl_->split_timing ? impl_->net_ms_avg : 0.0f; }

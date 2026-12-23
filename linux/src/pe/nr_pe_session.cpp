@@ -1,8 +1,15 @@
+#include "nr_frame_pair.hpp"
+#include "nr_frame_chain.hpp"
+#include "nr_path_win.hpp"
 #include "nr_pe_session.hpp"
 #include "nr_pe_events.hpp"
+#include "nr_pe_stats.hpp"
 #include "nr_gpu_completion.hpp"
+#include "nrvk.hpp"   // nrvk::blit, compute_only_recording
 #include "nr_wilsjo2.hpp"
 #include "nr_wilsjo2_flow.hpp"
+#include "nr_frame_reuse.hpp"
+#include "nr_frame_reuse_policy.hpp"
 #include "nr_vram_tag.hpp"
 #include "nr_vram_ledger.hpp"
 #include "nr_ini_network.hpp"
@@ -19,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <cstdio>
@@ -28,10 +36,44 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace nr::pe {
 namespace {
+// Session::note_frame_generation / note_hud_fix / frames_delayed (NRFrameReuse's even frames at the Present)
+std::atomic<const char*> g_fg_reason{frame_reuse::fg_unsynced};
+
+// Frame reuse's network in parts (nr_frame_reuse.hpp Stage::Split): cut k - in the steps of every pass together - ends the
+// part before it, the steps from it on go into cb[k] (the two-sided stage: one cut at its share; the unidirectional stage:
+// N - 1 cuts at k / N). `pass` records one pass [lo, lo + steps): `cur` moves into the part of every cut at or before lo; a
+// pass with cuts inside is recorded split (the runtime's NetworkSplit chain), `cur` is then the last part's recording.
+struct ReuseCuts {
+    VkCommandBuffer cb[8]{}; uint32_t at[8]{}; uint32_t n = 0, next = 0;
+    void make(const frame_reuse::Stage::Split& s, uint32_t total) {
+        n = next = 0;
+        if (!s.tail) return;
+        cb[n] = s.tail; at[n] = uint32_t(std::lround(double(s.cuts ? s.cuts[0] : s.share) * total)); ++n;
+        for (uint32_t r = 0; r < s.rest_count && n < 8; ++r, ++n) {   // (the stage's balanced cuts where it has them)
+            cb[n] = s.rest[r]; at[n] = uint32_t(std::lround((s.cuts ? double(s.cuts[r + 1]) : double(s.share) * double(r + 2)) * total));
+        }
+    }
+    template <class Plain, class Split> void pass(uint32_t lo, uint32_t steps, VkCommandBuffer& cur, Plain plain, Split split) {
+        while (next < n && at[next] <= lo) cur = cb[next++];
+        NetworkSplit chain[8]; uint32_t m = 0;
+        while (next < n && at[next] < lo + steps) {
+            chain[m] = NetworkSplit{cb[next], at[next] - lo, 0};
+            if (m) chain[m - 1].next = &chain[m];
+            ++m; ++next;
+        }
+        if (m) { split(cur, chain[0]); cur = chain[m - 1].second; } else plain(cur);
+    }
+};
+std::atomic<int> g_frame_generation{0};
+std::atomic<bool> g_hud_fix{false};
+std::atomic<int64_t> g_frames_delayed_ms{0};   // when a Present's NRFrameReuse last ran even (steady clock, ms; 0 not)
+std::atomic<int> g_next_frames_delay{0};
+std::atomic<int> g_frames_delay{0};            // ... and by how many frames its pictures came late then (1, or 2 two-sided)
 
 using nr::pe::log;
 
@@ -86,15 +128,19 @@ std::string address_space_report() {
 
 }  // namespace
 
-// The network a runtime config builds (RuntimeConfig::network / int4_mixed), as nr::NetworkChoice.
+// The network a runtime config builds (RuntimeConfig::network / layers), as nr::NetworkChoice.
 static int config_net(const RuntimeConfig& c) {
 #if NR_INT4
-    if (c.network != 1 && c.int4_mixed == 1) return nr::kSilverAardwoldInt4;
+    if (c.network == 3) return nr::network_with_layers(nr::kSilverAardwoldOptimized, std::max(c.layers, 0));
+#else
+    if (c.network == 3) return nr::kSilverAardwoldOptimizedFp8;
 #endif
-    return c.network == 2 ? nr::kSmallFp8Experimental : c.network == 1 ? nr::kSmallFp8 : nr::kSilverAardwold;
+    if (c.network == 2) return nr::network_with_layers(nr::kSmallFp8Optimized, std::max(c.layers, 0));
+    return c.network == 1 ? nr::kSmallFp8 : nr::kSilverAardwold;
 }
 
 struct Session::Impl {
+    bool raw_call = false;   // Session::set_raw_call: the network plain this call (no Style grade)
     std::string root;
     std::string status;
     // ---- one built network per extent ----------------------------------------
@@ -121,7 +167,6 @@ struct Session::Impl {
         // layer's (the ReShade route's layers each have their own).
         std::map<int, std::chrono::steady_clock::time_point> layers;
         int net{};     // the network it runs (nr::NetworkChoice)
-        bool reuse{};  // RuntimeConfig::reuse
         uint64_t used{};   // LRU stamp
         std::chrono::steady_clock::time_point last{};   // when it was last selected
         bool light{};      // built inside a recording (inframe): its images in its network memory's heap
@@ -135,6 +180,22 @@ struct Session::Impl {
     // kNetIdle is that layer's: neither the drops of a finished build nor the per-kind limit take it (a slow frame
     // during a build - 32-bit games - is longer than kIdleDrop); short memory is still the residency's.
     std::map<int, std::chrono::steady_clock::time_point> layer_seen;
+    // Unidirectional frame reuse keeps its network's values in the network's working memory from one frame to the next
+    // (its parts): another layer (seen within kNetIdle) whose network runs in the same memory - the same runtime, or an
+    // activation arena lent to it - would overwrite them
+    bool uni_memory_shared(const Runtime* rt) const {
+        if (!rt) return true;
+        const auto mine = rt->act_arena();
+        const void* id = mine ? act_arena_id(*mine) : nullptr;
+        const auto now = std::chrono::steady_clock::now();
+        for (const Built& b : cache) {
+            if (!b.runtime) continue;
+            const auto a = b.runtime->act_arena();
+            if (b.runtime.get() != rt && !(id && a && act_arena_id(*a) == id)) continue;
+            for (const auto& [layer, at] : b.layers) if (layer != call_layer && now - at < kNetIdle) return true;
+        }
+        return false;
+    }
     bool chain_active(std::chrono::steady_clock::time_point now) const {
         int n = 0;
         for (const auto& [layer, at] : layer_seen) n += now - at < kNetIdle;
@@ -145,7 +206,7 @@ struct Session::Impl {
         for (const auto& [layer, at] : b.layers) if (now - at < kNetIdle) return true;
         return false;
     }
-    // Networks of one [Int4Mixed] kind kept at once (see the adoption in ensure_runtime_), and runtimes: those built
+    // Networks of one kind (a network at one level of its optimized layers) kept at once (see the adoption in ensure_runtime_), and runtimes: those built
     // from another's network (Runtime::share_for, an extent with the same working extent) hold their own images only.
     static constexpr size_t kMaxResident = 2;
     static constexpr size_t kMaxEntries = 4;
@@ -175,19 +236,24 @@ struct Session::Impl {
     uint64_t inframe_built{}, plans_built{};
     double inframe_ms_max{};
     bool same_config_but_format(const Built& e) const { return same_config(e, e.format); }
-    bool same_config(const Built& e, VkFormat f) const { return e.format == f && e.net == net_want && e.reuse == reuse_want; }
+    bool same_config(const Built& e, VkFormat f) const { return e.format == f && e.net == net_want; }
     // The network a runtime runs (nr::NetworkChoice).
     static int net_of(const Runtime& r) {
 #if NR_INT4
-        if (r.int4_mixed()) return nr::kSilverAardwoldInt4;
+        if (r.silver_aardwold_optimized()) return nr::network_with_layers(nr::kSilverAardwoldOptimized, r.layers());
 #endif
-        if (r.experimental()) return nr::kSmallFp8Experimental;
-        return r.network() == NetworkModel::Small ? nr::kSmallFp8 : nr::kSilverAardwold;
+        if (r.silver_aardwold_optimized()) return nr::kSilverAardwoldOptimizedFp8;
+        if (r.small_fp8_optimized()) return nr::network_with_layers(nr::kSmallFp8Optimized, r.layers());
+        return r.network() == NetworkModel::SmallFp8 ? nr::kSmallFp8 : nr::kSilverAardwold;
     }
     RuntimeConfig make_config(uint32_t w, uint32_t h, VkFormat f) const;
     HostDevice make_host() const;
+    // Who recorded each feature last, across this session's runtimes (Runtime::record carries / restarts a feature
+    // that moved to another runtime: [Network] Resize History, read once a second by resize_history_poll)
+    std::shared_ptr<FeatureOwners> feature_owners = std::make_shared<FeatureOwners>();
+    void resize_history_poll();
     TemporalConfig make_temporal() const {
-        TemporalConfig temporal; temporal.enable = true;
+        TemporalConfig temporal; temporal.enable = true; temporal.owners = feature_owners;
         temporal.history_strength = history_strength;
         return temporal;
     }
@@ -208,6 +274,29 @@ struct Session::Impl {
                std::chrono::steady_clock::now() - last_resize < kDrsActive;
     }
     void prefetch();
+    // prefetch() goes on this long after the last resize, not only kDrsActive: a game that resizes in short bursts (an
+    // aim's zoom: a few frames, then seconds at one size) gave it one or two plans a burst, the whole range never.
+    // Plans are CPU work and host memory only (no device memory), one at a time, within the sizes the game has used.
+    static constexpr std::chrono::seconds kDrsPrefetch{30};
+    bool drs_recent() const {
+        return last_resize != std::chrono::steady_clock::time_point{} &&
+               std::chrono::steady_clock::now() - last_resize < kDrsPrefetch;
+    }
+    // Frame sizes that passed through while the one build slot was busy with something else (another size's plan, a
+    // prefetch): planned next, the newest first, before prefetch() guesses. The sizes a game actually visits - an aim's
+    // zoom steps, which it visits again the next time - are the ones worth the slot (a plan takes ~1 s in a busy game
+    // on Windows, so a visit of a few tenths of a second never got its own). One entry per working extent and format.
+    struct Demand { uint32_t w{}, h{}, ww{}, wh{}; VkFormat format{}; int net{}; };
+    std::vector<Demand> demanded;
+    static constexpr size_t kMaxDemanded = 16;
+    uint64_t demand_planned{};
+    void note_demand(uint32_t w, uint32_t h, VkFormat f);
+    bool plan_demanded();
+    // The biggest frame each feature has asked for: prefetch() plans nothing bigger (or bigger than the game's guides),
+    // a plan above the game's render size is never used and takes the slot from one that is.
+    std::map<uint64_t, std::pair<uint32_t, uint32_t>> feature_max;
+    // Why frames passed through since the last 10 s line (the status of each), for that line.
+    std::map<std::string, uint64_t> pass_why;
     // A whole network while the size moves gets this much room by area (1.25 linear): the plans of a sweep up to that
     // run in it instead of each asking for a bigger network.
     static constexpr double kDrsCapacity = 1.5625;
@@ -221,12 +310,13 @@ struct Session::Impl {
     bool resize_history{};
     std::chrono::steady_clock::time_point resize_history_read{};
     // The runtime each feature ran on last, and the one before it (the size before a resize).
-    std::map<uint64_t, Runtime*> feature_runtime, feature_prev_runtime;
-    uint64_t carried{};
+    std::map<uint64_t, Runtime*> feature_runtime;
     // The last RenoDX-style frame's decisions (renodx::Stage::facts), for the menus' engine-data panel.
     renodx::Stage::Facts renodx_facts{};
     bool renodx_facts_known{};
-    bool carry(VkCommandBuffer cmd, uint64_t feature);
+    uint32_t reuse_state{};          // frame reuse on the last RenoDX run (Session::State::reuse)
+    float reuse_share{-1.f};
+    std::string reuse_note_ui;
     // The feature being evaluated, and the network memory each feature last ran in: a new frame size of a feature
     // takes its memory again when it fits (OptiScaler's NR before and after the upscaler keep one each, and one
     // stream does not move between memories).
@@ -263,7 +353,7 @@ struct Session::Impl {
     // Evicted networks wait here before they are destroyed. run_after and run_present record the network into
     // the game's own command list (vkd3d-proton's command buffer), which the game submits and the GPU runs frames
     // later: a network that served the previous frame can still be read by the GPU when its replacement is
-    // adopted (the [Int4Mixed] switch, a resolution change). Destroying it then frees memory under in-flight work
+    // adopted (an Optimized layers switch, a resolution change). Destroying it then frees memory under in-flight work
     // and hangs the GPU. Freed after kRetireCalls more evaluations and kRetireTime, far past any frame in flight.
     struct Retired { std::unique_ptr<Runtime> runtime; uint64_t call; std::chrono::steady_clock::time_point at; };
     std::vector<Retired> retired;
@@ -271,6 +361,25 @@ struct Session::Impl {
     // Evaluations that ran the network and that passed the frame through (building, freeing, failed): in the log
     // every kPassLog while NR is asked for, and for the whole session at its end.
     uint64_t ran{}, passed{}, ran_total{}, passed_total{};
+    // ensure_runtime counted this call's evaluation as run (the network ready); frame reuse refusing it after that (the frame
+    // through without NR) counts it as passed instead (reuse_passed, from record_renodx / record_wilsjo2's end)
+    bool ran_pending = false;
+    void reuse_passed(const std::string& why) {
+        if (ran) --ran;
+        ++passed; ++pass_why["frame reuse: " + why];
+        nr::pe::stats::reclassify(call_layer, "frame reuse: " + why);
+    }
+    // A frame reuse group that cannot run after all (a member could not add its part): the members counted as run at
+    // their calls go back to passed
+    void group_broken(frame_pair::PresentAge* age) {
+        if (!age) return;
+        const std::string why = "frame reuse: Waiting for the other frame reuse layers";
+        for (int layer : age->group_counted) {
+            nr::pe::stats::reclassify(layer, why);
+            if (ran) { --ran; ++passed; ++pass_why[why]; }
+        }
+        age->group_counted.clear();
+    }
     bool totals_logged{};   // Session::log_totals
     std::chrono::steady_clock::time_point pass_logged{};
     static constexpr std::chrono::seconds kPassLog{10};
@@ -325,11 +434,39 @@ struct Session::Impl {
     void poll_offload();
     // RAM below max(2 GiB, 10 %) available: offloaded networks are freed, the oldest first.
     static bool ram_short();
+    // NRFrameReuse / a wilsjo2 layer's FrameReuse: around the layer's NR (made at the frame's first use, at its extent,
+    // format and guide sizes); the settings it last ran with (any change restarts it); why it cannot run (noted once per
+    // change). `S`: the layer's settings (renodx::Settings, nr::wilsjo2::Settings).
+    // What a stacked arrangement's pass-1 runtime was made from (first_pass_runtime): the network memory, extent, format
+    struct OneOf { const void* net{}; uint32_t w{}, h{}; VkFormat format{}; bool own{}; };
+    template <class S> struct ReuseFields {
+        std::unique_ptr<frame_reuse::Stage> reuse;
+        S reuse_settings{};
+        std::string reuse_note;
+        std::set<std::string> reuse_said;   // the reasons it could not run, said once each
+        std::string reuse_ui;               // NR Control's line while it cannot run
+        std::chrono::steady_clock::time_point alloc_retry_after{};
+        std::string reuse_failed;           // last allocation error, while the retry interval elapses
+        frame_reuse::Stage::Stats reuse_window{};   // the GPU's decisions at the start of NR Control's window
+        float reuse_share = -1.f;           // the share of frames with NR over the last window, < 0 none yet
+        uint64_t reuse_pauses{};            // frames it was paused for a passing reason (no vectors / depth: menus)
+        uint32_t reuse_passing{};           // frames in a row with a passing reason (said from kReusePassingSaid on)
+        uint64_t reuse_frames{}, reuse_epoch{};
+        frame_reuse::Stage::Stats reuse_logged{};   // the GPU's decisions at the last log line
+        VkFormat reuse_motion_format{}, reuse_depth_format{};   // the guides' formats it was made for (a change remakes it)
+        // (a dynamic resolution) the most the frames may be (the game's guides' allocation, set by the caller; 0 unknown), and
+        // whether the frame size has moved - then its next stage is made for sizes up to that and records any frame inside it
+        uint32_t reuse_cap_w{}, reuse_cap_h{};
+        bool reuse_drs{};
+    };
     // The RenoDX-style option: one stage per feature, made at the frame's extent, format and HDR judgement.
     // A replaced or released one is kept for kRetireCalls more evaluations and kRetireTime, as networks are.
-    struct RenoDXEntry {
+    struct RenoDXEntry : ReuseFields<renodx::Settings> {
+        ReuseFields<renodx::Settings> pair_fields;
         std::unique_ptr<renodx::Stage> stage;
         uint32_t w{}, h{}, nw{}, nh{}, present{};
+        uint64_t resized{};   // (sizes it was resized to in place: the first one said in the log)
+        bool drs{};           // the frame size has moved (a dynamic resolution): its stages made for the game's whole range
         VkFormat format{VK_FORMAT_UNDEFINED};
         bool hdr{};
         // RenoDX's CommitNrResolution: the network's extent in use, and one the game's guides moved to waiting
@@ -338,13 +475,52 @@ struct Session::Impl {
         float scale{-1.0f};
         bool follow{};
         uint32_t stack{1};   // the model passes its stack last ran: pass k > 0 keeps a history of its own
+        // NRSpatialCompression: this frame's packed layout (renodx_extent; the network's extent is its model extent when
+        // active), and the one the stage was made for ("" inactive)
+        renodx::SpatialLayout spatial;
+        std::string stage_spatial;
+        // A replacement with an unsubmitted split still owns both its images and its network recording.
+        std::unique_ptr<renodx::Stage> finishing_stage;
+        std::unique_ptr<frame_reuse::Stage> finishing_reuse;
+        // Unidirectional frame reuse with a stack (uni_stacked): pass 1 runs inside the frame reuse stage (`stage`, set to
+        // pass 1 alone) on `one` - the layer's network in an activation arena of its own (its run in parts stays there
+        // from one frame to the next) - and passes 2.. run whole on every shown frame (`rest`, set to them as a stack of
+        // their own) on the layer's network. `one_of`: what `one` was made from.
+        std::unique_ptr<renodx::Stage> rest;
+        std::unique_ptr<Runtime> one;
+        OneOf one_of;
+        bool own_split = false;   // (its last frame: split with one pass on `one` - another layer shared the network's memory)
     };
     std::map<uint64_t, RenoDXEntry> renodx;
+    // The stacked arrangement's pass-1 runtimes given up (RenoDXEntry::one, W2Entry::one): freed as networks are (Retired)
+    struct RetiredOne { std::unique_ptr<Runtime> runtime; uint64_t call; std::chrono::steady_clock::time_point at; };
+    std::vector<RetiredOne> ones_retired;
+    void retire_one(std::unique_ptr<Runtime>& one) {
+        if (one) ones_retired.push_back({std::move(one), calls, std::chrono::steady_clock::now()});
+    }
+    // ... a stacked arrangement's pass-1 runtime: `one` again when the layer's network (`runtime`), its extent or its
+    // configuration changed - made inside the frame from it; `own`: in an activation arena of its own (RuntimeConfig::own_act:
+    // split - its parts' values stay between frames), else in the network's (single-frame: whole in one frame). False: `why`.
+    bool first_pass_runtime(std::unique_ptr<Runtime>& one, OneOf& of, bool own, std::string* why);
     // ---- wilsjo2 layers of the ReShade route: nr_wilsjo2_flow.hpp, the flow the .asi runs, around the network (which
     // runs network-only, as for RenoDX). Per feature: the flow's state; the surfaces ours, retired once the GPU is done
     // with them (or, without a proof, after 64 evaluations and 2 s).
-    struct W2Surface { VkImage image{}; VkDeviceMemory memory{}; VkFormat format{VK_FORMAT_UNDEFINED}; uint32_t w{}, h{}; };
-    struct W2Entry { nr::wilsjo2::FlowState flow; W2Surface* work{}; uint32_t passes{}; };
+    struct W2Surface { VkImage image{}; VkDeviceMemory memory{}; VkFormat format{VK_FORMAT_UNDEFINED}; uint32_t w{}, h{};
+                       uint32_t pw{}, ph{}; };   // (a dynamic resolution: the picture it holds when smaller; 0 all of it)
+    // (FrameReuse on a wilsjo2 layer of the .asi's Present: ReuseFields, as a RenoDX layer's)
+    struct W2Entry : ReuseFields<nr::wilsjo2::Settings> {
+        ReuseFields<nr::wilsjo2::Settings> pair_fields;
+        nr::wilsjo2::FlowState flow; uint64_t last_present = 0; W2Surface *work{}, *pq_linear{}, *pq_result{}; uint32_t passes{};
+        Preprocess reuse_prep{};   // [Preprocess] its frame reuse last ran with (a change restarts it, as a setting's)
+        // Unidirectional frame reuse with several passes (as RenoDXEntry's): pass 1's flow inside the frame reuse stage
+        // (`flow`) on `one`, passes 2.. as a flow of their own on every shown frame (`rest_flow`) on the layer's network
+        std::unique_ptr<Runtime> one;
+        OneOf one_of;
+        bool own_split = false;   // (its last frame: split with one pass on `one` - another layer shared the network's memory)
+        nr::wilsjo2::FlowState rest_flow;
+        uint64_t rest_present = 0;
+        W2Surface* rest_work{};
+    };
     std::map<uint64_t, W2Entry> w2;
     std::unique_ptr<nr::wilsjo2::Stage> w2_stage;
     // the wilsjo2 Stage could not be made: when (steady ms; 0 never), tried again 5 s later; said once
@@ -352,6 +528,11 @@ struct Session::Impl {
     bool w2_stage_said{};
     float w2_fast_passes = 0.f;                 // the last wilsjo2 run: Passes (fast), Session::state()
     bool w2_fast_fallback = false, w2_motion = false;
+    uint8_t w2_il_missing = 0;
+    bool w2_spatial_missing = false;
+    bool w2_fast_fallback_spatial = false;
+    nr::wilsjo2::FlowFacts w2_facts{};          // the last wilsjo2 run's flow facts (Session::state())
+    bool w2_facts_known = false;
     nr::wilsjo2::SpatialLayout w2_spatial{};    // the last wilsjo2 run's peripheral compression (Session::spatial_layout)
     bool w2_spatial_on = false;
     struct W2Retired { W2Surface* s; nr::gpu::Uses uses; uint64_t call; std::chrono::steady_clock::time_point at; };
@@ -384,6 +565,15 @@ struct Session::Impl {
                          const Controls& controls, Controls* net);
     bool record_wilsjo2(VkCommandBuffer cmd, const ColourFrame& colour, const EngineFrame& engine, const Controls& net,
                         const Session::Wilsjo2Frame& wf);
+    // The flow itself on `colour` in place. `cmd` follows frame reuse's split into its second part (W2Split: the even
+    // frames' network split; `history` < 0 the layer's history strength, else this one).
+    struct W2Split { VkCommandBuffer tail; float share; const VkCommandBuffer* rest = nullptr; uint32_t rest_count = 0;
+                     const float* cuts = nullptr; };
+    // `rest`: the stacked arrangement's passes 2.. (W2Entry rest_flow / rest_work / rest_present; its pass k the stack's
+    // pass k + 1, on that pass's history)
+    bool record_wilsjo2_flow(VkCommandBuffer& cmd, const ColourFrame& colour, const EngineFrame& engine, const Controls& net,
+                             const Session::Wilsjo2Frame& wf, const W2Split* split = nullptr, float history = -1.f,
+                             bool rest = false);
     // The history pass k of a feature's stack runs on (pass 0: the feature's own).
     static uint64_t stack_feature(uint64_t feature, uint32_t k) {
         return k == 0 ? feature : (uint64_t(1) << 62) | (feature << 8) | k;
@@ -412,8 +602,23 @@ struct Session::Impl {
     // The RenoDX-style option's cost for NR Control and the log: a timestamp pair around the whole stage and one
     // around each pass's network, in the same frame, a ring of frames read back without waiting, averaged as the
     // runtime averages its own (the runtime's own timing covers one pass at a time).
-    static constexpr uint32_t kStageSlots = 8, kStageQueries = 2 + 2 * renodx::kMaxUnlockedPasses;
+    // A slot: start, end, a pair a network pass (its first part when split), then the pairs of the second parts the
+    // recording before left to run in this one (NRFrameReuse's even frames: their network time is this slot's).
+    // (an unsplit network run in parts at the Present - PresentPieces: each part a pair, up to Stage::kMaxPieces - 1 more)
+    static constexpr uint32_t kStageSlots = 8, kStagePairs = renodx::kMaxUnlockedPasses + frame_reuse::Stage::kMaxPieces - 1,
+                              kStageCarriedAt = 2 + 2 * kStagePairs,
+                              kStageQueries = kStageCarriedAt + 2 * renodx::kMaxUnlockedPasses;
+    uint32_t stage_slot_carried[kStageSlots] = {};   // second-part pairs written into the slot
     VkQueryPool stage_timing{};
+    // Unidirectional frame reuse: the network's parts 3.. run in later recordings (one a frame) - each a pair of its own here,
+    // reset in its own recording, read once its frame is long done (`due`: the stage readings by then); its time goes into
+    // its layer's network share at the next stage reading (part_ticks)
+    static constexpr uint32_t kPartPairs = 32;
+    VkQueryPool part_timing{};
+    struct PartPair { bool used{}; int layer{}; uint32_t gen{}; uint64_t due{}; };
+    PartPair part_pairs[kPartPairs]{};
+    uint32_t part_next{};
+    std::map<int, uint64_t> part_ticks;
     bool stage_timing_tried{};
     double stage_timestamp_ns{};
     uint32_t stage_slot{};
@@ -423,6 +628,7 @@ struct Session::Impl {
     // its last run was timed here (else the runtime's own timing is its cost)
     struct StageAverage {
         float ms{}, net_ms{};
+        float net_run_ms{};   // ... of its recordings with a network run (frame reuse's rebuilt frames have none)
         bool renodx_timed{};
         std::chrono::steady_clock::time_point seen{};   // its last reading
     };
@@ -434,7 +640,9 @@ struct Session::Impl {
     int call_layer{};
     // Session::outer_begin / outer_end: their own ring, in the stage's pool after the stage's queries
     static constexpr uint32_t kOuterSlots = 16;
-    static constexpr uint32_t kOuterPasses = 32;   // network recordings timed inside one run (wilsjo2: up to 30 passes)
+    // network recordings timed inside one run (wilsjo2: up to 30 passes; an unsplit network in parts at the Present -
+    // PresentPieces: a pair each part, up to Stage::kMaxPieces - 1 more)
+    static constexpr uint32_t kOuterPasses = 32 + frame_reuse::Stage::kMaxPieces - 1;
     static constexpr uint32_t kOuterQueries = 2 + 2 * kOuterPasses;
     VkQueryPool outer_timing{};
     bool outer_tried{}, outer_open{};
@@ -443,7 +651,12 @@ struct Session::Impl {
     int outer_slot_layer[kOuterSlots]{};
     uint32_t outer_slot_gen[kOuterSlots]{};
     uint32_t outer_slot_passes[kOuterSlots]{};
+    // a frame reuse stage ran in the open outer run (a wilsjo2 layer's): a rebuilt frame's run has no network and
+    // counts as 0 ms of it, as a RenoDX stage's (a split network's second part is timed in its first part's slot)
+    bool outer_reuse{};
+    bool outer_slot_reuse[kOuterSlots]{};
     std::map<int, float> outer_avg, outer_net_avg;
+    std::map<int, float> outer_net_run;   // ... of its runs with a network run
     // When each layer's outer run was last recorded: an average is the layer's only while its runs go on (a layer that
     // was wilsjo2 and is RenoDX now, or removed and added again, must not show the old run's time for good)
     std::map<int, std::chrono::steady_clock::time_point> outer_seen;
@@ -485,7 +698,7 @@ struct Session::Impl {
         const float ms = float(double(stamps[1] - stamps[0]) * stage_timestamp_ns / 1e6);
         float& a = outer_avg[outer_slot_layer[outer_slot]];
         a = a > 0.0f ? a + (ms - a) * 0.1f : ms;
-        if (!outer_slot_passes[outer_slot]) return;
+        if (!outer_slot_passes[outer_slot] && !outer_slot_reuse[outer_slot]) return;
         uint64_t net = 0;
         for (uint32_t p = 0; p < outer_slot_passes[outer_slot]; ++p)
             if (stamps[3 + 2 * p] > stamps[2 + 2 * p]) net += stamps[3 + 2 * p] - stamps[2 + 2 * p];
@@ -497,9 +710,22 @@ struct Session::Impl {
                     (unsigned long long)stamps[2 + 2 * p], (unsigned long long)stamps[3 + 2 * p], stage_timestamp_ns);
         float& b = outer_net_avg[outer_slot_layer[outer_slot]];
         b = b > 0.0f ? b + (net_ms - b) * 0.1f : net_ms;
+        if (net_ms > 0.0f) { float& r = outer_net_run[outer_slot_layer[outer_slot]]; r = r > 0.0f ? r + (net_ms - r) * 0.1f : net_ms; }
     }
     void read_stage_timing() {
         if (stage_recorded <= kStageSlots) return;
+        for (uint32_t i = 0; part_timing && i < kPartPairs; ++i) {   // (the parts 3.. that ran: their time to their layers)
+            PartPair& pp = part_pairs[i];
+            if (!pp.used || stage_recorded < pp.due) continue;
+            uint64_t t[2] = {};
+            if (vkGetQueryPoolResults(handles.device, part_timing, 2 * i, 2, sizeof t, t, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                if (t[1] > t[0] && pp.gen == layer_gen[pp.layer]) part_ticks[pp.layer] += t[1] - t[0];
+                pp.used = false;
+            } else if (stage_recorded > pp.due + 64) {
+                pp.used = false;   // (never ran: a run left in parts)
+            }
+        }
         const uint32_t n = 2 + 2 * stage_slot_passes[stage_slot];
         uint64_t stamps[kStageQueries] = {};
         if (vkGetQueryPoolResults(handles.device, stage_timing, stage_slot * kStageQueries, n, n * sizeof(uint64_t), stamps,
@@ -509,6 +735,15 @@ struct Session::Impl {
         uint64_t net = 0;
         for (uint32_t p = 0; p < stage_slot_passes[stage_slot]; ++p)
             if (stamps[3 + 2 * p] > stamps[2 + 2 * p]) net += stamps[3 + 2 * p] - stamps[2 + 2 * p];
+        if (auto pt = part_ticks.find(stage_slot_layer[stage_slot]); pt != part_ticks.end()) { net += pt->second; pt->second = 0; }
+        if (const uint32_t c = stage_slot_carried[stage_slot]) {   // the second parts run in this recording
+            uint64_t carried[2 * renodx::kMaxUnlockedPasses] = {};
+            if (vkGetQueryPoolResults(handles.device, stage_timing, stage_slot * kStageQueries + kStageCarriedAt, 2 * c,
+                                      2 * c * sizeof(uint64_t), carried, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+                return;
+            for (uint32_t p = 0; p < c; ++p)
+                if (carried[1 + 2 * p] > carried[2 * p]) net += carried[1 + 2 * p] - carried[2 * p];
+        }
         const float ms = float(double(stamps[1] - stamps[0]) * stage_timestamp_ns / 1e6);
         const float net_ms = float(double(net) * stage_timestamp_ns / 1e6);
         if (std::getenv("NR_LAYER_TIMING_DIAG"))
@@ -523,6 +758,7 @@ struct Session::Impl {
         a.seen = now;
         a.ms = first ? ms : a.ms + (ms - a.ms) * 0.1f;
         a.net_ms = first ? net_ms : a.net_ms + (net_ms - a.net_ms) * 0.1f;
+        if (net_ms > 0.0f) a.net_run_ms = a.net_run_ms > 0.0f && !first ? a.net_run_ms + (net_ms - a.net_run_ms) * 0.1f : net_ms;
     }
     bool stage_timing_ready() {
         if (stage_timing_tried) return stage_timing != VK_NULL_HANDLE;
@@ -538,6 +774,8 @@ struct Session::Impl {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = kStageSlots * kStageQueries;
         if (vkCreateQueryPool(handles.device, &qi, nullptr, &stage_timing) != VK_SUCCESS) stage_timing = VK_NULL_HANDLE;
+        qi.queryCount = 2 * kPartPairs;
+        if (stage_timing && vkCreateQueryPool(handles.device, &qi, nullptr, &part_timing) != VK_SUCCESS) part_timing = VK_NULL_HANDLE;
         return stage_timing != VK_NULL_HANDLE;
     }
     // RenoDX's NR screenshot (nr_screenshot.hpp): one capture's two readbacks in one host-visible buffer (the image
@@ -570,6 +808,10 @@ struct Session::Impl {
         sh.mapped = nullptr; sh.buffer = VK_NULL_HANDLE; sh.memory = VK_NULL_HANDLE; sh.done = VK_NULL_HANDLE;
     }
     // Readbacks for a w x h pair of `format`, stamped (nr_screenshot.hpp); null when anything fails.
+    // The NR screenshot of a session wilsjo2 layer at the upscaler (as Session::capture_begin / capture_end): the frame
+    // before NR copied out (null: none wanted, or it cannot be taken), then after it
+    std::unique_ptr<Shot> w2_capture_begin(VkCommandBuffer cmd, const ColourFrame& f, uint8_t hdr_mode, const char* path);
+    void w2_capture_end(VkCommandBuffer cmd, std::unique_ptr<Shot> sh, const ColourFrame& f);
     std::unique_ptr<Shot> shot_prepare(uint32_t w, uint32_t h, VkFormat format, VkFormat pre = VK_FORMAT_UNDEFINED) {
         auto sh = std::make_unique<Shot>();
         sh->bytes = uint64_t(w) * h * std::max(screenshot::bytes_per_pixel(format), screenshot::bytes_per_pixel(pre));
@@ -910,24 +1152,72 @@ struct Session::Impl {
         diag_slot->pending = true;
         diag_slot = nullptr;
     }
-    struct RenoDXRetired { std::unique_ptr<renodx::Stage> stage; uint64_t call; std::chrono::steady_clock::time_point at; };
+    // (a stage's frame reuse goes with it: its anchored answers belong to that stage's histories)
+    struct RenoDXRetired { std::unique_ptr<renodx::Stage> stage; uint64_t call; std::chrono::steady_clock::time_point at;
+                           std::unique_ptr<frame_reuse::Stage> reuse; };
     std::vector<RenoDXRetired> renodx_retired;
-    void retire_stage(std::unique_ptr<renodx::Stage> stage) {
-        if (stage) renodx_retired.push_back({std::move(stage), calls, std::chrono::steady_clock::now()});
+    void retire_stage(std::unique_ptr<renodx::Stage> stage, std::unique_ptr<frame_reuse::Stage> reuse = {}) {
+        if (reuse) reuse->cancel();
+        if (stage || reuse) renodx_retired.push_back({std::move(stage), calls, std::chrono::steady_clock::now(), std::move(reuse)});
     }
+    uint64_t last_advanced_present=0;
+    void advance_terminal(VkCommandBuffer cmd) {
+        auto* at = frame_pair::PresentAge::active;
+        if (!at || at->id==last_advanced_present) return;
+        last_advanced_present=at->id;
+        const auto advance = [&](auto& entries) {
+            for (auto& item : entries) {
+                auto& r = item.second.reuse;
+                if (r && r->pending() && r->can_flush_on(handles.device, access.family)) r->advance(cmd);
+            }
+        };
+        advance(renodx);
+        advance(w2);
+    }
+    void replace_stage(RenoDXEntry& e) {
+        retire_stage(std::move(e.rest));   // (the stacked arrangement's passes 2..: made again with the stage)
+        if (e.reuse && e.reuse->pending()) {
+            // The next record drains this pair before it can schedule another tail for this feature.
+            e.finishing_stage = std::move(e.stage);
+            e.finishing_reuse = std::move(e.reuse);
+        } else {
+            retire_stage(std::move(e.stage), std::move(e.reuse));
+        }
+    }
+    bool finish_replacement(RenoDXEntry& e, VkCommandBuffer cmd) {
+        if (!e.finishing_reuse) return true;
+        const bool compatible = cmd && e.finishing_reuse->can_flush_on(handles.device, access.family);
+        if (compatible) e.finishing_reuse->flush(cmd);
+        retire_stage(std::move(e.finishing_stage), std::move(e.finishing_reuse));
+        return compatible;
+    }
+    frame_reuse::Stage* reuse_stage(VkCommandBuffer cmd, RenoDXEntry& e, const renodx::StageFrame& sf,
+                                    const renodx::Settings& rs, bool neutral, const char* blocked, bool scrgb);
+    // The same for any layer's ReuseFields: `legacy` its Passes legacy, `equal` its settings' compare (a change restarts it).
+    template <class S, class Equal>
+    frame_reuse::Stage* reuse_stage_for(VkCommandBuffer cmd, ReuseFields<S>& e, const renodx::StageFrame& sf, const S& rs,
+                                        bool neutral, const char* blocked, bool scrgb, Equal equal, bool kernel=false);
     bool renodx_runtime(const Controls& controls, uint32_t w, uint32_t h, Controls* c);
+    void renodx_ordinary_extent(uint64_t feature, uint32_t w, uint32_t h, uint32_t guide_w, uint32_t guide_h,
+                                const renodx::Settings& settings, uint32_t* nw, uint32_t* nh);
     void renodx_extent(uint64_t feature, uint32_t w, uint32_t h, uint32_t guide_w, uint32_t guide_h,
                        const renodx::Settings& settings, uint32_t* nw, uint32_t* nh);
+    // cap_w / cap_h: the most the frame may be (a dynamic resolution: the game's guides' allocation; 0 the frame's own)
     renodx::Stage* renodx_stage(uint64_t feature, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh, VkFormat format,
-                                const Session::RenoDXFrame& rf);
+                                const Session::RenoDXFrame& rf, uint32_t cap_w = 0, uint32_t cap_h = 0);
     bool record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, const ColourFrame& colour, const ColourFrame& output,
                        EngineFrame engine, const Controls& c, const Session::RenoDXFrame& rf,
                        const ColourFrame* exposure = nullptr);
     void free_retired_stages() {
         const auto now = std::chrono::steady_clock::now();
         for (size_t i = renodx_retired.size(); i-- > 0;)
-            if (calls - renodx_retired[i].call > kRetireCalls && now - renodx_retired[i].at > kRetireTime && renodx_retired[i].stage->recordings_done())
+            if (calls - renodx_retired[i].call > kRetireCalls && now - renodx_retired[i].at > kRetireTime &&
+                (!renodx_retired[i].stage || renodx_retired[i].stage->recordings_done()) &&
+                (!renodx_retired[i].reuse || renodx_retired[i].reuse->recordings_done())) {
+                if (renodx_retired[i].reuse)
+                    log("[nr] frame reuse's %llu MiB freed", (unsigned long long)(renodx_retired[i].reuse->image_bytes() >> 20));
                 renodx_retired.erase(renodx_retired.begin() + std::ptrdiff_t(i));
+            }
     }
     // The entry in `cache` the run paths are using. Raw, because the cache owns
     // them; null until the first build lands.
@@ -949,6 +1239,10 @@ struct Session::Impl {
     // Our own command buffer, for the paths that are not handed one.
     VkCommandPool pool{};
     VkCommandBuffer own_cmd{};
+    // (run_d3d11) an unsplit frame reuse network run's further parts (PresentPieces): command buffers of `pool`, made when first
+    // wanted, submitted after own_cmd, each alone (own_fence on the last: wait_for_own_cmd covers them)
+    std::vector<VkCommandBuffer> own_pieces;
+    std::vector<VkFence> own_marks;   // (run_d3d11's staged submission: vk_submit_parts_staged; own_fence comes after them)
     // Building the runtime uploads the weights, which is a submit, not a
     // recording. Every path therefore has to find a queue before it can build
     // anything - the earlier code passed VK_NULL_HANDLE here and the runtime
@@ -964,6 +1258,49 @@ struct Session::Impl {
     VkCommandBuffer raw11_cmd[kRaw11]{};
     VkFence raw11_fence[kRaw11]{};
     int raw11_slot = 0;
+    bool dxvk_setup(IUnknown* device);   // DXVK's Vulkan handles and submission queue, once: run_d3d11 / record_raw_d3d11
+    // ReShade's Vulkan path (Session::run_waiting_parts): frame reuse's parts waiting from the Present before run first, in
+    // lists of the session's on ReShade's queue (its own list cannot take a secondary list); the stages made then submit so
+    bool own_part_lists = false, part_said = false;
+    VkQueue part_queue{};
+    uint32_t part_family = UINT32_MAX;
+    uint64_t parts_present = UINT64_MAX;
+    static constexpr int kPartLists = 4;
+    VkCommandPool part_pool{};
+    VkCommandBuffer part_cmd[kPartLists]{};
+    VkFence part_fence[kPartLists]{};
+    int part_slot = 0;
+    bool submit_part(const std::function<void(VkCommandBuffer)>& record);
+    // The ReShade route (Session::pieces_on_queue): an unsplit frame reuse network run's parts after its first (which is in
+    // ReShade's list) in lists of the session's, submitted on ReShade's queue right after the run - ReShade's list flushed
+    // first - each alone (QueuePiecesRun). A ring of slots, each used again once its last part ran.
+    struct QueuePieces { VkQueue vk{}; uint32_t vk_family = UINT32_MAX; ID3D12CommandQueue* d3d12{}; std::function<void()> flush; } qp;
+    static constexpr int kQpSlots = 4;
+    VkCommandPool qp_pool{};
+    uint32_t qp_pool_family = UINT32_MAX;
+    std::vector<VkCommandBuffer> qp_vk[kQpSlots], qp_vk_parts;
+    VkFence qp_fence[kQpSlots]{};
+    std::vector<VkFence> qp_marks[kQpSlots];   // (the staged submission's: vk_submit_parts_staged; each before its slot's fence)
+    std::vector<D3d12PieceList> qp_d3d12[kQpSlots];
+    std::vector<ID3D12GraphicsCommandList*> qp_d3d12_parts;
+    ID3D12Device* qp_d3d12_device{};
+    ID3D12Fence* qp_d3d12_fence{};
+    HANDLE qp_event{};
+    uint64_t qp_d3d12_value = 0, qp_d3d12_done[kQpSlots]{};
+    int qp_slot = 0;
+    bool qp_said = false;
+    bool qp_vk_slot();                          // the slot's ring made and its last use done (Vulkan)
+    bool qp_d3d12_slot(ID3D12Device* device);   // ... (D3D12)
+    void qp_release();
+    struct QueuePiecesRun {   // around a run entry: the parts handed out, then (at its end) submitted
+        Impl& s;
+        ID3D12Device* device;
+        PresentPieces pieces;
+        std::optional<PiecesOn> on;
+        bool active = false;
+        QueuePiecesRun(Impl& impl, ID3D12Device* d3d12_device);
+        ~QueuePiecesRun();
+    };
 
     VkImage vk_output{};
     VkImageView vk_output_view{};
@@ -1027,15 +1364,24 @@ struct Session::Impl {
         }
     }
     bool building{}, build_done{};
+    bool build_whole{};          // the build in the background is a whole one (not from a parked network's memory)
+    // Memory Guard's estimate, measured on this GPU (need_for): what the last whole build of each network took - its
+    // own device-local allocations (nr_vram_ledger.hpp build_totals) - per padded pixel of what it was built for.
+    struct Measured { bool valid{}; double weights{}, act_per_px{}, rest_per_px{}; };
+    Measured measured[nr::kNetworkChoices];
+    double table_scale = 1.0;    // measured / the RDNA4 table, the last build measured: shown for a network not built here yet
+    uint32_t build_tag{};   // the build's id in the ledger (nr::vram::BuildScope); 0: not measured (Memory Guard off)
+    uint64_t build_bytes[nr::vram::kKinds]{};   // its own allocations still held when it ended (set by the build thread)
+    double build_px{};           // padded pixels x capacity the build was made for
+    double guess_px(uint32_t w, uint32_t h) const;
+    uint64_t need_for(int net, uint32_t w, uint32_t h, bool* on_this_gpu = nullptr) const;
+    void measure_build(int net, uint32_t w, uint32_t h);
+    uint64_t build_usage0{};     // the process's video memory when it started (0: not known)
     int build_layer{};   // the NR-chain layer whose call started the build
     std::chrono::steady_clock::time_point build_started{};
     // [Network] Model: the network the switch asks for, the one being built, and the one running (Built::net).
     NetworkSwitch net_switch;
     int net_want{}, build_net{}, running_net{-1};
-    // Controls::reuse_every was asked for once: from then on every runtime is built able to reuse the network's edit.
-    // Never cleared, so the cache keeps one kind of runtime.
-    bool reuse_want{}, build_reuse{};
-    std::chrono::steady_clock::time_point reuse_logged{};
     int call_net{-1};   // Session::set_call_network
     // The network this call wants: an NR-chain layer's own (set_call_network) when the run can serve it,
     // else [Network] Model (the switch, which also takes the hotkey: called on every call either way).
@@ -1049,12 +1395,19 @@ struct Session::Impl {
     // shared one is zero-filled at every turn).
     std::map<int, std::map<int, std::chrono::steady_clock::time_point>> net_users;
     int wanted_network_(int model) {
-        const int layer = call_net;
+        // a layer's optimized network: at the level its Layers key says (lower when it cannot run)
+        int layer = call_net < 0 || call_net >= nr::kNetworkChoices ? call_net
+                  : nr::network_with_levels(call_net, net_switch.file().silver_aardwold_layers, net_switch.file().small_fp8_layers);
+        if (layer == nr::kSmallFp8OptimizedUltra && !net_switch.available(layer)) layer = nr::kSmallFp8OptimizedPerformance;
+        if (layer == nr::kSmallFp8OptimizedPerformance && !net_switch.available(layer)) layer = nr::kSmallFp8Optimized;
+        if (layer == nr::kSilverAardwoldOptimizedUltra && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimizedPerformance;
+        if (layer == nr::kSilverAardwoldOptimizedPerformance && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimized;
+        if (layer == nr::kSilverAardwoldOptimized && !net_switch.available(layer)) layer = nr::kSilverAardwoldOptimizedFp8;
         if (layer < 0 || layer >= nr::kNetworkChoices || layer == model) return model;
         if (net_switch.available(layer)) return layer;
         if (said_unavailable.insert(layer).second)
-            log("[nr] a layer's network %s cannot run here (%s); it runs %s", nr::network_codename(layer),
-                net_switch.reason(layer).c_str(), nr::network_codename(model));
+            log("[nr] a layer's network %s cannot run here (%s); it runs %s", nr::network_label(layer),
+                net_switch.reason(layer).c_str(), nr::network_label(model));
         return model;
     }
     std::set<int> said_unavailable;
@@ -1079,6 +1432,27 @@ struct Session::Impl {
     std::chrono::steady_clock::time_point retry_at{};
     bool motion_point{};     // Session::set_motion_point
     bool keep_caller_state{};   // Session::set_keep_caller_state
+    // PresentPieces, set by a run entry for its run: the next part's recording of an unsplit frame reuse network
+    // run (the host's, begun), and the one the run ended in once it used parts (the entry goes on there)
+    std::function<VkCommandBuffer()> piece_next;
+    VkCommandBuffer piece_last{};
+    bool unpieced_said = false, pieced_said = false;
+    struct PieceScope {   // (piece_next for one run; cleared after it)
+        Impl& s;
+        PieceScope(Impl& i, std::function<VkCommandBuffer()> next) : s(i) { s.piece_next = std::move(next); s.piece_last = {}; }
+        ~PieceScope() { s.piece_next = {}; s.piece_last = {}; }
+    };
+    // The parts an unsplit network run goes in where the host submits its own work: about kPieceMs of the GPU's time each
+    // (the calling layer's own measured network time on its frames with a network run), at most Stage::kMaxPieces; whole
+    // until it is measured. From the work's length only - nothing of the display's refresh.
+    static constexpr float kPieceMs = 2.0f;
+    uint32_t pieces_wanted() const {
+        float ms = 0.0f;
+        if (const auto a = stage_avg.find(call_layer); a != stage_avg.end()) ms = a->second.net_run_ms;
+        if (const auto o = outer_net_run.find(call_layer); o != outer_net_run.end()) ms = std::max(ms, o->second);
+        if (!(ms > 0.0f)) return 1u;
+        return std::clamp(uint32_t(std::ceil(ms / kPieceMs)), 1u, frame_reuse::Stage::kMaxPieces);
+    }
     // One raw-Vulkan recording into the caller's list: through vkd3d-proton's interop begin/end when the caller's
     // state is to be kept (and it can), else the plain command buffer; leave_list then puts vkd3d's view of the list
     // right for what comes after.
@@ -1086,17 +1460,34 @@ struct Session::Impl {
         ID3D12Device* device = nullptr;
         ID3D12GraphicsCommandList* list = nullptr;
         bool interop = false;
-        ~Recording() { if (interop) end_interop_recording(device, list); }
+        // a COMPUTE list (its Vulkan command buffer runs on a compute queue): blits become compute passes while it is
+        // recorded into (nrvk::blit); the flag as it was before, put back at the end
+        bool compute_only_set = false, compute_only_was = false;
+        ~Recording() {
+            if (interop) end_interop_recording(device, list);
+            if (compute_only_set) nrvk::compute_only_recording() = compute_only_was;
+        }
     };
     VkCommandBuffer begin_recording(ID3D12Device* device, ID3D12GraphicsCommandList* list, Recording& rec);
     void leave_list(ID3D12Device* device, ID3D12GraphicsCommandList* list, const Recording& rec);
+    // PresentPieces (D3D12): the host's further lists a run's parts went into (next_d3d12), each begun as the run's own list
+    // was; the run ends in the last one, which leave_list then leaves
+    struct D3d12Pieces {
+        std::vector<std::unique_ptr<Recording>> recs;
+        ID3D12GraphicsCommandList* last_list;
+        const Recording* last_rec;
+        D3d12Pieces(ID3D12GraphicsCommandList* l, const Recording& r) : last_list(l), last_rec(&r) {}
+    };
+    std::function<VkCommandBuffer()> d3d12_piece_next(ID3D12Device* device, D3d12Pieces& p);
+    // PresentPieces (Vulkan): the host's further command buffers (next_vk); the run ends in the last one handed
+    std::function<VkCommandBuffer()> vk_piece_next();
     bool ensure_own_command_buffer();
     bool ensure_d3d12_device(ID3D12Device* device);
     bool fits_in_memory(uint32_t w, uint32_t h, bool quiet = false);   // quiet: no log, no status
     // Make `entry` the one the run paths use. Returns false when there is no
     // such entry.
     bool select_runtime(uint32_t w, uint32_t h, VkFormat format);
-    // The running network serves while another builds (an [Int4Mixed] or pass-count switch): it is in use.
+    // The running network serves while another builds (an Optimized layers or pass-count switch): it is in use.
     void touch_running() {
         for (auto& e : cache)
             if (e.runtime.get() == runtime) { e.last = std::chrono::steady_clock::now(); e.used = ++use_stamp; }
@@ -1120,7 +1511,7 @@ struct Session::Impl {
     uint64_t next_feature{1};
     // NVIDIA's resize semantics (310.9 on an RTX 5090): in that fixture, evaluating at another extent matched the first
     // frame of a newly created feature there. We reset history on a size change based on that measurement. `resized`
-    // says so for this evaluation (the caller ORs it into the frame's Reset) and remembers the extent.
+    // logs it and remembers the extent (the history itself: FeatureOwners in Runtime::record).
     std::map<uint64_t, std::pair<uint32_t, uint32_t>> feature_extent;
     uint64_t resizes{};
     bool resized(uint64_t feature, uint32_t w, uint32_t h) {
@@ -1128,7 +1519,7 @@ struct Session::Impl {
         const bool changed = e.first && (e.first != w || e.second != h);
         if (changed) last_resize = std::chrono::steady_clock::now();
         if (changed && ++resizes <= 8)
-            log("[nr] feature #%u: %ux%u -> %ux%u, history restarts (as a new feature at that extent)%s",
+            log("[nr] feature #%u: %ux%u -> %ux%u (a new frame size; its network history: carried with Resize History = 1, else restarted)%s",
                 unsigned(feature), e.first, e.second, w, h, resizes == 8 ? "; not logged again" : "");
         e = {w, h};
         return changed;
@@ -1232,6 +1623,7 @@ bool Session::Impl::ensure_own_command_buffer() {
         wait_for_own_cmd();
         if (pool) { vkDestroyCommandPool(handles.device, pool, nullptr); pool = VK_NULL_HANDLE; }
         own_cmd = VK_NULL_HANDLE;
+        own_pieces.clear();
     }
     if (own_cmd) return true;
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -1323,23 +1715,115 @@ bool Session::Impl::ensure_slots(uint32_t count) {
 // The activation arena scales with the working extent and it is not small: 1.05
 // GB at 1920x1088 and 4.07 GB at 3840x2176 with every value in its own bytes,
 // about 500 bytes per pixel; 384 MB and 1.53 GB since values share memory by
-// lifetime (nr_graph.cpp `reuse`), about 185 bytes per pixel (200 below, for
-// the small extents' fixed part). NR_ARENA_REUSE=0 turns sharing off. A game at 4K has already taken most of a 16 GB card, so the
+// lifetime (nr_graph.cpp `reuse`), about 185 bytes per pixel - and less again
+// since 0.0.8.2 (below). NR_ARENA_REUSE=0 turns sharing off. A game at 4K has already taken most of a 16 GB card, so the
 // fallback - which runs at output resolution, because it works on the finished
 // frame - asks for four gigabytes that are not there. Allocation then fails
 // somewhere inside the graph build, or succeeds by evicting the game's own
 // resources, and what the player sees is a black frame and a crash.
 //
 // Refusing with a number in the log is strictly better than either.
-static uint64_t arena_bytes_per_pixel() {
+//
+// The estimate is measured on the player's GPU (need_for, measure_build): each whole build's own allocations, so any
+// GPU, driver and network path counts as it is (RDNA3 took more than twice RDNA4's); in this session only (no file).
+// The table below is only shown before that; Memory Guard never refuses on it.
+// The table (11-05): what one whole build of the network asked for takes - its weights, activation arena, images and
+// history - as device memory measured around one build of each network at 1920x1080, 2560x1440 and 3840x2160
+// (RX 9070 XT): MiB = fixed + per megapixel of the padded working extent, the line through
+// the three, plus a quarter. It was 200 bytes a pixel + 300 MB for every network, from before the 0.0.8.2 memory work
+// halved a network's memory: about twice what a build takes now (4K: 1894 MB against 0.8 - 1.0 GB measured), and
+// switches were refused while the network left still held its memory. A build from a parked network (its weights
+// kept) is not checked here (Runtime::share_for); one whose weights went to RAM is, as a whole build (an upper bound).
+// NR_ARENA_REUSE=0 (no sharing in the arena): the old 520 bytes a pixel + 300 MB.
+// {fixed MiB, MiB per padded megapixel}: measured on an RX 9070 XT (Mesa 26.2.6, cold builds), MiB at
+// 1920x1080 / 2560x1440 / 3840x2160: CC_SMALL_FP8 and _OPTIMIZED 320 / 461 / 806, CC_SILVER_AARDWOLD and OPTIMIZED
+// Quality 397 / 569 / 934, OPTIMIZED Balanced 421 / 598 / 978; the least-squares line raised to the highest point.
+// Performance and Ultra Performance: Balanced's (the biggest measured). Other GPUs can need much more (RDNA3); the
+// first build measured on the GPU takes over.
+#define NR_MEM_SMALL 171, 78
+#define NR_MEM_ORIGINAL 251, 85
+#define NR_MEM_OPT_QUALITY 251, 85
+#define NR_MEM_OPT_BALANCED 268, 88
+#define NR_MEM_OPT_PERFORMANCE 268, 88
+#define NR_MEM_OPT_ULTRA 268, 88
+#define NR_MEM_LARGEST 268, 88
+struct BuildMemory { double fixed_mib, mib_per_mpx; };
+static BuildMemory build_memory(int net) {
+    switch (net) {
+        case nr::kSmallFp8: case nr::kSmallFp8Optimized: case nr::kSmallFp8OptimizedPerformance:
+        case nr::kSmallFp8OptimizedUltra: return {NR_MEM_SMALL};
+        case nr::kSilverAardwold: return {NR_MEM_ORIGINAL};
+        case nr::kSilverAardwoldOptimizedFp8: return {NR_MEM_OPT_QUALITY};
+        case nr::kSilverAardwoldOptimized: return {NR_MEM_OPT_BALANCED};
+        case nr::kSilverAardwoldOptimizedPerformance: return {NR_MEM_OPT_PERFORMANCE};
+        case nr::kSilverAardwoldOptimizedUltra: return {NR_MEM_OPT_ULTRA};
+        default: return {NR_MEM_LARGEST};
+    }
+}
+static uint64_t table_need(int net, uint32_t w, uint32_t h) {
+    const double px = double((w + 63) / 64 * 64) * double((h + 63) / 64 * 64);
     const char* e = std::getenv("NR_ARENA_REUSE");
-    return e && *e && std::atoi(e) == 0 ? 520 : 200;
+    if (e && *e && std::atoi(e) == 0) return uint64_t(px * 520) + (300ull << 20);
+    const BuildMemory m = build_memory(net);
+    return uint64_t((m.fixed_mib + m.mib_per_mpx * px / 1e6) * 1.25 * double(1 << 20));
+}
+
+// The padded pixels a whole build at w x h is made for, with the room the build will add (start_build's capacity:
+// the game's guides' size, or kDrsCapacity while the size moves).
+double Session::Impl::guess_px(uint32_t w, uint32_t h) const {
+    const double px = double(w) * double(h);
+    double capacity = 1.0;
+    if (size_hint_px > uint64_t(px * 1.02)) capacity = std::min(4.0, double(size_hint_px) / px * 1.02);
+    else if (drs_active()) capacity = kDrsCapacity;
+    return double((w + 63) / 64 * 64) * double((h + 63) / 64 * 64) * capacity;
+}
+
+// What a whole build of `net` at w x h will take. Measured on this GPU once a build of that network was in this session
+// (measure_build): its weights, plus its arena and images per padded pixel (an arena another network already
+// holds and lends it is not counted again) - no margin on top (user 11-06: as loose as it can be). Before that: the
+// RDNA4 table above, scaled by how far the last build measured on this GPU was from it - shown, never refused on
+// (fits_in_memory). `on_this_gpu`: this network's own measurement on this GPU was used.
+uint64_t Session::Impl::need_for(int net, uint32_t w, uint32_t h, bool* on_this_gpu) const {
+    if (on_this_gpu) *on_this_gpu = false;
+    const char* e = std::getenv("NR_ARENA_REUSE");
+    if (e && *e && std::atoi(e) == 0) return table_need(net, w, h);
+    const bool known = net >= 0 && net < nr::kNetworkChoices && measured[net].valid;
+    if (!known) return uint64_t(double(table_need(net, w, h)) * table_scale);
+    if (on_this_gpu) *on_this_gpu = true;
+    const Measured& m = measured[net];
+    const double px = guess_px(w, h);
+    double act = m.act_per_px * px;
+    if (act_for(net)) act = 0;   // another network's arena is lent to it (loose: its size is not compared)
+    return uint64_t(m.weights + act + m.rest_per_px * px);
+}
+
+// A whole build adopted: what it took on this GPU becomes `net`'s estimate (need_for).
+void Session::Impl::measure_build(int net, uint32_t w, uint32_t h) {
+    uint64_t total = 0;
+    for (uint64_t b : build_bytes) total += b;
+    if (!total || build_px <= 0 || net < 0 || net >= nr::kNetworkChoices) return;
+    const double weights = double(build_bytes[nr::vram::kWeights]);
+    const double act = double(build_bytes[nr::vram::kActivations]);
+    if (weights <= 0) return;   // not a whole build's (the weights came from a parked network)
+    Measured& m = measured[net];
+    m.weights = weights;
+    // an arena of its own (none when another network's was lent to it: then the last one measured, or the biggest rate
+    // of another network)
+    if (act > 0) m.act_per_px = act / build_px;
+    else if (!m.valid)
+        for (const auto& o : measured) m.act_per_px = std::max(m.act_per_px, o.act_per_px);
+    m.rest_per_px = (double(total) - weights - act) / build_px;
+    m.valid = true;
+    if (act > 0) {   // a whole build with its own arena, as the table's
+        table_scale = std::clamp(double(total) / double(table_need(net, w, h)) * 1.25, 0.5, 4.0);
+    }
 }
 
 bool Session::Impl::fits_in_memory(uint32_t w, uint32_t h, bool quiet) {
-    // The padded working extent, which is what the arena is sized from.
-    const uint64_t pixels = uint64_t((w + 63) / 64 * 64) * ((h + 63) / 64 * 64);
-    const uint64_t need = pixels * arena_bytes_per_pixel() + (300ull << 20);   // arena, plus weights and scratch
+    if (!net_switch.file().memory_guard) return true;   // [Network] Memory Guard = 0: nothing of it runs
+    bool here = false;
+    const uint64_t need = need_for(net_want, w, h, &here);   // a whole build of the network asked for (above)
+    const char* source = here ? "measured on this GPU" : "not measured on this GPU yet: built, then measured";
 
     VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -1350,24 +1834,30 @@ bool Session::Impl::fits_in_memory(uint32_t w, uint32_t h, bool quiet) {
     // The largest device-local heap's free space, by budget where the driver
     // reports one and by heap size where it does not.
     uint64_t available = 0;
+    bool budget_known = false;   // a budget the driver reported (0 free is then 0, not "unknown")
     const auto& mem = props.memoryProperties;
     for (uint32_t i = 0; i < mem.memoryHeapCount; ++i) {
         if (!(mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
         const uint64_t heap = mem.memoryHeaps[i].size;
         const uint64_t used = budget.heapUsage[i];
         const uint64_t cap = budget.heapBudget[i] ? budget.heapBudget[i] : heap;
+        if (budget.heapBudget[i]) budget_known = true;
         const uint64_t free = cap > used ? cap - used : 0;
         if (free > available) available = free;
     }
     const double need_mb = double(need) / (1 << 20);
     const double free_mb = double(available) / (1 << 20);
-    if (quiet) return !available || need <= available;
-    if (available && need > available) {
+    if (!here) {   // never refused on a guess: built, and measured (measure_build)
+        if (!quiet) log("[nr] %ux%u needs about %.0f MB (%s), %.0f MB free", w, h, need_mb, source, free_mb);
+        return true;
+    }
+    if (quiet) return !budget_known || need <= available;
+    if (budget_known && need > available) {
         char message[256];
         std::snprintf(message, sizeof message,
-                      "the network needs about %.0f MB at %ux%u and only %.0f MB is free; "
+                      "the network needs about %.0f MB at %ux%u (measured on this GPU) and only %.0f MB is free; "
                       "not building it. At output resolution this is expected - run the "
-                      "network before the upscaler instead, where the extent is smaller.",
+                      "network before the upscaler instead, where the extent is smaller; Memory Guard off builds it anyway.",
                       need_mb, w, h, free_mb);
         status = message;
         const auto now = std::chrono::steady_clock::now();
@@ -1379,7 +1869,7 @@ bool Session::Impl::fits_in_memory(uint32_t w, uint32_t h, bool quiet) {
         return false;
     }
     vram_said.erase(uint64_t(w) << 32 | h);   // (a later refusal is noted at once)
-    log("[nr] %ux%u needs about %.0f MB, %.0f MB free", w, h, need_mb, free_mb);
+    log("[nr] %ux%u needs about %.0f MB (%s), %.0f MB free", w, h, need_mb, source, free_mb);
     return true;
 }
 
@@ -1388,7 +1878,6 @@ bool Session::Impl::select_runtime(uint32_t w, uint32_t h, VkFormat format) {
         if (e.runtime->stale()) continue;   // its images belong to a later runtime (dropped by trim_cache)
         if (e.width != w || e.height != h || e.format != format) continue;
         if (e.net != net_want) continue;   // [Network] Model: the network the switch asks for
-        if (e.reuse != reuse_want) continue;
         e.used = ++use_stamp;
         const auto now = std::chrono::steady_clock::now();
         if (runtime != e.runtime.get()) {
@@ -1429,6 +1918,10 @@ void Session::Impl::free_retired() {
         retired.erase(retired.begin() + long(i));
         events::note(events::kResidency, "evicted network freed");
     }
+    for (size_t i = ones_retired.size(); i-- > 0;)
+        if (calls - ones_retired[i].call >= kRetireCalls && now - ones_retired[i].at >= kRetireTime &&
+            ones_retired[i].runtime->recordings_done())
+            ones_retired.erase(ones_retired.begin() + long(i));
 }
 
 bool Session::Impl::vram(Vram& v) const {
@@ -1469,7 +1962,7 @@ void Session::Impl::park(size_t index, const char* why) {
             p.core = std::move(core);
             p.format = e.format; p.net = e.net; p.width = e.width; p.height = e.height; p.last = e.last;
             parked.push_back(std::move(p));
-            events::note(events::kResidency, "%s at %ux%u parked: its weights stay, its runtimes and images go %s", nr::network_codename(e.net),
+            events::note(events::kResidency, "%s at %ux%u parked: its weights stay, its runtimes and images go %s", nr::network_label(e.net),
                 e.width, e.height, why);
         }
     }
@@ -1490,6 +1983,13 @@ bool Session::Impl::start_offload(Parked& p) {
     const void* net = core_network(*p.core);
     for (const auto& r : retired)
         if (r.runtime && r.runtime->network_id() == net) return false;   // its frames may still be in flight
+    // (a stacked arrangement's pass-1 runtime runs on its weights too, held or given up)
+    for (const auto& r : ones_retired)
+        if (r.runtime && r.runtime->network_id() == net) return false;
+    for (const auto& [k, e] : renodx)
+        if (e.one && e.one->network_id() == net) return false;
+    for (const auto& [k, e] : w2)
+        if (e.one && e.one->network_id() == net) return false;
     offloading = p.core;
     offload_done = false;
     const HostDevice host = make_host();
@@ -1519,7 +2019,7 @@ void Session::Impl::poll_offload() {
     offload_weights.clear();
     for (const auto& p : parked)
         if (p.core == offloading)
-            events::note(events::kResidency, "%s at %ux%u: %s", nr::network_codename(p.net), p.width, p.height,
+            events::note(events::kResidency, "%s at %ux%u: %s", nr::network_label(p.net), p.width, p.height,
                 offload_ok ? "its weights moved to RAM, its video memory freed" : "its weights could not be moved to RAM");
     if (!offload_ok)   // not tried again: freed instead
         for (size_t i = parked.size(); i-- > 0;)
@@ -1541,14 +2041,14 @@ void Session::Impl::publish_residency(int mode, bool nr_off) {
         r.nets.push_back({p.net, p.core == offloading ? 3 : network_offloaded(*p.core) ? 4 : 2, p.width, p.height});
     if (offloading) {
         for (const auto& p : parked)
-            if (p.core == offloading) r.status = std::string("moving ") + nr::network_codename(p.net) + "'s weights to RAM";
+            if (p.core == offloading) r.status = std::string("moving ") + nr::network_label(p.net) + "'s weights to RAM";
     } else if (building) {
-        r.status = std::string("building ") + (build_net >= 0 ? nr::network_codename(build_net) : "a network");
+        r.status = std::string("building ") + (build_net >= 0 ? nr::network_label(build_net) : "a network");
     }
     r.reason = residency_why;
-    if (width && height) {   // fits_in_memory's estimate at the serving extent
+    if (width && height && net_switch.file().memory_guard) {   // fits_in_memory's estimate (Memory Guard on only)
         r.need_w = width; r.need_h = height;
-        r.need = uint64_t((width + 63) / 64 * 64) * ((height + 63) / 64 * 64) * arena_bytes_per_pixel() + (300ull << 20);
+        r.need = need_for(net_want, width, height);
     }
     events::publish(std::move(r));
 }
@@ -1582,7 +2082,7 @@ void Session::Impl::residency(bool switched, bool nr_off) {
         if (ram_short() && !parked.empty() && !offloading) {
             size_t lru = 0;
             for (size_t i = 1; i < parked.size(); ++i) if (parked[i].last < parked[lru].last) lru = i;
-            events::note(events::kResidency, "parked %s freed (RAM is short)", nr::network_codename(parked[lru].net));
+            events::note(events::kResidency, "parked %s freed (RAM is short)", nr::network_label(parked[lru].net));
             parked.erase(parked.begin() + long(lru));
         }
         return;
@@ -1612,7 +2112,7 @@ void Session::Impl::residency(bool switched, bool nr_off) {
         for (size_t i = 0; i < parked.size(); ++i)
             if (network_offloaded(*parked[i].core) && (lru == parked.size() || parked[i].last < parked[lru].last)) lru = i;
         if (lru < parked.size()) {
-            events::note(events::kResidency, "%s freed from RAM (RAM is short)", nr::network_codename(parked[lru].net));
+            events::note(events::kResidency, "%s freed from RAM (RAM is short)", nr::network_label(parked[lru].net));
             parked.erase(parked.begin() + long(lru));
         }
     }
@@ -1628,12 +2128,12 @@ void Session::Impl::residency(bool switched, bool nr_off) {
     if (!short_now && !old) return;
     if (ram_short()) {
         log_state();
-        events::note(events::kResidency, "parked %s at %ux%u freed (%s; RAM is short too)", nr::network_codename(parked[lru].net),
+        events::note(events::kResidency, "parked %s at %ux%u freed (%s; RAM is short too)", nr::network_label(parked[lru].net),
             parked[lru].width, parked[lru].height, short_now ? "video memory is short" : "video memory is getting full");
         parked.erase(parked.begin() + long(lru));
     } else if (start_offload(parked[lru])) {
         log_state();
-        events::note(events::kResidency, "parked %s at %ux%u: moving its weights to RAM (%s)", nr::network_codename(parked[lru].net),
+        events::note(events::kResidency, "parked %s at %ux%u: moving its weights to RAM (%s)", nr::network_label(parked[lru].net),
             parked[lru].width, parked[lru].height, short_now ? "video memory is short" : "video memory is getting full");
     } else {
         return;   // still in flight: next check
@@ -1668,7 +2168,7 @@ std::shared_ptr<ActArenaRef> Session::Impl::act_for(int net) const {
     return best;
 }
 
-// At most kMaxResident networks of each [Int4Mixed] kind: one per extent the session serves at once (OptiScaler's NR
+// At most kMaxResident networks of each kind (a network at one level of its optimized layers): one per extent the session serves at once (OptiScaler's NR
 // before and after the upscaler), and kMaxEntries runtimes (several extents of one working extent share a network).
 // Extents left behind - a resolution change, a RenoDX-style resolution scale, a game's dynamic resolution - go least
 // recently used first, once unused for kIdleDrop: more extents in use at once than the caps stay, rather than being
@@ -1772,46 +2272,55 @@ bool Session::Impl::make_room(uint32_t w, uint32_t h) {
 }
 
 bool Session::Impl::ensure_runtime(const Controls& controls, uint32_t w, uint32_t h, VkFormat format) {
+    resize_history_poll();
     const bool ok = ensure_runtime_(controls, w, h, format);
-    if (ok && runtime && controls.reuse_every >= 2 && runtime->reuse_allowed()) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - reuse_logged > std::chrono::seconds(5)) {
-            reuse_logged = now;
-            const auto n = runtime->reuse_counts();
-            const double frames = double(n.ran + n.skipped);
-            log("[nr] temporal reuse, every %d: %llu frames ran the network, %llu skipped it (%.0f %%), the motion gate "
-                "ran it %llu times; motion since the last line: mean %.1f px, peak %.1f px (Gate %.0f)",
-                controls.reuse_every, (unsigned long long)n.ran, (unsigned long long)n.skipped,
-                frames > 0 ? 100.0 * double(n.skipped) / frames : 0.0, (unsigned long long)n.gated,
-                n.motion_samples ? n.motion_sum / double(n.motion_samples) : 0.0, double(n.motion_peak),
-                double(controls.reuse_gate));
-        }
+    nr::pe::stats::evaluate(call_layer, ok, ok ? std::string() : status);   // the whole session's (NR Control, the report)
+    {
+        auto& m = feature_max[current_feature];
+        m.first = std::max(m.first, w); m.second = std::max(m.second, h);
+        if (feature_max.size() > 64) feature_max.erase(feature_max.begin());   // the oldest features (ids only grow)
     }
-    ++(ok ? ran : passed);
     last_ok = ok;
     last_w = w; last_h = h; last_format = format;
     if (ok && runtime) {
-        runtime->set_style_grade(net_switch.file().style_grade);   // [Network] Style Grade, live
+        runtime->set_style_grade(net_switch.file().style_grade && !raw_call);   // [Network] Style Grade, live (not on a raw call)
+        runtime->set_style_grade_acceleration(net_switch.file().style_grade_accel);   // [Network] Style Grade Acceleration, live
+        runtime->set_history_f16(net_switch.file().history_f16);   // [Network] History Precision, live
         feature_slot[current_feature] = runtime->network_id();
         Runtime*& last = feature_runtime[current_feature];
-        if (last != runtime) { feature_prev_runtime[current_feature] = last; last = runtime; }
+        last = runtime;
     }
     heap_poll();
-    if (!building && drs_active()) prefetch();
+    if (!building && !plan_demanded() && drs_recent()) prefetch();
     {
         const auto now = std::chrono::steady_clock::now();
         if (pass_logged == std::chrono::steady_clock::time_point{}) pass_logged = now;
         if (now - pass_logged >= kPassLog) {
             // every 10 s with NR asked for: a log that shows NR running as well as not (the OptiScaler route has no
             // frame line of its own)
-            if (passed || ran)
-                log("[nr] last %.0f s: %llu evaluations ran the network, %llu passed the frame through (%s)",
+            if (passed || ran) {
+                // (ran = the network was ready for the evaluation; the passes by their reasons, most frequent first)
+                std::vector<std::pair<uint64_t, const std::string*>> why;
+                for (const auto& [text, n] : pass_why) why.push_back({n, &text});
+                std::sort(why.begin(), why.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                std::string reasons;
+                for (size_t i = 0; i < why.size() && i < 4; ++i)
+                    reasons += (i ? "; " : "; passed: ") + std::to_string(why[i].first) + " x " + *why[i].second;
+                log("[nr] last %.0f s: %llu evaluations ran NR, %llu passed the frame through (%s)%s",
                     std::chrono::duration<double>(now - pass_logged).count(), (unsigned long long)ran,
-                    (unsigned long long)passed, ok ? "running now" : status.c_str());
+                    (unsigned long long)passed, ok ? "running now" : status.c_str(), reasons.c_str());
+            }
+            pass_why.clear();
             ran_total += ran; passed_total += passed; ran = passed = 0;
+            if (nr::pe::stats::log_due()) nr::pe::stats::log_text(4);   // every 5 minutes: the whole session's, short
             pass_logged = now;
         }
     }
+    // this call counted after the window's line: frame reuse refusing it at its recording's end (reuse_passed) moves it
+    // within the same window
+    ++(ok ? ran : passed);
+    ran_pending = ok;
+    if (!ok) ++pass_why[status.empty() ? std::string("no reason recorded") : status];
     return ok;
 }
 
@@ -1825,10 +2334,6 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
     if (cache.size() > kMaxResident) trim_cache();
     if (!availability_checked) check_availability();
     net_want = wanted_network();
-    if (controls.reuse_every >= 2 && !reuse_want) {
-        reuse_want = true;
-        log("[nr] ReuseEvery %d asked for: networks are rebuilt able to reuse the network's edit (once)", controls.reuse_every);
-    }
     // Adopt a finished background build first.
     {
         nr::pe::watchdog::Phase phase("adopting a finished network build (build lock)");
@@ -1867,7 +2372,6 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
                 // what was built, not what was asked: a network without what it needs is another one (the runtime
                 // says why); the one asked for is not asked again this run
                 entry.net = net_of(*built);
-                entry.reuse = build_reuse;
                 if (entry.net != build_net) {
                     net_switch.unavailable(build_net, built->network_note().empty() ? "could not be built (see dlssnr-amd.log)"
                                                                                     : built->network_note());
@@ -1888,12 +2392,31 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
                 runtime = adopted.runtime.get();
                 width = adopted.width; height = adopted.height; this->format = adopted.format;
                 running_net = adopted.net;
+                // Memory Guard's estimate against the build, before the networks left are let go (the game's own
+                // allocations meanwhile count in too)
+                if (build_whole && build_tag && net_switch.file().memory_guard) {
+                    bool here = false;
+                    const double before = double(need_for(adopted.net, adopted.width, adopted.height, &here)) / (1 << 20);
+                    measure_build(adopted.net, adopted.width, adopted.height);
+                    const double took = double(build_bytes[nr::vram::kWeights] + build_bytes[nr::vram::kActivations] +
+                                               build_bytes[nr::vram::kUnset]) / (1 << 20);
+                    double grew = -1;
+                    if (Vram v0; build_usage0 && vram(v0)) grew = (double(v0.usage) - double(build_usage0)) / (1 << 20);
+                    log("[nr] Memory Guard: %s at %ux%u took %.0f MiB of video memory (weights %.0f, activations %.0f, "
+                        "images and buffers %.0f; the process grew %.0f MiB meanwhile); estimated %.0f MB before (%s)",
+                        nr::network_label(adopted.net), adopted.width, adopted.height, took,
+                        double(build_bytes[nr::vram::kWeights]) / (1 << 20),
+                        double(build_bytes[nr::vram::kActivations]) / (1 << 20),
+                        double(build_bytes[nr::vram::kUnset]) / (1 << 20), grew, before,
+                        here ? "from this GPU" : "from the table");
+                }
                 // A network switch: what happens to the networks it left ([Network] Residency)
                 residency(true, false);
-                if (Vram v; vram(v))
+                if (Vram v; vram(v)) {
                     log("[nr] %s serving; %zu runtimes, %zu parked; this process's video memory %.0f MiB (budget %.0f MiB)",
-                        nr::network_codename(running_net), cache.size(), parked.size(), double(v.usage) / (1 << 20),
+                        nr::network_label(running_net), cache.size(), parked.size(), double(v.usage) / (1 << 20),
                         double(v.budget) / (1 << 20));
+                }
                 oom_failures = 0;
                 retry_at = {};
             } else {
@@ -1947,6 +2470,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
                            this->format == format;
     if (building) {
         if (net_only) { touch_running(); return true; }
+        note_demand(w, h, format);   // planned once the slot is free, before any guess (plan_demanded)
         status = "building the network in the background; frames pass through until it is ready";
         return false;
     }
@@ -1984,6 +2508,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
     // A parked network of this configuration (Residency auto): its memory is still there, only a runtime is made. The
     // runtime checks the core fits this extent and makes a whole network when it does not (the log says so).
     poll_offload();
+    int parked_from = -1;
     for (const auto& p : parked) {
         if (share) break;
         if (p.net != net_want || p.format != format || !core_runs(*p.core, w, h))
@@ -1994,7 +2519,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
             return false;
         }
         share = p.core;
-        log("[nr] %ux%u: %s is parked (its weights kept): a runtime is made from it", w, h, nr::network_codename(p.net));
+        parked_from = p.net;   // said once the build starts (below): not on every frame it waits for room
     }
     // A frame size of a working extent no plan covers yet, with a resident network of this configuration: the plan in
     // the background (no device memory, ~0.15 s), then its runtimes inside the frames (inframe).
@@ -2023,6 +2548,8 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
     }
     // a parked network whose weights are in RAM needs room too (the weights, perhaps an arena)
     if ((!share || network_offloaded(*share)) && !make_room(w, h)) return false;
+    if (parked_from >= 0)
+        log("[nr] %ux%u: %s is parked (its weights kept): a runtime is made from it", w, h, nr::network_label(parked_from));
     RuntimeConfig config = make_config(w, h, format);
     config.share = share;
     // the activation arena: a whole build's own or another kind's; a parked network moved to RAM gets one back too
@@ -2048,15 +2575,24 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
     for (const auto& p : parked) if (p.core == share) build_share = share;
     building = true; build_w = w; build_h = h; build_format = format;
     build_started = std::chrono::steady_clock::now();
+    build_whole = !share || network_offloaded(*share);   // Memory Guard's estimate against what the build took (adoption)
+    build_usage0 = 0;
+    if (Vram v; build_whole && vram(v)) build_usage0 = v.usage;
     nr::g_build_stage = 1; nr::g_build_pipes_done = 0; nr::g_build_pipes_total = 0;
     build_layer = call_layer;
     build_net = net_want;
-    build_reuse = config.reuse;
     status = "building the network in the background; frames pass through until it is ready";
-    events::note(events::kNetwork, "network asked for: %s", nr::network_codename(net_want));
+    events::note(events::kNetwork, "network asked for: %s", nr::network_label(net_want));
     events::note(events::kNetwork, "building the network at %ux%u in the background", w, h);
-    build_thread = std::thread([this, host, config, temporal, access_copy] {
+    // Measured only with Memory Guard on; ids unique in the process (the ledger is one for every session).
+    static std::atomic<uint32_t> build_ids{0};
+    build_tag = 0;
+    if (net_switch.file().memory_guard) do build_tag = ++build_ids; while (!build_tag);
+    std::fill(std::begin(build_bytes), std::end(build_bytes), 0);
+    build_px = double((w + 63) / 64 * 64) * double((h + 63) / 64 * 64) * config.capacity;
+    build_thread = std::thread([this, host, config, temporal, access_copy, tag = build_tag] {
         nr::pe::watchdog::Phase phase("building the network (background)");
+        nr::vram::BuildScope measured_as(tag);   // its allocations, for Memory Guard's estimate (measure_build; 0: none)
         const auto t0 = std::chrono::steady_clock::now();
         std::unique_ptr<Runtime> made;
         std::string error;
@@ -2084,7 +2620,7 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
             }
 #if NR_INT4
-            try {   // an int4 mixed build that fails (its weights file damaged, from other data...) gives the default one
+            try {   // a build with int4 layers (Balanced, Performance) that fails (their weights file damaged, ...) gives Quality
 #endif
             made = [&] {   // its memory under its network in NR Control's VRAM breakdown
                 nr::vram::Scope owner(nr::vram::kUnset, config_net(config));
@@ -2092,12 +2628,12 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
             }();
 #if NR_INT4
             } catch (const std::bad_alloc&) {
-                throw;   // host memory: the whole build is retried later, int4 mixed still requested
+                throw;   // host memory: the whole build is retried later, the same level still requested
             } catch (const std::exception& e) {
-                if (config.int4_mixed != 1) throw;
-                log("[nr] int4 mixed network failed: %s; building the default network", e.what());
+                if (config.network != 3 || config.layers < nr::kLayersBalanced) throw;
+                log("[nr] %s failed: %s; building it at Quality (no int4 layers)", nr::network_label(config_net(config)), e.what());
                 RuntimeConfig fallback = config;
-                fallback.int4_mixed = 0;
+                fallback.layers = nr::kLayersQuality;
                 made = [&] {   // its memory under its network in NR Control's VRAM breakdown
                 nr::vram::Scope owner(nr::vram::kUnset, config_net(fallback));
                 return std::make_unique<Runtime>(locked, fallback, ControlMaskConfig{}, temporal);
@@ -2118,7 +2654,10 @@ bool Session::Impl::ensure_runtime_(const Controls& controls, uint32_t w, uint32
             error = std::string("neural rendering unavailable: ") + e.what();
         }
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        uint64_t bytes[nr::vram::kKinds]{};
+        if (made && tag) nr::vram::build_totals(tag, bytes);
         std::lock_guard<std::mutex> guard(build_lock);
+        std::copy(std::begin(bytes), std::end(bytes), build_bytes);
         built = std::move(made); build_error = error; build_seconds = seconds; build_done = true;
         build_oom = oom;
     });
@@ -2130,11 +2669,14 @@ RuntimeConfig Session::Impl::make_config(uint32_t w, uint32_t h, VkFormat f) con
     RuntimeConfig config;
     config.root = root; config.width = w; config.height = h; config.colour_format = f;
     config.motion_point = motion_point;
-    config.reuse = reuse_want;
-    // RuntimeConfig::network: 1 the small model, 2 CC_SMALL_FP8_EXPERIMENTAL, 0 the 310.8 one
-    config.network = net_want == nr::kSmallFp8 ? 1 : net_want == nr::kSmallFp8Experimental ? 2 : 0;
+    // RuntimeConfig::network: 1 CC_SMALL_FP8, 2 CC_SMALL_FP8_OPTIMIZED, 3 CC_SILVER_AARDWOLD_OPTIMIZED, 0
+    // CC_SILVER_AARDWOLD; layers: the optimized networks' level (CC_SILVER_AARDWOLD_OPTIMIZED's above Quality: int4 builds only)
+    config.network = net_want == nr::kSmallFp8 ? 1 : nr::network_small_fp8_optimized(net_want) ? 2
+                   : nr::network_silver_aardwold_optimized(net_want) ? 3 : 0;
 #if NR_INT4
-    config.int4_mixed = net_want == nr::kSilverAardwoldInt4 ? 1 : 0;
+    config.layers = nr::network_levelled(net_want) ? nr::network_layers(net_want) : nr::kLayersQuality;
+#else
+    if (nr::network_small_fp8_optimized(net_want)) config.layers = nr::network_layers(net_want);
 #endif
     return config;
 }
@@ -2142,6 +2684,7 @@ RuntimeConfig Session::Impl::make_config(uint32_t w, uint32_t h, VkFormat f) con
 HostDevice Session::Impl::make_host() const {
     HostDevice host{};
     host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
+    vkdevice::note_gpu(handles.physical);   // NR Control's header: the GPU the network is built on
     // A real queue and its real family. Construction submits the weight upload
     // and waits for it; the game is submitting to the same underlying VkQueue,
     // so each of those submits takes the queue lock (the build thread's).
@@ -2230,7 +2773,6 @@ bool Session::Impl::inframe(uint32_t w, uint32_t h, VkFormat f, std::shared_ptr<
     Built entry;
     entry.width = w; entry.height = h; entry.format = f;
     entry.net = net_of(*made);
-    entry.reuse = reuse_want;
     entry.used = ++use_stamp;
     entry.last = std::chrono::steady_clock::now();
     entry.light = true;
@@ -2241,6 +2783,51 @@ bool Session::Impl::inframe(uint32_t w, uint32_t h, VkFormat f, std::shared_ptr<
     runtime = adopted.runtime.get();
     width = adopted.width; height = adopted.height; this->format = adopted.format;
     running_net = adopted.net;
+    return true;
+}
+
+bool Session::Impl::first_pass_runtime(std::unique_ptr<Runtime>& one, OneOf& of, bool own, std::string* why) {
+    if (!runtime) { *why = "the network is not ready"; return false; }
+    const uint32_t w = runtime->model_width(), h = runtime->model_height();
+    if (one && of.net == runtime->network_id() && of.w == w && of.h == h && of.format == format && of.own == own &&
+        net_of(*one) == net_of(*runtime)) {
+        // the layer's network's live settings (ensure_runtime gives them to it every frame)
+        one->set_style_grade(net_switch.file().style_grade && !raw_call);
+        one->set_style_grade_acceleration(net_switch.file().style_grade_accel);
+        one->set_history_f16(net_switch.file().history_f16);
+        return true;
+    }
+    retire_one(one);
+    of = OneOf{};
+    const auto core = runtime->share_for(w, h);
+    if (!core) { *why = "the network cannot be shared at its own extent"; return false; }
+    // (the format the layer's network was selected for: its images' - RenoDX's proxy, a wilsjo2 flow's network input)
+    RuntimeConfig config = make_config(w, h, format != VK_FORMAT_UNDEFINED ? format : VK_FORMAT_R16G16B16A16_SFLOAT);
+    config.share = core;
+    config.deferred = true;
+    config.own_act = own;
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        one = [&] {   // its memory under its network in NR Control's VRAM breakdown
+            nr::vram::Scope owner(nr::vram::kUnset, config_net(config));
+            return std::make_unique<Runtime>(make_host(), config, ControlMaskConfig{}, make_temporal());
+        }();
+    } catch (const std::exception& e) {
+        *why = e.what();
+        return false;
+    }
+    one->set_style_grade(net_switch.file().style_grade && !raw_call);
+    one->set_style_grade_acceleration(net_switch.file().style_grade_accel);
+    one->set_history_f16(net_switch.file().history_f16);
+    of = OneOf{runtime->network_id(), w, h, format, own};
+    const auto arena = one->act_arena();
+    const double made = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (own)
+        log("[nr] frame reuse (unidirectional, stacked passes): pass 1 runs the %ux%u network in an activation arena of its own "
+            "(%.0f MiB), made in %.2f ms", w, h, arena ? double(act_arena_bytes(*arena)) / double(1 << 20) : 0.0, made);
+    else
+        log("[nr] frame reuse (unidirectional, unsplit, stacked passes): pass 1 runs the %ux%u network whole in the "
+            "network's memory, made in %.2f ms", w, h, made);
     return true;
 }
 
@@ -2261,6 +2848,7 @@ bool Session::Impl::start_plan(uint32_t w, uint32_t h, VkFormat f) {
     build_net = net_want;
     build_started = std::chrono::steady_clock::now();
     build_thread = std::thread([this, host, config, temporal, model]() mutable {
+        test_plan_delay();   // NR_TEST_PLAN_DELAY_MS (tests only)
         const auto t0 = std::chrono::steady_clock::now();
         std::unique_ptr<Runtime> made;
         std::string error;
@@ -2279,6 +2867,41 @@ bool Session::Impl::start_plan(uint32_t w, uint32_t h, VkFormat f) {
         built = std::move(made); build_error = error; build_seconds = seconds; build_done = true; build_oom = false;
     });
     return true;
+}
+
+void Session::Impl::note_demand(uint32_t w, uint32_t h, VkFormat f) {
+    const Built* net = nullptr;
+    for (const auto& e : cache)
+        if (same_config(e, f) && !e.runtime->stale()) { net = &e; break; }
+    if (!net) return;   // no resident network yet: the network's own build is what the frames wait for
+    const NetworkModel model = net->runtime->network();
+    if (plan_for(w, h, f, model)) return;   // planned: what is missing is memory, not a plan
+    uint32_t ww = 0, wh = 0;
+    working_extent(model, 1.0f, w, h, &ww, &wh);
+    for (auto i = demanded.begin(); i != demanded.end(); ++i)
+        if (i->ww == ww && i->wh == wh && i->format == f && i->net == net_want) { demanded.erase(i); break; }
+    if (demanded.size() >= kMaxDemanded) demanded.erase(demanded.begin());
+    demanded.push_back(Demand{w, h, ww, wh, f, net_want});   // the newest last
+}
+
+// The slot is free: the newest frame size that passed through for want of its plan, planned now. False: none left.
+bool Session::Impl::plan_demanded() {
+    while (!demanded.empty()) {
+        const Demand d = demanded.back();
+        demanded.pop_back();
+        if (d.net != net_want) continue;
+        bool served = false;   // a resident network of this working extent runs it already (Runtime::share_for)
+        for (const auto& e : cache)
+            if (same_config(e, d.format) && !e.runtime->stale() && e.runtime->share_for(d.w, d.h)) { served = true; break; }
+        if (served) continue;
+        if (start_plan(d.w, d.h, d.format)) {
+            if (++demand_planned <= 8 || demand_planned % 50 == 0)
+                log("[nr] planning %ux%u (working extent %ux%u), a size frames passed through at while another was "
+                    "being built; %zu more waiting", d.w, d.h, d.ww, d.wh, demanded.size());
+            return true;
+        }
+    }
+    return false;
 }
 
 void Session::Impl::prefetch() {
@@ -2308,7 +2931,14 @@ void Session::Impl::prefetch() {
     build_net = net_want;
     build_started = std::chrono::steady_clock::now();
     const std::pair<uint32_t, uint32_t> around{last_w, last_h};
-    build_thread = std::thread([this, host, config, temporal, model, covered, around]() mutable {
+    // No bigger than the biggest frame this feature asked for, or the game's guides when they are bigger (allocated at
+    // its biggest render size): a plan above the game's render size is never run.
+    uint64_t limit_px = 0;
+    if (const auto m = feature_max.find(current_feature); m != feature_max.end())
+        limit_px = uint64_t(m->second.first) * m->second.second;
+    limit_px = std::max({limit_px, size_hint_px, uint64_t(last_w) * last_h});
+    build_thread = std::thread([this, host, config, temporal, model, covered, around, limit_px]() mutable {
+        test_plan_delay();   // NR_TEST_PLAN_DELAY_MS (tests only)
         const auto t0 = std::chrono::steady_clock::now();
         std::unique_ptr<Runtime> made;
         std::string error;
@@ -2321,6 +2951,7 @@ void Session::Impl::prefetch() {
                     const int64_t hh = int64_t(around.second) + sign * int64_t(step);
                     const uint32_t ch = uint32_t(hh), cw = uint32_t(std::lround(double(hh) * aspect));
                     if (hh < 64 || cw < 64) continue;
+                    if (uint64_t(cw) * ch > limit_px) continue;
                     uint32_t ww = 0, wh = 0;
                     working_extent(model, scale, cw, ch, &ww, &wh);
                     if (std::find(covered.begin(), covered.end(), std::make_pair(ww, wh)) != covered.end()) continue;
@@ -2378,33 +3009,18 @@ void Session::Impl::heap_poll() {
     });
 }
 
-// [Network] Resize History = 1: the feature's history from the runtime at its previous size, scaled into the one it
-// runs on now, instead of starting afresh (Runtime::carry_history). False: a fresh start (Reset), as NVIDIA's DLL.
-bool Session::Impl::carry(VkCommandBuffer cmd, uint64_t feature) {
+void Session::Impl::resize_history_poll() {
     const auto now = std::chrono::steady_clock::now();
-    if (now - resize_history_read > std::chrono::seconds(1)) {
-        resize_history_read = now;
-        std::string v = nr::ini_network_key(root + "\\dlssnr-amd.ini", "resize history");
-        for (auto& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
-        const bool on = v == "1" || v == "true" || v == "on" || v == "yes";
-        if (on != resize_history)
-            log("[nr] Resize History = %d: a feature at a new size %s", on ? 1 : 0,
-                on ? "keeps its history, scaled to the new size" : "starts its history afresh (as NVIDIA)");
-        resize_history = on;
-    }
-    if (!resize_history || !runtime || !feature) return false;
-    const auto it = feature_prev_runtime.find(feature);
-    if (it == feature_prev_runtime.end() || !it->second || it->second == runtime) return false;
-    const Runtime* prev = it->second;
-    bool alive = false;   // still ours: resident, or retired and not yet freed
-    for (const auto& e : cache) alive |= e.runtime.get() == prev;
-    for (const auto& r : retired) alive |= r.runtime.get() == prev;
-    if (!alive) return false;
-    const bool ok = runtime->carry_history(cmd, *prev, feature);
-    if (ok && ++carried <= 4)
-        log("[nr] feature #%u: history carried over to the new size (Resize History = 1)%s", unsigned(feature),
-            carried == 4 ? "; not logged again" : "");
-    return ok;
+    if (now - resize_history_read <= std::chrono::seconds(1)) return;
+    resize_history_read = now;
+    std::string v = nr::ini_network_key(root + "\\dlssnr-amd.ini", "resize history");
+    for (auto& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+    const bool on = v == "1" || v == "true" || v == "on" || v == "yes";
+    if (on != resize_history)
+        log("[nr] Resize History = %d: a feature at a new size %s", on ? 1 : 0,
+            on ? "keeps its history, scaled to the new size" : "starts its history afresh (as NVIDIA)");
+    resize_history = on;
+    feature_owners->resize_history.store(on, std::memory_order_relaxed);
 }
 
 // What can run in this run, from the files installed, this build and the game's device; a UI shows the reason
@@ -2413,29 +3029,65 @@ void Session::Impl::check_availability() {
     if (!handles.device) return;
     availability_checked = true;
     auto exists = [&](const char* rel) {
-        const DWORD a = GetFileAttributesA((root + "\\" + rel).c_str());
+        const DWORD a = nr::u8::attributes((root + "\\" + rel).c_str());
         return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
     };
-    if (!exists("dlssnr-amd\\dlssnr-small.bin"))
+    if (!exists("dlssnr-amd\\CC_SMALL_FP8.bin"))
         net_switch.unavailable(nr::kSmallFp8, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.sh --dll)");
-    if (!exists("dlssnr-amd\\dlssnr.bin"))
+    if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
         net_switch.unavailable(nr::kSilverAardwold, "the model file is missing (run install.sh again)");
-    if (!exists("dlssnr-amd\\experimental\\shaders\\fixed-attention.txt"))
-        net_switch.unavailable(nr::kSmallFp8Experimental, "not installed (run install.sh again)");
-    else if (!exists("dlssnr-amd\\dlssnr-small-experimental.bin"))
-        net_switch.unavailable(nr::kSmallFp8Experimental, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.sh --dll)");
+    // CC_SMALL_FP8_OPTIMIZED (Quality), then Performance: Quality's needs and its own shaders
+    if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED\\shaders\\fixed-attention.txt"))
+        net_switch.unavailable(nr::kSmallFp8Optimized, "not installed (run install.sh again)");
+    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED.bin"))
+        net_switch.unavailable(nr::kSmallFp8Optimized, "needs the model of the 310.9.16 nvngx_dlssnr.dll (install.sh --dll)");
+    if (!net_switch.reason(nr::kSmallFp8Optimized).empty())
+        net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, net_switch.reason(nr::kSmallFp8Optimized));
+    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED-performance\\shaders\\vit-kv-pool.txt"))
+        net_switch.unavailable(nr::kSmallFp8OptimizedPerformance, "not installed (run install.sh again)");
+    // its Ultra Performance: Performance's needs and its int4 layers (as CC_SILVER_AARDWOLD_OPTIMIZED's)
+    if (!net_switch.reason(nr::kSmallFp8OptimizedPerformance).empty())
+        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, net_switch.reason(nr::kSmallFp8OptimizedPerformance));
 #if NR_INT4
-    if (!exists("dlssnr-amd\\dlssnr.bin"))
-        net_switch.unavailable(nr::kSilverAardwoldInt4, "the model file is missing (run install.sh again)");
-    else if (!exists("dlssnr-amd\\int4\\settings.txt"))
-        net_switch.unavailable(nr::kSilverAardwoldInt4, "not installed (run install.sh again)");
-    else if (!exists("dlssnr-amd\\dlssnr-int4.bin"))
-        net_switch.unavailable(nr::kSilverAardwoldInt4, "its weights were not made at install (run install.sh again)");
+    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED-ultra\\settings.txt"))
+        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers are not installed (run install.sh again)");
+    else if (!exists("dlssnr-amd\\CC_SMALL_FP8_OPTIMIZED_INT4.bin"))
+        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 weights were not made at install (run install.sh again)");
     else if (!vkGetDeviceProcAddr(handles.device, "vkCreatePipelineBinariesKHR"))
-        net_switch.unavailable(nr::kSilverAardwoldInt4, "start the game with the INT4 launch option install.sh printed");
+        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers need the INT4 launch option install.sh printed");
 #else
-    net_switch.unavailable(nr::kSilverAardwoldInt4, "not in this build");
+    else
+        net_switch.unavailable(nr::kSmallFp8OptimizedUltra, "its int4 layers are not in this build");
 #endif
+    // CC_SILVER_AARDWOLD_OPTIMIZED (Quality), then its int4 layers on top (Balanced, then Performance, Ultra Performance)
+    if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD.bin"))
+        net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "the model file is missing (run install.sh again)");
+    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED\\shaders\\fixed-attention.txt"))
+        net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "not installed (run install.sh again)");
+    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED.bin"))
+        net_switch.unavailable(nr::kSilverAardwoldOptimizedFp8, "its weights were not made at install (run install.sh again)");
+    if (!net_switch.reason(nr::kSilverAardwoldOptimizedFp8).empty())
+        net_switch.unavailable(nr::kSilverAardwoldOptimized, net_switch.reason(nr::kSilverAardwoldOptimizedFp8));
+#if NR_INT4
+    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED-balanced\\settings.txt"))
+        net_switch.unavailable(nr::kSilverAardwoldOptimized, "its int4 layers are not installed (run install.sh again)");
+    else if (!exists("dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin"))
+        net_switch.unavailable(nr::kSilverAardwoldOptimized, "its int4 weights were not made at install (run install.sh again)");
+    else if (!vkGetDeviceProcAddr(handles.device, "vkCreatePipelineBinariesKHR"))
+        net_switch.unavailable(nr::kSilverAardwoldOptimized, "its int4 layers need the INT4 launch option install.sh printed");
+#else
+    else
+        net_switch.unavailable(nr::kSilverAardwoldOptimized, "its int4 layers are not in this build");
+#endif
+    // Performance and Ultra Performance: Balanced's needs (the int4 weights are one file, their FP8 weights in the
+    // optimized pack) and their own data
+    for (const auto& [lv, dir] : {std::pair<int, const char*>{nr::kSilverAardwoldOptimizedPerformance, "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED-performance\\settings.txt"},
+                                  std::pair<int, const char*>{nr::kSilverAardwoldOptimizedUltra, "dlssnr-amd\\CC_SILVER_AARDWOLD_OPTIMIZED-ultra\\settings.txt"}}) {
+        if (!net_switch.reason(nr::kSilverAardwoldOptimized).empty())
+            net_switch.unavailable(lv, net_switch.reason(nr::kSilverAardwoldOptimized));
+        else if (!exists(dir))
+            net_switch.unavailable(lv, "not installed (run install.sh again)");
+    }
 }
 
 void Session::Impl::release_output() {
@@ -2573,6 +3225,17 @@ bool Session::Impl::ensure_output(ID3D12Device* device, uint32_t w, uint32_t h, 
 
 namespace {
 
+// (the .asi, a dynamic resolution) the call's picture inside a larger texture of its own (EngineResources::picture_*), and a
+// frame narrowed to it: width / height the picture, image_width / image_height the texture (read through copies, not in place)
+bool picture_inside(const Session::EngineResources& r, uint32_t w, uint32_t h) {
+    return r.picture_width && r.picture_height && r.picture_width <= w && r.picture_height <= h &&
+           (r.picture_width < w || r.picture_height < h);
+}
+void narrow(ColourFrame* f, uint32_t w, uint32_t h) {
+    f->image_width = f->width; f->image_height = f->height;
+    f->width = w; f->height = h;
+}
+
 // One place turns a D3D12 resource into the ColourFrame the runtime wants, so
 // colour, motion and depth cannot drift apart in layout handling.
 bool fill(ColourFrame* out, const ResourceHandle& handle) {
@@ -2672,7 +3335,7 @@ Session::Session(std::string root) : impl_(std::make_unique<Impl>()) {
         if (GetEnvironmentVariableA("NR_INPUT_CHECK_PICTURES", v, sizeof v) > 0) pictures = std::atoi(v);
         std::string folder = nr::pe::module_folder();
         folder += folder.empty() ? "dlssnr-amd-check" : "\\dlssnr-amd-check";
-        if (!CreateDirectoryA(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) folder.clear();
+        if (!nr::u8::make_dir(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) folder.clear();
         nr::set_input_check(true, folder, pictures);
         return true;
     }();
@@ -2686,6 +3349,17 @@ VkCommandBuffer Session::Impl::begin_recording(ID3D12Device* device, ID3D12Graph
                                                Recording& rec) {
     rec.device = device;
     rec.list = list;
+    rec.compute_only_was = nrvk::compute_only_recording();
+    rec.compute_only_set = true;
+    nrvk::compute_only_recording() = list->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if (nrvk::compute_only_recording()) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            log("[nr] a COMPUTE command list recorded into (its commands run on a compute queue): no graphics commands "
+                "go into it");
+        }
+    }
     if (keep_caller_state) {
         if (const VkCommandBuffer cmd = begin_interop_recording(device, list)) {
             rec.interop = true;
@@ -2708,6 +3382,34 @@ void Session::Impl::leave_list(ID3D12Device* device, ID3D12GraphicsCommandList* 
     forget_bound_pipeline(device, list);
 }
 
+std::function<VkCommandBuffer()> Session::Impl::d3d12_piece_next(ID3D12Device* device, D3d12Pieces& p) {
+    PresentPieces* const pieces = t_present_pieces;
+    if (!pieces || !pieces->next_d3d12) return {};
+    return [this, device, pieces, &p]() -> VkCommandBuffer {
+        ID3D12GraphicsCommandList* const next = pieces->next_d3d12();
+        if (!next) return VK_NULL_HANDLE;
+        ++pieces->parts;
+        p.recs.push_back(std::make_unique<Recording>());
+        const VkCommandBuffer c = begin_recording(device, next, *p.recs.back());
+        if (!c) return VK_NULL_HANDLE;   // (handed out, it stays empty: the host executes it as it is)
+        p.last_list = next; p.last_rec = p.recs.back().get();
+        pieces->last_d3d12 = next;
+        return c;
+    };
+}
+
+std::function<VkCommandBuffer()> Session::Impl::vk_piece_next() {
+    PresentPieces* const pieces = t_present_pieces;
+    if (!pieces || !pieces->next_vk) return {};
+    return [pieces]() -> VkCommandBuffer {
+        const VkCommandBuffer c = pieces->next_vk();
+        if (!c) return VK_NULL_HANDLE;
+        ++pieces->parts;
+        pieces->last_vk = c;
+        return c;
+    };
+}
+
 void Session::set_call_network(int network) { impl_->call_net = network; }
 void Session::reset_layer_timing(int layer) {
     Impl& s = *impl_;
@@ -2715,7 +3417,34 @@ void Session::reset_layer_timing(int layer) {
     s.stage_avg.erase(layer);
     s.outer_avg.erase(layer);
     s.outer_net_avg.erase(layer);
+    s.outer_net_run.erase(layer);
     s.outer_seen.erase(layer);
+}
+
+void Session::note_frame_generation(int kind, const char* reason) {
+    g_fg_reason.store(reason?reason:frame_reuse::fg_unsynced,std::memory_order_relaxed);
+    g_frame_generation.store(kind,std::memory_order_release);
+}
+void Session::note_hud_fix(bool on) { g_hud_fix.store(on, std::memory_order_relaxed); }
+// (a Present's even frames lately: stopped - no layers run any more - it goes false by itself)
+bool Session::frames_delayed() {
+    const int64_t at = g_frames_delayed_ms.load(std::memory_order_relaxed);
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return at && now - at < 200;
+}
+int Session::frames_delay() { return frames_delayed() ? g_frames_delay.load(std::memory_order_relaxed) : 0; }
+int Session::next_frames_delay(){return g_next_frames_delay.load(std::memory_order_acquire);}
+void Session::publish_delay(unsigned frames,unsigned next) {
+    g_frames_delay.store(int(frames),std::memory_order_relaxed);
+    g_next_frames_delay.store(int(next),std::memory_order_release);
+    g_frames_delayed_ms.store(frames?std::max<int64_t>(1,std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count()):0,std::memory_order_relaxed);
+}
+void Session::note_frames_delayed(int frames,int next) {
+    if (auto* age=frame_pair::PresentAge::active) {
+        age->frames+=unsigned(frames);age->next_frames+=unsigned(next);
+    } else publish_delay(unsigned(frames),unsigned(next));
 }
 
 void Session::set_call_layer(int layer) {
@@ -2727,6 +3456,8 @@ void Session::set_call_layer(int layer) {
 void Session::set_history_strength(float v) {
     impl_->history_strength = v;
     for (auto& e : impl_->cache) e.runtime->set_history_strength(v);
+    for (auto& [k, e] : impl_->renodx) if (e.one) e.one->set_history_strength(v);
+    for (auto& [k, e] : impl_->w2) if (e.one) e.one->set_history_strength(v);
 }
 
 void Session::log_totals() {
@@ -2735,8 +3466,9 @@ void Session::log_totals() {
     impl_->totals_logged = true;
     const uint64_t r = impl_->ran_total + impl_->ran, p = impl_->passed_total + impl_->passed;
     if (r + p)
-        log("[nr] session: %llu evaluations ran the network, %llu passed the frame through", (unsigned long long)r,
+        log("[nr] session: %llu evaluations ran NR, %llu passed the frame through", (unsigned long long)r,
             (unsigned long long)p);
+    if (r + p) nr::pe::stats::log_text(12);
 }
 
 Session::~Session() {
@@ -2757,6 +3489,7 @@ Session::~Session() {
     impl_->release_invalidator();
     impl_->release_vk_output();
     if (impl_->stage_timing) vkDestroyQueryPool(impl_->handles.device, impl_->stage_timing, nullptr);
+    if (impl_->part_timing) vkDestroyQueryPool(impl_->handles.device, impl_->part_timing, nullptr);
     if (impl_->outer_timing) vkDestroyQueryPool(impl_->handles.device, impl_->outer_timing, nullptr);
     // Screenshot readbacks: the worker may still be reading one it was handed (it finishes on its own).
     if (impl_->shot) impl_->shot_free(*impl_->shot);
@@ -2789,12 +3522,23 @@ Session::~Session() {
             vkDestroyCommandPool(impl_->handles.device, impl_->raw11_pool, nullptr);
         }
     }
+    impl_->qp_release();   // (the ReShade route's parts of an unsplit network run)
+    if (impl_->part_pool) {   // (ReShade's Vulkan path) the same for frame reuse's part lists
+        bool idle = true;
+        for (VkFence f : impl_->part_fence)
+            if (f) idle = vkWaitForFences(impl_->handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && idle;
+        if (idle) {
+            for (VkFence f : impl_->part_fence) if (f) vkDestroyFence(impl_->handles.device, f, nullptr);
+            vkDestroyCommandPool(impl_->handles.device, impl_->part_pool, nullptr);
+        }
+    }
     if (impl_->owned_queue) impl_->owned_queue->Release();
     if (impl_->dxvk) impl_->dxvk->Release();
     if (impl_->own_fence) {
         // Nothing may be freed while the GPU is still reading it.
         impl_->wait_for_own_cmd();
         vkDestroyFence(impl_->handles.device, impl_->own_fence, nullptr);
+        for (VkFence f : impl_->own_marks) vkDestroyFence(impl_->handles.device, f, nullptr);
     }
     impl_->release_slots();
 }
@@ -2805,6 +3549,8 @@ bool Session::wait_idle() {
     for (auto& slot : impl_->slots) done = impl_->wait_slot(slot) && done;
     if (impl_->raw11_pool)   // the D3D10/11 raw recordings (HUD FIX and the compare tools on the ReShade route)
         done = vkWaitForFences(impl_->handles.device, Impl::kRaw11, impl_->raw11_fence, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
+    for (VkFence f : impl_->part_fence)   // (ReShade's Vulkan path) frame reuse's parts submitted in lists of the session's
+        if (f) done = vkWaitForFences(impl_->handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && done;
     return done;
 }
 
@@ -2849,6 +3595,37 @@ bool Session::capture_begin(VkCommandBuffer cmd, VkImage image, VkFormat format,
     return true;
 }
 
+std::unique_ptr<Session::Impl::Shot> Session::Impl::w2_capture_begin(VkCommandBuffer cmd, const ColourFrame& f, uint8_t hdr_mode,
+                                                                     const char* path) {
+    shot_poll();
+    if (outside_shot || shot || !cmd || !f.image || !screenshot::wants_final()) return nullptr;
+    if (!screenshot::readable(f.format)) {
+        screenshot::fail("unsupported_present", "the frame's format cannot be read back");
+        return nullptr;
+    }
+    std::unique_ptr<Shot> sh = shot_prepare(f.width, f.height, f.format);
+    if (!sh) {
+        screenshot::abandon("allocation_failed", "the readback buffers could not be allocated");
+        return nullptr;
+    }
+    sh->pair.hdr_mode = hdr_mode;
+    sh->pair.linear_unit_nits = 80.0f;
+    sh->pair.meta = std::string("path=") + path + "\ncomparison=frame-nr-runs-on-before-after-nr\nprocessing=wilsjo2\nwidth=" +
+                    std::to_string(f.width) + "\nheight=" + std::to_string(f.height) + "\nsource_format=" +
+                    std::to_string(int(f.format)) + "\nhdr_mode=" + std::to_string(hdr_mode) + "\n";
+    shot_copy(cmd, *sh, f.image, f.before, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0);
+    screenshot::recorded();
+    return sh;
+}
+
+void Session::Impl::w2_capture_end(VkCommandBuffer cmd, std::unique_ptr<Shot> sh, const ColourFrame& f) {
+    if (!sh || !cmd || !f.image) return;
+    shot_copy(cmd, *sh, f.image, f.after, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, sh->bytes);
+    shot_recorded(cmd, std::move(sh));
+}
+
 void Session::capture_abort() {
     if (!impl_->outside_shot) return;
     impl_->shots_out.push_back(std::move(impl_->outside_shot));
@@ -2874,19 +3651,23 @@ void Session::outer_begin(VkCommandBuffer cmd) {
                         s.outer_slot * Impl::kOuterQueries);   // after the work before it
     s.outer_open = true;
     s.outer_passes = 0;
+    s.outer_reuse = false;
 }
 
 void Session::outer_end(VkCommandBuffer cmd) {
     Impl& s = *impl_;
     if (!s.outer_open) return;
+    if (s.piece_last) cmd = s.piece_last;   // (a run whose network went in parts - PresentPieces: it ended in the last one)
     s.outer_open = false;
     vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.outer_timing, s.outer_slot * Impl::kOuterQueries + 1);
     s.outer_slot_layer[s.outer_slot] = s.call_layer;
     s.outer_slot_gen[s.outer_slot] = s.layer_gen[s.call_layer];
     s.outer_slot_passes[s.outer_slot] = s.outer_passes;
+    s.outer_slot_reuse[s.outer_slot] = s.outer_reuse;
     if (!s.outer_fresh(s.call_layer)) {   // runs again after a pause (or as another processing): its average anew
         s.outer_avg.erase(s.call_layer);
         s.outer_net_avg.erase(s.call_layer);
+        s.outer_net_run.erase(s.call_layer);
     }
     s.outer_seen[s.call_layer] = std::chrono::steady_clock::now();
     ++s.outer_recorded;
@@ -2942,10 +3723,15 @@ Session::State Session::state() const {
     for (int n = 0; n < nr::kNetworkChoices; ++n) s.unavailable[n] = m.net_switch.reason(n);
     s.building_net = m.building && !m.build_plan ? m.build_net : -1;
     s.resizes = m.resizes;
-    s.carried = m.carried;
+    s.carried = m.feature_owners->carried.load(std::memory_order_relaxed);   // (Runtime::record: features carried to another extent)
     s.renodx_known = m.renodx_facts_known;
     s.renodx = m.renodx_facts;
-    s.wilsjo2_fast_passes = m.w2_fast_passes; s.wilsjo2_fast_fallback = m.w2_fast_fallback; s.wilsjo2_motion = m.w2_motion;
+    s.reuse = m.reuse_state; s.reuse_share = m.reuse_share; s.reuse_note = m.reuse_note_ui;
+    s.wilsjo2_fast_passes = m.w2_fast_passes; s.wilsjo2_fast_fallback = m.w2_fast_fallback; s.wilsjo2_il_missing = m.w2_il_missing; s.wilsjo2_spatial_missing = m.w2_spatial_missing; s.wilsjo2_fast_fallback_spatial = m.w2_fast_fallback_spatial; s.wilsjo2_motion = m.w2_motion;
+    s.wilsjo2_known = m.w2_facts_known;
+    s.wilsjo2_hdr = m.w2_facts.hdr; s.wilsjo2_prep_outside = m.w2_facts.prep_outside; s.wilsjo2_prep_missing = m.w2_facts.prep_missing;
+    s.wilsjo2_exposure = m.w2_facts.exposure; s.wilsjo2_asked = m.w2_facts.asked; s.wilsjo2_mode = m.w2_facts.mode;
+    s.wilsjo2_passes = m.w2_facts.passes; s.wilsjo2_white = m.w2_facts.white; s.wilsjo2_history = m.w2_facts.history;
     s.motion_without_depth = m.runtime ? m.runtime->motion_without_depth() : m.net_switch.file().motion_without_depth;
     s.building = m.building && !m.build_plan;   // a plan is no network to wait for
     s.passed = !m.last_ok;
@@ -2992,7 +3778,6 @@ void Session::release_feature(uint64_t feature) {
     const auto forget = [&](uint64_t f) {
         impl_->feature_slot.erase(f);
         impl_->feature_runtime.erase(f);
-        impl_->feature_prev_runtime.erase(f);
     };
     forget(feature);
     const auto stage = impl_->renodx.find(feature);
@@ -3001,7 +3786,11 @@ void Session::release_feature(uint64_t feature) {
             impl_->release_everywhere(Impl::stack_feature(feature, k));
             forget(Impl::stack_feature(feature, k));
         }
-        impl_->retire_stage(std::move(stage->second.stage));
+        impl_->finish_replacement(stage->second, VK_NULL_HANDLE);   // terminal release: no successor history
+        impl_->retire_stage(std::move(stage->second.stage), std::move(stage->second.reuse));
+        impl_->retire_stage(std::move(stage->second.rest));
+        impl_->retire_one(stage->second.one);
+        impl_->retire_stage({},std::move(stage->second.pair_fields.reuse));
         impl_->renodx.erase(stage);
     }
     impl_->wilsjo2_release(feature);
@@ -3082,7 +3871,7 @@ ID3D12Resource* Session::run(ID3D12Device* device, ID3D12GraphicsCommandList* li
     engine.colour = frame;
     engine.feature = resources.feature;
     engine.reset = resources.reset;
-    if (s.resized(resources.feature, frame.width, frame.height) && !s.carry(cmd, resources.feature)) engine.reset = true;
+    s.resized(resources.feature, frame.width, frame.height);   // (the network's history: FeatureOwners in Runtime::record)
     engine.motion_scale_x = resources.motion_scale_x;
     engine.motion_scale_y = resources.motion_scale_y;
     engine.depth_inverted = resources.depth_inverted;
@@ -3095,6 +3884,8 @@ ID3D12Resource* Session::run(ID3D12Device* device, ID3D12GraphicsCommandList* li
     if (resources.depth &&
         fill(&engine.depth, resource_handle(device, resources.depth, resources.depth_state)))
         apply_guide_subrect(&engine.depth, resources.depth_subrect, "depth", &engine.depth_x, &engine.depth_y);
+    // a wilsjo2 layer's Interleaved pass: the history it made (RGBA16F at the network's size, UNORDERED_ACCESS)
+    if (resources.history) fill(&engine.history, resource_handle(device, resources.history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
 
     OwnOuterRun timing(*this, cmd, s.call_layer > 0 && !s.outer_open);
     try {
@@ -3130,6 +3921,7 @@ ID3D12Resource* Session::run(ID3D12Device* device, ID3D12GraphicsCommandList* li
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &out);
 
+        s.advance_terminal(cmd);
         if (motion_vk) s.runtime->record_engine(cmd, engine, s.capture_controls(controls));
         else s.runtime->record(cmd, frame, s.capture_controls(controls), engine.reset);
 
@@ -3140,6 +3932,15 @@ ID3D12Resource* Session::run(ID3D12Device* device, ID3D12GraphicsCommandList* li
         return nullptr;
     }
     return s.output;
+}
+
+void Session::set_raw_call(bool raw) {
+    impl_->raw_call = raw;
+    if (impl_->runtime) impl_->runtime->set_style_grade(impl_->net_switch.file().style_grade && !raw);
+}
+bool Session::style_grade_active() const { return impl_->net_switch.file().style_grade; }
+bool Session::style_grade_accelerated() const {
+    return impl_->net_switch.file().style_grade && impl_->net_switch.file().style_grade_accel;
 }
 
 bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
@@ -3157,9 +3958,12 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     const auto target = colour_handle(device, output, output_state);
     if (!target.usable()) { s.status = describe_rejection(target, "output"); return false; }
     s.size_hint_px = guide_pixels(resources);
+    // (the .asi, a dynamic resolution) the picture in a larger texture of its own: its extent
+    const bool pictured = picture_inside(resources, target.width, target.height);
+    const uint32_t pw = pictured ? resources.picture_width : target.width, ph = pictured ? resources.picture_height : target.height;
     if (resources.wilsjo2) {   // a wilsjo2 layer (the ReShade route): its flow on the output, in place
         Controls net{};
-        if (!s.wilsjo2_prepare(*resources.wilsjo2, resources.feature, target.width, target.height, target.format,
+        if (!s.wilsjo2_prepare(*resources.wilsjo2, resources.feature, pw, ph, target.format,
                                resources.motion != nullptr, controls, &net))
             return false;
         ColourFrame frame{};
@@ -3168,10 +3972,12 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
         frame.width = target.width; frame.height = target.height;
         frame.before = frame.after = target.layout;
         frame.usage = target.usage;
+        if (pictured) narrow(&frame, pw, ph);
         EngineFrame engine{};
         engine.colour = frame;
         engine.feature = resources.feature;
-        engine.reset = resources.reset || s.resized(resources.feature, frame.width, frame.height);
+        engine.reset = resources.reset;   // (a size change is the stages' resize; the network's history: FeatureOwners)
+        s.resized(resources.feature, frame.width, frame.height);
         engine.motion_scale_x = resources.motion_scale_x;
         engine.motion_scale_y = resources.motion_scale_y;
         engine.depth_inverted = resources.depth_inverted;
@@ -3182,19 +3988,47 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
         if (resources.depth && fill(&engine.depth, resource_handle(device, resources.depth, resources.depth_state)))
             apply_guide_subrect(&engine.depth, resources.depth_subrect, "depth", &engine.depth_x, &engine.depth_y);
         bool ran = false;
+        // (PresentPieces) an unsplit frame reuse network run's parts in the host's further lists (as run_renodx's)
+        Impl::QueuePiecesRun queue_pieces(s, device);
+        Impl::D3d12Pieces piece_lists(list, rec);
+        Impl::PieceScope piece_scope(s, s.d3d12_piece_next(device, piece_lists));
         try {
             OwnOuterRun timing(*this, cmd, s.call_layer > 0 && !s.outer_open);
-            ran = s.record_wilsjo2(cmd, frame, engine, net, *resources.wilsjo2);
+            Session::Wilsjo2Frame w2 = *resources.wilsjo2;
+            if (w2.exposure) {   // (the .asi's FrameReuse run) the game's exposure, read as the .asi's own flow reads it
+                ResourceHandle h = resource_handle(device, w2.exposure, w2.exposure_state);
+                if (h.image && h.format == VK_FORMAT_UNDEFINED) {   // (typeless: as run_renodx / the raw lookup read it)
+                    switch (h.dxgi) {
+                        case DXGI_FORMAT_R32_TYPELESS: h.format = VK_FORMAT_R32_SFLOAT; break;
+                        case DXGI_FORMAT_R16_TYPELESS: h.format = VK_FORMAT_R16_SFLOAT; break;
+                        case DXGI_FORMAT_R32G32B32A32_TYPELESS: h.format = VK_FORMAT_R32G32B32A32_SFLOAT; break;
+                        default: break;
+                    }
+                }
+                if (!fill(&w2.exposure_frame, h)) w2.exposure_frame = ColourFrame{};
+            }
+            {   // what became of the game's exposure, once per outcome (as run_renodx's line)
+                static int said = -1;
+                const int outcome = !w2.exposure ? 0 : w2.exposure_frame.image ? 1 : 2;
+                if (outcome != said) {
+                    said = outcome;
+                    if (outcome == 1) log("[nr] wilsjo2 layer (frame reuse): the game's exposure texture read (VkFormat %d, %ux%u)",
+                                          int(w2.exposure_frame.format), w2.exposure_frame.width, w2.exposure_frame.height);
+                    else if (outcome == 2) log("[nr] wilsjo2 layer (frame reuse): the game's exposure texture could not be read");
+                    else log("[nr] wilsjo2 layer (frame reuse): no exposure texture with this frame");
+                }
+            }
+            ran = s.record_wilsjo2(cmd, frame, engine, net, w2);
         } catch (const std::exception& e) {
             s.status = std::string("neural rendering failed: ") + e.what();
             s.failed = true;
             log("[nr] %s", s.status.c_str());
             return false;
         }
-        s.leave_list(device, list, rec);
+        s.leave_list(device, piece_lists.last_list, *piece_lists.last_rec);
         return ran;
     }
-    if (!s.ensure_runtime(controls, target.width, target.height, target.format)) return false;
+    if (!s.ensure_runtime(controls, pw, ph, target.format)) return false;
 
     // In place: the upscaler already wrote this and nobody is waiting for a
     // different resource, so there is nothing to rebind.
@@ -3204,6 +4038,7 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     frame.width = target.width; frame.height = target.height;
     frame.before = frame.after = target.layout;
     frame.usage = target.usage;
+    if (pictured) narrow(&frame, pw, ph);
 
     EngineFrame engine{};
     engine.colour = frame;
@@ -3236,8 +4071,12 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     if (resources.depth &&
         fill(&engine.depth, resource_handle(device, resources.depth, resources.depth_state)))
         apply_guide_subrect(&engine.depth, resources.depth_subrect, "depth", &engine.depth_x, &engine.depth_y);
+    // a wilsjo2 layer's Interleaved pass: the history it made (RGBA16F at the network's size, UNORDERED_ACCESS)
+    if (resources.history) fill(&engine.history, resource_handle(device, resources.history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    if (pictured && engine.history.image && (engine.history.width > pw || engine.history.height > ph))
+        narrow(&engine.history, pw, ph);   // (the network's size: the picture's)
     if (input && !motion_vk) return false;   // the plain path works in place: the caller seeds
-    if (s.resized(resources.feature, frame.width, frame.height) && !s.carry(cmd, resources.feature)) engine.reset = true;
+    s.resized(resources.feature, frame.width, frame.height);   // (the network's history: FeatureOwners in Runtime::record)
     // Full memory barriers on either side of the network, because the caller's
     // barriers are vkd3d's translation of D3D12 resource states and know
     // nothing about ours. Its "UAV -> SRV" on the output waits for compute
@@ -3257,6 +4096,7 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     try {
         OwnOuterRun timing(*this, cmd, s.call_layer > 0 && !s.outer_open);
 
+        s.advance_terminal(cmd);
         if (motion_vk) s.runtime->record_engine(cmd, engine, s.capture_controls(controls));
         else s.runtime->record(cmd, frame, s.capture_controls(controls), engine.reset);
 
@@ -3290,6 +4130,7 @@ bool Session::run_after(ID3D12Device* device, ID3D12GraphicsCommandList* list,
 
 // The RenoDX-style option, shared by every route: the network at the frame's extent on RenoDX's proxy
 // (RGBA16F, the DLL's own composition), ready or building in the background.
+std::atomic<int> g_motion_without_depth_now{-1};
 bool Session::Impl::renodx_runtime(const Controls& controls, uint32_t w, uint32_t h, Controls* c) {
     // The network sees RenoDX's proxy and answers into the stage's own image, one pass: what RenoDX's
     // feature 18 evaluate is. Preprocess runs inside RenoDX's processing (RenoDXFrame::preprocess), not here.
@@ -3301,12 +4142,23 @@ bool Session::Impl::renodx_runtime(const Controls& controls, uint32_t w, uint32_
     c->enabled = true;
     c->apply_model = true;
     const bool ok = ensure_runtime(*c, w, h, VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (ok && runtime) g_motion_without_depth_now = runtime->motion_without_depth() ? 1 : 0;
     return ok && runtime->takes_target(*c);   // the model not applied: the frame stays as it is
 }
 
-// The network's extent for this feature's frame (RenoDX's ComputeNrWorkingResolution + CommitNrResolution).
+// The network's extent for this feature's frame: RenoDX's working resolution (renodx_ordinary_extent), packed by
+// NRSpatialCompression when that is on (its layout kept in the entry for the stage).
 void Session::Impl::renodx_extent(uint64_t feature, uint32_t w, uint32_t h, uint32_t guide_w, uint32_t guide_h,
                                   const renodx::Settings& settings, uint32_t* nw, uint32_t* nh) {
+    renodx_ordinary_extent(feature, w, h, guide_w, guide_h, settings, nw, nh);
+    auto& e = renodx[feature];
+    e.spatial = renodx::spatial_layout(settings, w, h, *nw, *nh);
+    if (e.spatial.active) { *nw = e.spatial.model_w; *nh = e.spatial.model_h; }
+}
+
+// The network's extent for this feature's frame (RenoDX's ComputeNrWorkingResolution + CommitNrResolution).
+void Session::Impl::renodx_ordinary_extent(uint64_t feature, uint32_t w, uint32_t h, uint32_t guide_w, uint32_t guide_h,
+                                           const renodx::Settings& settings, uint32_t* nw, uint32_t* nh) {
     auto& e = renodx[feature];
     // Only changes in the game's input activate nearby-size prefetching. A user scale/follow change is
     // deliberate, so planning dozens of sizes around it consumes host memory without helping a later frame.
@@ -3338,22 +4190,44 @@ void Session::Impl::renodx_extent(uint64_t feature, uint32_t w, uint32_t h, uint
 // This feature's stage at the frame's extent, the network's, format and HDR judgement (a new one, the old
 // retired, when any of them changes), with this frame's settings.
 renodx::Stage* Session::Impl::renodx_stage(uint64_t feature, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh,
-                                           VkFormat format, const Session::RenoDXFrame& rf) {
+                                           VkFormat format, const Session::RenoDXFrame& rf, uint32_t cap_w, uint32_t cap_h) {
     free_retired_stages();
     auto& e = renodx[feature];
-    if (!e.stage || e.w != w || e.h != h || e.nw != nw || e.nh != nh || e.format != format || e.hdr != rf.hdr_flag ||
-        e.present != rf.present) {
-        retire_stage(std::move(e.stage));
-        renodx::StageConfig sc;
-        sc.shaders = root + "\\dlssnr-amd\\shaders\\renodx";
-        sc.width = w; sc.height = h; sc.nr_width = nw; sc.nr_height = nh;
-        sc.frame_format = format;
-        sc.hdr_flag = rf.hdr_flag;
-        sc.present = rf.present;
-        sc.settings = rf.settings;   // the units it is made for
-        HostDevice host{};
-        host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
-        host.queue = access.queue; host.queue_family = access.family;
+    const std::string spatial = e.spatial.active ? e.spatial.signature : std::string();
+    renodx::StageConfig sc;
+    sc.shaders = root + "\\dlssnr-amd\\shaders\\renodx";
+    sc.width = w; sc.height = h; sc.nr_width = nw; sc.nr_height = nh;
+    sc.frame_format = format;
+    sc.hdr_flag = rf.hdr_flag;
+    sc.present = rf.present;
+    sc.settings = rf.settings;   // the units it is made for
+    if (e.spatial.active) sc.spatial = e.spatial;   // NRSpatialCompression: the packed grid (nw x nh its extent)
+    HostDevice host{};
+    host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
+    host.queue = access.queue; host.queue_family = access.family;
+    // a dynamic resolution: the same kind of stage at another size inside its capacity - resized in place (its images and
+    // histories stay); else a new one, made for sizes up to the capacity
+    // (made at the frame's own size - the production images - until the size moves; then for the game's whole range)
+    const bool same_kind = e.stage && e.format == format && e.hdr == rf.hdr_flag && e.present == rf.present &&
+                           e.stage_spatial == spatial;
+    const bool sized = e.w == w && e.h == h && e.nw == nw && e.nh == nh;
+    if (same_kind && !sized) e.drs = true;
+    e.reuse_cap_w = cap_w; e.reuse_cap_h = cap_h; e.reuse_drs = e.reuse_drs || e.drs;
+    sc.cap_width = e.drs ? std::max(cap_w, w) : w; sc.cap_height = e.drs ? std::max(cap_h, h) : h;
+    if (nw == w && nh == h) { sc.cap_nr_width = sc.cap_width; sc.cap_nr_height = sc.cap_height; }
+    else if (!e.drs) { sc.cap_nr_width = nw; sc.cap_nr_height = nh; }
+    else {   // (another working extent than the frame's: in proportion, + a tile)
+        sc.cap_nr_width = std::max(nw, uint32_t((uint64_t(nw) * sc.cap_width + w - 1) / w) + 8u);
+        sc.cap_nr_height = std::max(nh, uint32_t((uint64_t(nh) * sc.cap_height + h - 1) / h) + 8u);
+    }
+    if (same_kind && !sized && e.stage->resize(w, h, nw, nh) && (!e.rest || e.rest->resize(w, h, nw, nh))) {
+        if (!e.resized++)
+            log("[nr] feature #%u: RenoDX-style processing resized in place to %ux%u (network %ux%u): the size moves "
+                "(a dynamic resolution) - its histories carried", unsigned(feature), w, h, nw, nh);
+        e.w = w; e.h = h; e.nw = nw; e.nh = nh;
+    }
+    if (!same_kind || !(e.w == w && e.h == h && e.nw == nw && e.nh == nh)) {
+        replace_stage(e);
         try {
             e.stage = std::make_unique<renodx::Stage>(host, sc);
         } catch (const std::exception& x) {
@@ -3363,14 +4237,34 @@ renodx::Stage* Session::Impl::renodx_stage(uint64_t feature, uint32_t w, uint32_
             return nullptr;
         }
         e.w = w; e.h = h; e.nw = nw; e.nh = nh; e.format = format; e.hdr = rf.hdr_flag; e.present = rf.present;
-        log("[nr] feature #%u: RenoDX-style processing at %ux%u (network %ux%u), format %d, %s", unsigned(feature), w,
-            h, nw, nh, int(format), rf.hdr_flag ? "HDR" : "not HDR");
+        e.stage_spatial = spatial;
+        log("[nr] feature #%u: RenoDX-style processing at %ux%u (network %ux%u%s), format %d, %s", unsigned(feature), w,
+            h, nw, nh, e.spatial.active ? ", peripheral compression" : "", int(format), rf.hdr_flag ? "HDR" : "not HDR");
+    }
+    // Unidirectional frame reuse with a stack: `stage` runs pass 1 alone, `rest` passes 2.. (uni_stacked) - made as the
+    // stage is, given up with it or when the arrangement ends
+    const bool stacked = renodx::uni_stacked(rf.settings);
+    if (!stacked && e.rest) retire_stage(std::move(e.rest));
+    const frame_pair::PresentAge* const group = frame_pair::PresentAge::active;   // (a split group's member with a layer after it: its own)
+    if (!stacked && e.one && !(rf.settings.frame_reuse && (rf.settings.frame_reuse_mode == 1u || rf.settings.frame_reuse_mode == 0u)) &&
+        !(group && group->gathering() && !group->group_whole && group->group_followed))
+        retire_one(e.one);   // (split - either kind, or a member of a split group with a layer after it: record_renodx)
+    if (stacked && !e.rest) {
+        try {
+            e.rest = std::make_unique<renodx::Stage>(host, sc);
+        } catch (const std::exception& x) {
+            status = std::string("RenoDX-style processing unavailable: ") + x.what();
+            log("[nr] %s", status.c_str());
+            failed = true;
+            return nullptr;
+        }
     }
     try {
-        e.stage->set(rf.settings);
+        e.stage->set(stacked ? renodx::first_pass_settings(rf.settings) : rf.settings);
+        if (e.rest) e.rest->set(renodx::rest_pass_settings(rf.settings));
     } catch (const std::exception&) {
         // Relative <-> absolute units (NRLinearUnitNits, NRSourceEncoding): a new stage next frame.
-        retire_stage(std::move(e.stage));
+        replace_stage(e);
         return nullptr;
     }
     return e.stage.get();
@@ -3439,11 +4333,295 @@ bool Session::Impl::neutral_motion(VkCommandBuffer cmd, uint32_t w, uint32_t h, 
     return true;
 }
 
+namespace {
+// Frame reuse restarts on any settings change (the research adapter's rule, the settings as nr_renodx.hpp has them).
+bool reuse_settings_equal(const renodx::Settings& a, const renodx::Settings& b) {
+    return a.nr_enabled==b.nr_enabled &&
+           a.intensity==b.intensity &&
+           a.style==b.style &&
+           a.local_tone==b.local_tone &&
+           a.local_structure==b.local_structure &&
+           a.skin_structure==b.skin_structure &&
+           a.auto_mask==b.auto_mask &&
+           a.passes==b.passes &&
+           a.passes_mode==b.passes_mode &&
+           a.fast_method==b.fast_method &&
+           std::equal(std::begin(a.fast_passes),std::end(a.fast_passes),std::begin(b.fast_passes)) &&
+           std::equal(std::begin(a.fast_halo_limit),std::end(a.fast_halo_limit),std::begin(b.fast_halo_limit)) &&
+           std::equal(std::begin(a.fast_fine),std::end(a.fast_fine),std::begin(b.fast_fine)) &&
+           a.fast_edit_strength==b.fast_edit_strength &&
+           a.fast_interleaved_passes==b.fast_interleaved_passes &&
+           a.fast_interleaved_preset==b.fast_interleaved_preset &&
+           a.fast_interleaved_depth_disocclusion==b.fast_interleaved_depth_disocclusion &&
+           a.unlock_passes==b.unlock_passes &&
+           std::equal(std::begin(a.pass_intensity),std::end(a.pass_intensity),std::begin(b.pass_intensity)) &&
+           std::equal(std::begin(a.pass_follow),std::end(a.pass_follow),std::begin(b.pass_follow)) &&
+           std::equal(std::begin(a.pass_style),std::end(a.pass_style),std::begin(b.pass_style)) &&
+           std::equal(std::begin(a.pass_local_tone),std::end(a.pass_local_tone),std::begin(b.pass_local_tone)) &&
+           std::equal(std::begin(a.pass_local_structure),std::end(a.pass_local_structure),std::begin(b.pass_local_structure)) &&
+           std::equal(std::begin(a.pass_skin_structure),std::end(a.pass_skin_structure),std::begin(b.pass_skin_structure)) &&
+           std::equal(std::begin(a.pass_auto_mask),std::end(a.pass_auto_mask),std::begin(b.pass_auto_mask)) &&
+           a.hook_point==b.hook_point &&
+           a.present_guides==b.present_guides &&
+           a.present_frames==b.present_frames &&
+           a.present_fg_source==b.present_fg_source &&
+           a.depth_mode==b.depth_mode &&
+           a.mvec_scale_x==b.mvec_scale_x &&
+           a.codec_mode==b.codec_mode &&
+           a.source_encoding==b.source_encoding &&
+           a.linear_unit_nits==b.linear_unit_nits &&
+           a.proxy_anchor_nits==b.proxy_anchor_nits &&
+           a.paper_white_scale==b.paper_white_scale &&
+           a.diffuse_white_nits==b.diffuse_white_nits &&
+           a.pq_calibration==b.pq_calibration &&
+           a.transfer_strength==b.transfer_strength &&
+           a.color_strength==b.color_strength &&
+           a.chroma_clamp_stops==b.chroma_clamp_stops &&
+           a.transfer_mode==b.transfer_mode &&
+           a.style_highlight_guard==b.style_highlight_guard &&
+           a.display_pedestal==b.display_pedestal &&
+           a.sdr_black_restore==b.sdr_black_restore &&
+           a.neural_floor_guard==b.neural_floor_guard &&
+           a.feed_mode==b.feed_mode &&
+           a.norm_governor==b.norm_governor &&
+           a.norm_cut_aware==b.norm_cut_aware &&
+           a.norm_attack_stops==b.norm_attack_stops &&
+           a.norm_release_stops==b.norm_release_stops &&
+           a.norm_slew_stops==b.norm_slew_stops &&
+           a.detail_stability==b.detail_stability &&
+           a.resolution_scale==b.resolution_scale &&
+           a.follow_input_res==b.follow_input_res &&
+           a.spatial==b.spatial &&
+           std::equal(std::begin(a.spatial_centre),std::end(a.spatial_centre),std::begin(b.spatial_centre)) &&
+           std::equal(std::begin(a.spatial_work),std::end(a.spatial_work),std::begin(b.spatial_work)) &&
+           std::equal(std::begin(a.spatial_offset),std::end(a.spatial_offset),std::begin(b.spatial_offset)) &&
+           std::equal(std::begin(a.spatial_shift),std::end(a.spatial_shift),std::begin(b.spatial_shift)) &&
+           a.spatial_upsample==b.spatial_upsample &&
+           a.look_upsample==b.look_upsample &&
+           a.look_mode==b.look_mode &&
+           a.look_strength==b.look_strength &&
+           a.look_brighten==b.look_brighten &&
+           a.look_darken==b.look_darken &&
+           a.look_max_brighten==b.look_max_brighten &&
+           a.look_max_darken==b.look_max_darken &&
+           a.look_colour==b.look_colour &&
+           a.look_hue==b.look_hue &&
+           a.look_max_colour==b.look_max_colour &&
+           a.look_shadows==b.look_shadows &&
+           a.look_midtones==b.look_midtones &&
+           a.look_highlights==b.look_highlights &&
+           a.look_tone==b.look_tone &&
+           a.look_detail==b.look_detail &&
+           a.look_detail_radius==b.look_detail_radius &&
+           a.look_halo==b.look_halo &&
+           a.look_halo_bright==b.look_halo_bright &&
+           a.look_stabilize==b.look_stabilize &&
+           a.look_stabilize_ms==b.look_stabilize_ms &&
+           a.look_stabilize_detail==b.look_stabilize_detail &&
+           std::equal(std::begin(a.pass_transfer),std::end(a.pass_transfer),std::begin(b.pass_transfer)) &&
+           std::equal(std::begin(a.pass_color),std::end(a.pass_color),std::begin(b.pass_color)) &&
+           a.chained_history==b.chained_history &&
+           a.noise_every_frame==b.noise_every_frame &&
+           a.pre_history==b.pre_history && a.post_history==b.post_history &&
+           a.debug_view==b.debug_view &&
+           a.skin_independent==b.skin_independent &&
+           a.present_encoding==b.present_encoding &&
+           a.present_white_nits==b.present_white_nits &&
+           a.present_white_source==b.present_white_source &&
+           a.mvec_scale_y==b.mvec_scale_y;
+}
+}
+
+// This feature's frame reuse for the frame (made at its extent, format and guide sizes; a new one when they change),
+// or null with the reason noted once: it runs on Passes (legacy), on 8-bit frames with the game's motion vectors and
+// depth when available. The selected layer reports any admission failure.
+// Even frames (`even`: at the Present with one NR layer running): the network split over two frames, every frame shown
+// one frame later (frame_reuse::Stage::Config::delay). A stage given up or remade first runs what its frame before left
+// (flush: the network's state then is all on the GPU before NR runs without it).
+template <class S, class Equal>
+frame_reuse::Stage* Session::Impl::reuse_stage_for(VkCommandBuffer cmd, ReuseFields<S>& e, const renodx::StageFrame& sf,
+                                                   const S& rs, bool neutral, const char* blocked, bool scrgb, Equal equal, bool kernel) {
+    const bool batch=!kernel && frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering() && frame_pair::PresentAge::active->paired;
+    const bool missing_motion = neutral || !sf.motion.image || !sf.fast_motion_available;
+    const char* why = blocked ? blocked
+                    : rs.passes_mode == 1u && rs.fast_method == 0u ? frame_reuse::interleaved
+                    : !frame_reuse::Stage::supports(sf.colour.format, sf.output.format) ? frame_reuse::unsupported_format
+                    : missing_motion ? frame_reuse::motion_missing : nullptr;
+    if (!e.reuse_failed.empty() && std::chrono::steady_clock::now() >= e.alloc_retry_after) e.reuse_failed.clear();
+    if (why || !e.reuse_failed.empty()) {
+        const bool passing = why == frame_reuse::motion_missing;
+        // (unidirectional refused for another layer on the same network memory after it began: that layer's run may have
+        // gone between its parts - every arena made afresh before its next run)
+        if ((why == frame_reuse::uni_alone || why == frame_reuse::uni_between) && e.reuse && e.reuse->pending())
+            nr::gpu::split_runs_abandoned.fetch_add(1, std::memory_order_acq_rel);
+        e.reuse_ui = why ? std::string(why) : "Cannot run: " + e.reuse_failed;
+        if (e.reuse && passing) {
+            if (!e.reuse_passing) { e.reuse->flush(cmd); e.reuse->reset(); }   // the first frame of the pause: afresh after it
+            ++e.reuse_pauses;
+        } else if (e.reuse) {
+            e.reuse->flush(cmd);
+            retire_stage({}, std::move(e.reuse));
+        }
+        // a passing reason is said once it lasts: the first frame after the switch went on can come without the depth
+        // the Present copies only from then on (and a menu's frame or two is no news)
+        e.reuse_passing = passing ? e.reuse_passing + 1 : 0;
+        if (e.reuse_note != e.reuse_ui) {
+            e.reuse_note = e.reuse_ui;
+            log("[nr] frame reuse: %s (format %d)", e.reuse_ui.c_str(), int(sf.colour.format));
+            events::note(events::kSettings, "Frame reuse: %s", e.reuse_ui.c_str());
+        }
+        return nullptr;
+    }
+    e.reuse_note.clear();
+    e.reuse_passing = 0;
+    // the guides' grid: the largest motion / depth rect seen at this extent - a dynamic resolution's smaller rect is
+    // resampled into it (guides.comp; vectors in UV units), only a larger one remakes the stage
+    frame_reuse::Stage::GuideExtent grid{sf.motion.width, sf.motion.height, std::max(1u, sf.depth.width), std::max(1u, sf.depth.height)};
+    if (e.reuse) {
+        const auto& k = e.reuse->config();
+        const bool same_size = k.width == sf.colour.width && k.height == sf.colour.height;
+        // (unidirectional: a frame inside the size it was made for - a dynamic resolution - is recorded as it is)
+        const bool fits = !k.bidi && sf.colour.width <= std::max(k.cap_width, k.width) &&
+                          sf.colour.height <= std::max(k.cap_height, k.height);
+        if (!same_size) e.reuse_drs = true;
+        if (same_size || fits)
+            grid = {std::max(grid.motion_width, k.guides.motion_width), std::max(grid.motion_height, k.guides.motion_height),
+                    std::max(grid.depth_width, k.guides.depth_width), std::max(grid.depth_height, k.guides.depth_height)};
+        if ((!same_size && !fits) || k.frame_format != sf.colour.format ||
+            k.guides.motion_width < sf.motion.width || k.guides.motion_height < sf.motion.height ||
+            k.guides.depth_width < std::max(1u, sf.depth.width) || k.guides.depth_height < std::max(1u, sf.depth.height) || k.scrgb != scrgb || k.batch_only!=batch || k.pair_kernel!=kernel ||
+            k.bidi != !frame_reuse::mode_uni(rs.frame_reuse_mode) || (k.bidi && k.bidi_whole != (rs.frame_reuse_mode == 3u)) ||
+            (!k.bidi && (k.period != std::clamp(rs.frame_reuse_frames, 1u, 7u) + 1u ||
+                                                       k.uni_whole != (rs.frame_reuse_mode == 2u))) ||
+            e.reuse_motion_format != sf.motion.format || e.reuse_depth_format != sf.depth.format) {
+            e.reuse->flush(cmd);
+            retire_stage({}, std::move(e.reuse));
+        }
+    }
+    if (!e.reuse) {
+        frame_reuse::Stage::Config k;
+        k.width = sf.colour.width; k.height = sf.colour.height; k.frame_format = sf.colour.format;
+        if (e.reuse_drs && frame_reuse::mode_uni(rs.frame_reuse_mode)) {   // (the size moves: unidirectional made for the game's whole range)
+            k.cap_width = std::max(e.reuse_cap_w, k.width); k.cap_height = std::max(e.reuse_cap_h, k.height);
+            grid = {std::max(grid.motion_width, e.reuse_cap_w), std::max(grid.motion_height, e.reuse_cap_h),
+                    std::max(grid.depth_width, e.reuse_cap_w), std::max(grid.depth_height, e.reuse_cap_h)};
+        }
+        k.guides = grid;
+        k.delay = true;
+        k.scrgb = scrgb; k.batch_only=batch; k.pair_kernel=kernel;
+        k.context = sf.depth.image != VK_NULL_HANDLE;
+        k.fwd_check = !k.context;
+        // NR on every other frame whatever the motion (user 11-19: the fast-motion rule took NR back to every frame as
+        // soon as the view moved): the cadence alone, decided on the CPU
+        k.fast_speed = 0.0f;
+        // with the even frames the rebuilt frames are made from the NR frames before AND after them (every frame shown
+        // two frames later), and a fixed overlay may change a little in place (a translucent HUD over a moving world)
+        k.bidi = true;
+        k.stay_fixed = 6.0f;
+        if (rs.frame_reuse_mode == 3u) {   // Bidirectional, unsplit: the network whole on its frame, every picture one frame late
+            k.delay = false;
+            k.bidi_whole = true;
+        }
+        if (frame_reuse::mode_uni(rs.frame_reuse_mode)) {   // unidirectional: no picture delay, NR on 1 frame of reused + 1 (1..7 reused)
+            k.bidi = false;
+            k.period = std::clamp(rs.frame_reuse_frames, 1u, 7u) + 1u;
+            k.display_filter = false;
+            k.uni_whole = rs.frame_reuse_mode == 2u;   // single-frame: the network whole on its frame (1: split over the frames)
+        }
+        if (own_part_lists)   // (ReShade's Vulkan path) a part waiting from the Present before: run_waiting_parts, first
+            k.submit_now = [this](const std::function<void(VkCommandBuffer)>& record) { return submit_part(record); };
+        if (frame_reuse::mode_whole(rs.frame_reuse_mode)) {   // unsplit: its network in parts where the run's host offers them
+            k.pieces = [this] {
+                if (piece_next) {
+                    const PresentPieces* const host = t_present_pieces;
+                    if (!host || !host->staged) return 1u;   // (no present held to put between parts: whole)
+                    const uint32_t n = pieces_wanted();
+                    if (n > 1 && !pieced_said) {   // (once: the first run in parts)
+                        pieced_said = true;
+                        log("[nr] frame reuse (unsplit): the network runs in %u parts here, each its own GPU job", n);
+                    }
+                    return n;
+                }
+                if (!unpieced_said) {   // (once: where the run's recording is not one NR or its host submits)
+                    unpieced_said = true;
+                    log("[nr] frame reuse (unsplit): a network run here goes in one GPU job - its recording is not one NR "
+                        "submits (a game's command list, DLSS-G's evaluate, a list not ReShade's own)");
+                }
+                return 1u;
+            };
+            k.next_piece = [this] { return piece_next ? piece_next() : VkCommandBuffer{}; };
+        }
+        HostDevice host{};
+        host.instance = handles.instance; host.physical = handles.physical; host.device = handles.device;
+        host.queue = access.queue; host.queue_family = access.family;
+        try {
+            nr::vram::Scope kind(nr::vram::kRenoDX, -1);   // the RenoDX processing's memory, not a network's
+            e.reuse = std::make_unique<frame_reuse::Stage>(host, k, root + "\\dlssnr-amd\\shaders\\frame-reuse");
+        } catch (const std::exception& x) {   // NR goes on every frame; the switch's line says it cannot run
+            e.reuse_failed = x.what();
+            e.alloc_retry_after = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            log("[nr] frame reuse could not be made: %s (retrying after one second)", x.what());
+            events::note(events::kSettings, "Frame reuse could not be made: %s", x.what());
+            e.reuse_note = "could not be made";
+            e.reuse_said.insert(e.reuse_note);
+            e.reuse_ui = "Cannot run: " + e.reuse_failed;
+            return nullptr;
+        }
+        e.reuse_settings = rs;
+        e.reuse_frames = 0; e.reuse_logged = {}; e.reuse_window = {}; e.reuse_share = -1.f;
+        e.reuse_motion_format = sf.motion.format; e.reuse_depth_format = sf.depth.format;
+        if (k.cap_width > k.width || k.cap_height > k.height)
+            log("[nr] frame reuse: made for frame sizes up to %ux%u (the size moves: a dynamic resolution)", k.cap_width, k.cap_height);
+        log("[nr] frame reuse at %ux%u, format %d, guides %ux%u / %ux%u: NR on 1 frame of %u (%llu MiB)%s", k.width, k.height,
+            int(k.frame_format), k.guides.motion_width,
+            k.guides.motion_height, k.guides.depth_width, k.guides.depth_height, k.period,
+            (unsigned long long)(e.reuse->image_bytes() >> 20),
+            !k.bidi && k.uni_whole ? "; unidirectional, unsplit: the network whole on that frame, which shows its answer at "
+                      "once; the frames after it shown at once with that answer's change carried along the game's vectors"
+            : !k.bidi ? "; unidirectional, split: the network split over that many frames, every frame shown at once with the newest "
+                      "finished NR frame's change carried along the game's vectors"
+            : k.bidi_whole ? "; Bidirectional, unsplit: the network whole on that frame, each rebuilt frame made from the NR "
+                      "frames before and after it, every frame shown one frame later"
+            : "; even frames: the network split over two frames, each rebuilt frame made from the NR frames before and "
+                      "after it, every frame shown two frames later");
+    } else if (!equal(e.reuse_settings, rs)) {
+        e.reuse->reset();
+        e.reuse_settings = rs;
+    }
+    return e.reuse.get();
+}
+frame_reuse::Stage* Session::Impl::reuse_stage(VkCommandBuffer cmd, RenoDXEntry& e, const renodx::StageFrame& sf,
+                                               const renodx::Settings& rs, bool neutral, const char* blocked, bool scrgb) {
+    return reuse_stage_for(cmd, e, sf, rs, neutral, blocked, scrgb, reuse_settings_equal);
+}
+
 // The stage around the network, `colour` read and `output` written (they may be one image). `engine` carries
 // the motion and depth; its colour and target are the stage's.
 bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, const ColourFrame& colour,
                                   const ColourFrame& output, EngineFrame engine, const Controls& c,
                                   const Session::RenoDXFrame& rf, const ColourFrame* exposure) {
+    // NR Control's stage timing of this recording: its slot reset and its start stamped BEFORE frame reuse's waiting
+    // second part runs here (advance_terminal), so that part is timed with this frame - and its carried network pairs
+    // (written into this slot's carried range, reset where the part was recorded: the end of the recording before) are
+    // not wiped (else the rebuilt frames' timings would be dropped and NR Control would show the computed frames alone).
+    // (this run's frame reuse state from here on: a frame it could not run on is said in the evaluate's log line)
+    reuse_state = 0u; reuse_note_ui.clear();
+    struct BlockedNote {
+        Impl& s;
+        ~BlockedNote() {
+            std::snprintf(frame_reuse::last_blocked, sizeof frame_reuse::last_blocked, "%s",
+                          s.reuse_state == 2u ? s.reuse_note_ui.c_str() : "");
+            if (s.reuse_state == 2u && s.ran_pending) s.reuse_passed(s.reuse_note_ui);
+            s.ran_pending = false;
+        }
+    } blocked_note{*this};
+    const bool timed = stage_timing_ready();
+    const uint32_t slot = stage_slot, base = slot * kStageQueries;
+    if (timed) {
+        vkCmdResetQueryPool(cmd, stage_timing, base, kStageCarriedAt);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stage_timing, base);
+    }
+    advance_terminal(cmd);
     // The Present path without the game's motion vectors (NRPresentGuides Optional), or set to Never: neutral guides
     // for the network - zero motion, no depth - and none for the look (its Detail stability is the game's vectors').
     const bool neutral = rf.present && (rf.settings.present_guides == 2u || !engine.motion.image);
@@ -3465,6 +4643,7 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
     sf.motion = look_motion;
     sf.motion_x = engine.motion_x; sf.motion_y = engine.motion_y;
     sf.motion_scale_x = engine.motion_scale_x; sf.motion_scale_y = engine.motion_scale_y;
+    if (!neutral) { sf.depth = engine.depth; sf.depth_x = engine.depth_x; sf.depth_y = engine.depth_y; sf.depth_inverted = engine.depth_inverted; }
     if (exposure) sf.exposure = *exposure;
     sf.pre_exposure = rf.pre_exposure;
     sf.exposure_scale = rf.exposure_scale;
@@ -3479,12 +4658,15 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
     // Each pass on a history of its own. The ReShade routes run as feature 0, the runtime's own unnamed history,
     // which it neither saves nor restores around a named one: stacked there, pass 1 takes a name too (else passes 1
     // and 2 would read each other's history every frame).
+    // Passes (fast) Interleaved runs its legacy passes one a frame, each on its own history as legacy's.
     const uint64_t named = engine.feature ? engine.feature : kUnnamedStack;
-    const auto pass_feature = [&](uint32_t k) { return engine.feature || passes > 1 ? stack_feature(named, k) : 0; };
+    const uint32_t histories = rs.passes_mode == 1u && rs.fast_method == 0u ? std::clamp(rs.fast_interleaved_passes, 2u, 8u) : passes;
+    const auto pass_feature = [&](uint32_t k) { return engine.feature || histories > 1 ? stack_feature(named, k) : 0; };
     auto& entry = renodx[engine.feature];
-    for (uint32_t k = passes; k < entry.stack; ++k) release_everywhere(stack_feature(named, k));
-    if (!engine.feature && passes == 1 && entry.stack > 1) release_everywhere(named);
-    entry.stack = passes;
+    if (!finish_replacement(entry, cmd)) sf.reset = engine.reset = true;
+    for (uint32_t k = histories; k < entry.stack; ++k) release_everywhere(stack_feature(named, k));
+    if (!engine.feature && histories == 1 && entry.stack > 1) release_everywhere(named);
+    entry.stack = histories;
     // RenoDX's guides: NRDepthMode overrides the game's depth direction, NRMVecScaleX / Y scale its motion vectors
     // (the network's and the look's).
     if (rs.depth_mode == 1u) engine.depth_inverted = false;
@@ -3492,6 +4674,9 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
     engine.motion_scale_x *= rs.mvec_scale_x;
     engine.motion_scale_y *= rs.mvec_scale_y;
     sf.motion_scale_x = engine.motion_scale_x; sf.motion_scale_y = engine.motion_scale_y;
+    sf.depth_inverted = engine.depth_inverted;
+    sf.style_grade = runtime && runtime->style_grade_active();
+    sf.style_grade_accel = runtime && runtime->style_grade_accelerated();
     // Pass k's controls, RenoDX's (the route's own do not apply with the option on): pass 1's, or pass k's once its
     // "Same as pass 1" is off (PassModel; the intensity is always the pass's own, PassIntensity); with
     // NRSkinIndependent and the Character mask on, Structure at most 1 and a stock Skin sent as 1 (SentSkinSteering).
@@ -3500,7 +4685,7 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
         Controls ck = c;
         ck.per_pass.clear();
         ck.passes = 1;
-        ck.history_strength = 1.f;
+        ck.history_strength = rs.post_history;   // NRPostHistory (0: the post block's gate closed)
         const bool own = k > 0 && !rs.pass_follow[k - 1];
         ck.intensity = k == 0 ? rs.intensity : rs.pass_intensity[k - 1];
         ck.style = int(own ? rs.pass_style[k - 1] : rs.style);
@@ -3509,15 +4694,110 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
         ck.skin_structure = own ? rs.pass_skin_structure[k - 1] : rs.skin_structure;
         ck.automatic_mask = own ? rs.pass_auto_mask[k - 1] : rs.auto_mask;
         ck.seed_fixed = !rs.noise_every_frame;
+        ck.pre_history = rs.pre_history;
         if (rs.skin_independent && ck.automatic_mask) {
             ck.local_structure = std::min(ck.local_structure, 1.0f);
             if (ck.skin_structure < 0.0f) ck.skin_structure = 1.0f;
         }
         return ck;
     };
-    const bool timed = stage_timing_ready();
-    const uint32_t slot = stage_slot, base = slot * kStageQueries;
-    uint32_t timed_passes = 0;
+    using VkJobs=frame_pair::ChainJobs<VkCommandBuffer,renodx::StageFrame>;
+    VkJobs* jobs=nullptr;
+    auto* age=frame_pair::PresentAge::active;
+    if ((!age || !age->paired || !age->gathering() || !rs.frame_reuse) && entry.pair_fields.reuse)
+        retire_stage({},std::move(entry.pair_fields.reuse));
+    if (age && age->gathering()) {
+        if (!age->group_index) age->group_counted.clear();
+        if (!runtime || !rs.nr_enabled || !c.enabled || !c.apply_model) {
+            group_broken(age); reuse_state=2; reuse_note_ui="Waiting for the other frame reuse layers"; return true;
+        }
+        // (a unidirectional layer between bidirectional ones - inside their group: its frame reuse cannot run there, said;
+        // it passes its frame as a member that leaves the picture as it is, and the group around it runs)
+        const bool other_kind = rs.frame_reuse && !frame_reuse::mode_uni(rs.frame_reuse_mode) &&
+                                (rs.frame_reuse_mode == 3u) != age->group_whole;
+        if (rs.frame_reuse && (frame_reuse::mode_uni(rs.frame_reuse_mode) || other_kind)) {
+            reuse_stage_for(cmd,entry.pair_fields,sf,rs,neutral,other_kind?frame_reuse::bidi_kinds:frame_reuse::uni_between,
+                            rf.present==3,reuse_settings_equal,true);
+            jobs=VkJobs::add(handles.device,uint32_t(colour.format),1u,uintptr_t(&stage),
+                [](VkCommandBuffer& cur,const renodx::StageFrame& a,VkCommandBuffer,uint32_t,uint32_t){
+                    frame_reuse::Stage::pass_input(cur,a); return 0u; });
+            frame_reuse::Stage::pass_input(cmd,sf);
+            reuse_state=2; reuse_share=-1.f; reuse_note_ui=entry.pair_fields.reuse_ui;
+            return true;
+        }
+        VkJobs::Pair pair;
+        if (age->paired && rs.frame_reuse) {
+            // (a unidirectional layer between bidirectional ones: inside their group - refused, nothing in its place)
+            auto* kernel=reuse_stage_for(cmd,entry.pair_fields,sf,rs,neutral,frame_reuse::mode_uni(rs.frame_reuse_mode)?frame_reuse::uni_between:nullptr,
+                                         rf.present==3,reuse_settings_equal,true);
+            if (!kernel) { group_broken(age); reuse_state=2;reuse_note_ui=entry.pair_fields.reuse_ui;return true; }
+            pair=[kernel](VkCommandBuffer& c,renodx::StageFrame* o,renodx::StageFrame& e,const VkJobs::Execute& run){
+                return kernel->render_pair(c,o,e,run);
+            };
+        }
+        std::vector<Controls> controls;
+        std::vector<uint64_t> features;
+        for (uint32_t k=0;k<passes;++k) { controls.push_back(pass_controls(k)); features.push_back(pass_feature(k)); }
+        // (a split group with a layer after it at this Present: this member's network on an arena of its own - the later
+        // layer's network on the same memory would take the scratch a member's second part continues from)
+        const bool group_own=!age->group_whole && age->group_followed;
+        if (group_own) {   // (kept while compatible with the layer's network, extent and format)
+            std::string why;
+            if (!first_pass_runtime(entry.one, entry.one_of, true, &why)) {
+                log("[nr] frame reuse (a group with a layer after it): a member's own network memory could not be made: %s", why.c_str());
+                group_broken(age); reuse_state=2; reuse_note_ui=std::string("Cannot run: its own network memory: ")+why; return true;
+            }
+        }
+        Runtime* rt=group_own && entry.one ? entry.one.get() : runtime;
+        rt->touch_submission();
+        stage.touch_submission();
+        const uint32_t steps=rt->network_steps();
+        jobs=VkJobs::add(handles.device,uint32_t(colour.format),steps*passes,uintptr_t(&stage)^uintptr_t(rt),
+            [rt,&stage,sf,engine,controls,features,steps](VkCommandBuffer& cur,const renodx::StageFrame& a,
+                                                        VkCommandBuffer tail,uint32_t cut,uint32_t gap) {
+                auto f=sf; f.colour=a.colour; f.output=a.output; f.reset=a.reset;
+                f.motion=a.motion; f.motion_x=a.motion_x; f.motion_y=a.motion_y;
+                f.motion_scale_x=a.motion_scale_x; f.motion_scale_y=a.motion_scale_y;
+                f.depth=a.depth; f.depth_x=a.depth_x; f.depth_y=a.depth_y; f.exposure=a.exposure;
+                rt->touch_submission(); stage.touch_submission();
+                return stage.record_split(cur,f,[&](uint32_t k,const ColourFrame& proxy,const ColourFrame& target,bool reset){
+                    auto e=engine;
+                    e.colour=proxy; e.target=target; e.reset=reset; e.feature=features.at(k);
+                    e.motion=f.motion; e.motion_x=f.motion_x; e.motion_y=f.motion_y;
+                    e.motion_texture_width=e.motion.width; e.motion_texture_height=e.motion.height;
+                    e.motion_scale_x=f.motion_scale_x; e.motion_scale_y=f.motion_scale_y;
+                    e.depth=f.depth; e.depth_x=f.depth_x; e.depth_y=f.depth_y;
+                    auto c=controls.at(k);
+                    if (gap>=2) c.history_strength=.5f*(c.history_strength>=0.f?c.history_strength:1.f);
+                    auto nm=stage.network_motion();
+                    if (nm.use) {
+                        e.motion=nm.motion; e.motion_texture_width=e.motion.width; e.motion_texture_height=e.motion.height;
+                        e.motion_x=e.motion_y=0; e.motion_scale_x=e.motion_scale_y=1.f;
+                    }
+                    if (nm.history.image) e.history=nm.history;
+                    if (nm.depth.image) { e.depth=nm.depth; e.depth_x=e.depth_y=0; }   // (NRSpatialCompression: packed)
+                    const bool grade=rt->style_grade_active();
+                    if (nm.raw) { c.intensity=1; rt->set_style_grade(false); }
+                    const uint32_t start=k*steps;
+                    if (tail && cut<=start) cur=tail;
+                    if (tail && cur!=tail && cut<start+steps) {
+                        NetworkSplit part{tail,cut-start,0}; rt->record_engine_split(cur,e,c,part); cur=tail;
+                    } else rt->record_engine(cur,e,c);
+                    if (nm.raw) rt->set_style_grade(grade);
+                },[&](VkCommandBuffer){return cur;});
+            },std::move(pair));
+        if (!jobs || !jobs->ready) {
+            frame_reuse::Stage::pass_input(cmd,sf);
+            // (its part taken: its NR runs in the group at the last member's call - counted as run; else the group breaks)
+            const bool added=jobs && jobs->members.size()==size_t(age->group_index)+1u;
+            if (added) age->group_counted.push_back(call_layer); else group_broken(age);
+            reuse_state=added?1u:2u; reuse_share=-1.f; reuse_note_ui=added?std::string():std::string("Waiting for the other frame reuse layers");
+            return true;
+        }
+        age->group_counted.clear();   // (the group runs: its members stay counted as run)
+    }
+    uint32_t timed_passes = 0, carried_passes = 0;   // (carried: second parts' pairs, written into the next slot)
+    std::map<VkCommandBuffer, uint32_t> part_at;   // (parts 3..: their pairs in part_timing)
     // NR_DIAG_EXPOSURE: the game's exposure and the frame before NR (before the stage's own transitions).
     diag_begin(rs, rf, engine.reset);
     if (exposure)
@@ -3531,7 +4811,7 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
     shot_poll();
     std::unique_ptr<Shot> capture;
     const bool final_frame = rf.present != 0 || rf.finished || rf.capture_at;
-    if (!shot && rs.nr_enabled && screenshot::wants_final() && final_frame && rf.clean) {
+    if (!shot && rs.nr_enabled && !nr::frame_pair::Observation::current && screenshot::wants_final() && final_frame && rf.clean) {
         if (!screenshot::readable(colour.format)) {
             screenshot::fail("unsupported_present", "the frame's format cannot be read back");
         } else if ((colour.usage && !(colour.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ||
@@ -3547,7 +4827,8 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
                             colour.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
             const bool linear = colour.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
                                 colour.format == VK_FORMAT_R32G32B32A32_SFLOAT ||
-                                colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+                                colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                                colour.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
             capture->pair.hdr_mode = rf.present ? (rf.present == 2 ? 2 : rf.present == 3 ? 1 : 0)
                                                 : linear ? 1 : pq && rf.hdr_flag ? 2 : 0;
             capture->pair.linear_unit_nits = 80.0f;
@@ -3574,24 +4855,113 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
         screenshot::fail("nr_disabled", "enable NR before taking a comparison");
     }
     const bool model_capture = !shot && !capture && rs.nr_enabled && screenshot::wants_model();
+    // Frame reuse: the frame it hands the stage (an anchored copy, its guides: two frames' vectors after a rebuilt frame)
+    // (made in the try below: a frame reuse that cannot be made is a failure, shown)
+    frame_reuse::Stage* reuse = nullptr;
+    // switched off: what its frame before left runs once this frame's timing began (its second part's timestamps go into
+    // this recording's slot, reset there), then the stage goes
+    std::unique_ptr<frame_reuse::Stage> reuse_going;
+    if (!rs.frame_reuse) {   // switched off (NR Control, live): the stage and its memory go; on again starts afresh
+        if (entry.reuse) {
+            log("[nr] frame reuse switched off: its %llu MiB go once the GPU is done with them",
+                (unsigned long long)(entry.reuse->image_bytes() >> 20));
+            reuse_going = std::move(entry.reuse);
+        }
+        entry.reuse_note.clear(); entry.reuse_said.clear(); entry.reuse_failed.clear(); entry.reuse_ui.clear();
+    }
+    const renodx::StageFrame* reuse_frame = nullptr;
+    // Frame reuse's even frames: the recording the network goes on in after its split (the stage's second part), where
+    // (the share of the steps of every pass together), and the recording in use now
+    frame_reuse::Stage::Split reuse_split{};
+    VkCommandBuffer net_cmd = cmd;
+    uint32_t net_steps = 0, net_cut = 0;
+    ReuseCuts reuse_cuts;
+    // Unidirectional frame reuse with a stack (uni_stacked; `stacked_run`: this frame): pass 1 on the entry's own runtime
+    // (`one`) inside the frame reuse stage - `stage` is set to it alone - and passes 2.. after it on every shown frame (the
+    // entry's `rest`, its pass k the stack's pass k + 1) on the layer's network. `net_stage`: the stage whose pass runs.
+    bool stacked_run = false;
+    // (split with one pass beside a layer sharing its network's memory: its one pass on `one`, an arena of its own)
+    bool own_run = false;
+    renodx::Stage* net_stage = &stage;
     const renodx::Stage::Network network = [&](uint32_t k, const ColourFrame& proxy, const ColourFrame& neural, bool reset) {
+        Runtime* const rt = (stacked_run && k == 0) || own_run ? entry.one.get() : runtime;   // (own: every pass - one for unidirectional)
         EngineFrame e = engine;
         e.colour = proxy;
         e.target = neural;
         e.reset = reset;
         e.feature = pass_feature(k);
-        const bool time_net = timed && timed_passes < renodx::kMaxUnlockedPasses;
+        if (reuse_frame) {
+            const renodx::StageFrame& f = *reuse_frame;
+            e.motion = f.motion; e.motion_x = f.motion_x; e.motion_y = f.motion_y;
+            e.motion_scale_x = f.motion_scale_x; e.motion_scale_y = f.motion_scale_y;
+            if (f.motion.image != engine.motion.image) {   // (the game's own: its allocation's extent, as read above)
+                e.motion_texture_width = f.motion.width; e.motion_texture_height = f.motion.height;
+            }
+            e.depth = f.depth; e.depth_x = f.depth_x; e.depth_y = f.depth_y;
+        }
+        // Interleaved: the history the stage made for this pass (one frame old, the frame's own vectors)
+        const renodx::Stage::NetworkMotion nm = net_stage->network_motion();
+        if (nm.use) {
+            e.motion = nm.motion;
+            e.motion_scale_x = e.motion_scale_y = 1.0f;
+            e.motion_texture_width = nm.motion.width; e.motion_texture_height = nm.motion.height;
+            e.motion_x = e.motion_y = 0;
+        }
+        if (nm.history.image) e.history = nm.history;
+        if (nm.depth.image) { e.depth = nm.depth; e.depth_x = e.depth_y = 0; }   // (NRSpatialCompression: the packed grid's)
+        const bool time_net = timed && timed_passes < kStagePairs;
         Controls controls = pass_controls(k);
+        // Frame reuse: a history two frames old (after a rebuilt frame) is followed half as strongly (N frames old:
+        // 1 / N - the unidirectional stage)
+        if (reuse_frame && reuse->gap() >= 2)
+            controls.history_strength = (1.0f / float(reuse->gap())) * (controls.history_strength >= 0.f ? controls.history_strength : 1.f);
+        // Interleaved composes the passes itself: the network's own output, no Intensity compose, no grade (the Style
+        // stays: the network takes it as an input too)
+        if (nm.raw) { controls.intensity = 1.0f; rt->set_style_grade(false); }
         if (time_net) controls.network_timestamp = [&](VkCommandBuffer c, bool begin) {
+            // (parts run now - PresentPieces: each part a pair of this recording's slot, as a pass's)
+            for (uint32_t r = 0; !reuse_split.now && r < reuse_split.rest_count; ++r) if (c == reuse_split.rest[r]) {   // (parts 3..: pairs of their own)
+                if (!part_timing) return;
+                if (begin && !part_at.count(c)) {
+                    const uint32_t i = part_next % kPartPairs;
+                    if (part_pairs[i].used) return;   // (the ring full: untimed)
+                    ++part_next;
+                    vkCmdResetQueryPool(c, part_timing, 2 * i, 2);
+                    vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, part_timing, 2 * i);
+                    part_at[c] = i;
+                    part_pairs[i] = {true, call_layer, layer_gen[call_layer], stage_recorded + 2 + r + kStageSlots};
+                } else if (!begin) {
+                    if (const auto it = part_at.find(c); it != part_at.end())
+                        vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, part_timing, 2 * it->second + 1);
+                }
+                return;
+            }
+            if (reuse_split.tail && !reuse_split.now && c == reuse_split.tail) {   // a second part: it runs in the next recording, after
+                // that one's reset of its slot - its pair goes there (the next stage recording is this layer's alone)
+                if (carried_passes >= renodx::kMaxUnlockedPasses) return;
+                vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stage_timing,
+                                    ((slot + 1) % kStageSlots) * kStageQueries + kStageCarriedAt + 2 * carried_passes +
+                                        (begin ? 0u : 1u));
+                if (!begin) ++carried_passes;
+                return;
+            }
+            if (timed_passes >= kStagePairs) return;   // (a long stack in parts: its last pairs untimed)
             vkCmdWriteTimestamp(c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, stage_timing,
                                 base + 2 + 2 * timed_passes + (begin ? 0u : 1u));
             if (!begin) ++timed_passes;
         };
-        runtime->record_engine(cmd, e, controls);
+        if (reuse_split.tail) {   // the passes before a cut in the part before it, the one with cuts split, the rest after
+            reuse_cuts.pass(k * net_steps, net_steps, net_cmd,
+                [&](VkCommandBuffer c) { rt->record_engine(c, e, controls); },
+                [&](VkCommandBuffer c, NetworkSplit& s) { rt->record_engine_split(c, e, controls, s); });
+        } else {
+            rt->record_engine(cmd, e, controls);
+        }
+        if (nm.raw) rt->set_style_grade(net_switch.file().style_grade);
         if (k == 0) {
-            diag_copy(cmd, 2, proxy.image, proxy.format, proxy.width, proxy.height, proxy.usage, proxy.after,
+            diag_copy(net_cmd, 2, proxy.image, proxy.format, proxy.width, proxy.height, proxy.usage, proxy.after,
                       proxy.after_stage, proxy.after_access);
-            diag_copy(cmd, 3, neural.image, neural.format, neural.width, neural.height, neural.usage, neural.after,
+            diag_copy(net_cmd, 3, neural.image, neural.format, neural.width, neural.height, neural.usage, neural.after,
                       neural.after_stage, neural.after_access);
         }
         // RenoDX's model diagnostic: the last pass's proxy and network output, sRGB previews (not the displayed frame).
@@ -3610,20 +4980,166 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
                                 "\nstack_pass=" + std::to_string(k + 1) + "\nstack=" + std::to_string(passes) +
                                 "\nwidth=" + std::to_string(proxy.width) + "\nheight=" + std::to_string(proxy.height) +
                                 "\nsource_format=" + std::to_string(int(proxy.format)) + "\n";
-                shot_copy(cmd, *sh, proxy.image, proxy.after, proxy.after_stage, proxy.after_access, 0);
-                shot_copy(cmd, *sh, neural.image, neural.after, neural.after_stage, neural.after_access, sh->bytes);
-                shot_recorded(cmd, std::move(sh));
+                shot_copy(net_cmd, *sh, proxy.image, proxy.after, proxy.after_stage, proxy.after_access, 0);
+                shot_copy(net_cmd, *sh, neural.image, neural.after, neural.after_stage, neural.after_access, sh->bytes);
+                shot_recorded(net_cmd, std::move(sh));
             } else {
                 screenshot::abandon("allocation_failed", "model diagnostic readback buffers could not be allocated");
             }
         }
     };
-    if (timed) {
-        vkCmdResetQueryPool(cmd, stage_timing, base, kStageQueries);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, stage_timing, base);
-    }
+    if (reuse_going) { reuse_going->flush(cmd); retire_stage({}, std::move(reuse_going)); }
     try {
-        stage.record(cmd, sf, network);
+        // even frames at the Present while it is the only NR layer running (another layer's network between a frame's
+        // two parts could take the scratch memory the second part continues from)
+        // (unidirectional: nothing shown late - frame generation and HUD FIX as without frame reuse; its network is in
+        // parts at every Present, so no other NR layer may run at it)
+        const bool uni = frame_reuse::mode_uni(rs.frame_reuse_mode);
+        // (single-frame: its network whole inside the frame - nothing of it left in the network's memory between frames)
+        const bool single = rs.frame_reuse_mode == 2u;
+        // (with a stack: pass 1's run in parts in an arena of its own - no other layer's network can reach it)
+        const bool stacked = uni && renodx::uni_stacked(rs);
+        const bool multiple = frame_pair::PresentAge::active ? frame_pair::PresentAge::active->multiple : chain_active(std::chrono::steady_clock::now());
+        // (split with one pass beside another layer working in its network's memory: its run in parts on an arena of its own;
+        // Bidirectional's run in parts too, not the chain's last nor a group's member: a later layer's network on the same
+        // memory would overwrite the scratch its second part continues from at the next Present - all its passes there)
+        const bool bidi_own = rs.frame_reuse && !uni && rs.frame_reuse_mode == 0u && multiple && !frame_pair::PresentAge::terminal() &&
+                              !(age && age->gathering()) && (age || uni_memory_shared(runtime));   // (the Present's plan: a layer after it)
+        const bool own_split = (uni && !single && !stacked && multiple && uni_memory_shared(runtime)) || bidi_own;
+        if (!stacked && !own_split && entry.one && !(age && age->gathering() && !age->group_whole && age->group_followed))
+            retire_one(entry.one);
+        // (unidirectional shows nothing late: at every placement - at the Present, on the upscaler's output, and on its
+        // input: jittered there, the edits carried along the game's vectors as NR's own history reads them)
+        const bool uni_placed = uni;
+        const char* blocked = !rf.present && !uni_placed ? frame_reuse::placement
+            : rf.present && rs.present_guides==2 ? frame_reuse::guides_off
+            : !uni && age && age->interleaved_conflict ? frame_reuse::interleaved   // (unidirectional: nothing late)
+            : uni && multiple && age && age->gathering() ? frame_reuse::uni_between
+            : (!uni && multiple && !frame_pair::PresentAge::terminal() && !frame_pair::PresentAge::isolated()) ? frame_reuse::chain_busy
+            : uni ? nullptr
+            : g_frame_generation.load(std::memory_order_acquire) == 2 ? g_fg_reason.load(std::memory_order_relaxed)
+            : g_hud_fix.load(std::memory_order_relaxed) ? frame_reuse::hud_unsynced : nullptr;
+        bool delayed_now = false;   // (frames_delayed: this Present's)
+        // The stacked arrangement's pass-1 runtime, before the frame reuse stage: when it cannot be made, frame reuse
+        // cannot run (said as its other failures are, tried again a second later) - nothing in its place
+        if ((stacked || own_split) && rs.frame_reuse && !blocked && entry.reuse_failed.empty() && rs.nr_enabled && c.enabled && c.apply_model) {
+            std::string why;
+            if (!first_pass_runtime(entry.one, entry.one_of, !single, &why)) {
+                entry.reuse_failed = std::string(single ? "pass 1's network: " : "pass 1's own network memory: ") + why;
+                entry.alloc_retry_after = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                log("[nr] frame reuse (unidirectional, stacked passes): pass 1's network could not be made: %s "
+                    "(retrying after one second)", why.c_str());
+            }
+        }
+        // (SDR: the frame in display codes - frame reuse's rules are in codes; an HDR frame is linear or PQ)
+        if (rs.frame_reuse)
+            // (linear HDR - the rules on a PQ-coded copy - as the RenoDX stage reads the frame: scRGB at the Present, before /
+            // after the upscaler its format, HDR flag and NRSourceEncoding)
+            reuse = reuse_stage(cmd, entry, sf, rs, neutral, blocked,
+                                rf.present ? rf.present == 3 : renodx::frame_units(rs, sf.colour.format, rf.hdr_flag).mode == 1u);
+        if (reuse && entry.reuse_epoch!=(jobs?jobs->epoch:0)) {
+            reuse->reset(); entry.reuse_epoch=jobs?jobs->epoch:0;
+        }
+        reuse_state = !rs.frame_reuse ? 0u : reuse ? 1u : 2u;
+        reuse_note_ui = reuse_state == 2u ? entry.reuse_ui : std::string();
+    if (age && age->gathering() && reuse_state==2) age->group_reason=entry.reuse_ui;
+        reuse_share = reuse_state == 1u ? entry.reuse_share : -1.f;
+        stacked_run = stacked && reuse && entry.one && entry.rest;
+        own_run = own_split && reuse && entry.one;
+        if (reuse && own_split != entry.own_split) {   // (the memory its parts run in changes: what waits runs, then afresh)
+            if (reuse->pending()) { reuse->flush(cmd); nr::gpu::split_runs_abandoned.fetch_add(1, std::memory_order_acq_rel); }
+            reuse->reset();
+            if (own_split) log("[nr] frame reuse (%s): another NR layer works in this network's memory - its parts run on an "
+                               "activation arena of their own", uni ? "unidirectional, split" : "Bidirectional, with a layer after it");
+        }
+        entry.own_split = own_split;
+        if (((stacked && !stacked_run) || (own_split && !own_run)) && reuse && rs.nr_enabled && c.enabled && c.apply_model) {
+            // (never pass 1 in parts on the layer's own memory with passes 2.. between them: the frame as it came)
+            frame_reuse::Stage::pass_input(cmd, sf);
+        } else if (reuse && rs.nr_enabled && c.enabled && c.apply_model) {
+            // the passes' features this recording (their history slots: carried when the GPU skips the network); the
+            // GPU's choice of the history weight after a GPU-decided frame (the runtime's hook, this recording only)
+            const auto paired=[&](VkCommandBuffer& c,renodx::StageFrame* o,renodx::StageFrame& e,VkCommandBuffer tail,float share){
+                return jobs->record_pair(c,o,e,tail,share);
+            };
+            const frame_reuse::Stage::Result r = jobs && age->paired ? reuse->record_batch(cmd,sf,paired) : reuse->record(cmd, sf, [&](VkCommandBuffer, const renodx::StageFrame& f) {
+                if (jobs) {
+                    const auto part=reuse->split();
+                    return jobs->record(cmd,f,part.tail,part.tail?part.share:1.f,reuse->gap());
+                }
+                reuse_frame = &f;
+                reuse_split = reuse->split();
+                net_cmd = cmd;
+                uint32_t n = 0;
+                if (reuse_split.tail) {
+                    // (the stacked arrangement: pass 1 alone, on its own runtime)
+                    net_steps = (stacked_run || own_run ? entry.one.get() : runtime)->network_steps();
+                    const uint32_t total = (stacked_run ? 1u : std::max(1u, passes)) * net_steps;
+                    net_cut = uint32_t(std::lround(double(reuse_split.share) * total));
+                    reuse_cuts.make(reuse_split, total);
+                    n = stage.record_split(cmd, f, network, [&](VkCommandBuffer) { return net_cmd; });
+                } else {
+                    n = stage.record(cmd, f, network);
+                }
+                reuse_frame = nullptr;
+                reuse_split = {};
+                net_cmd = cmd;
+                return n;
+            }, {});
+            // (its network in parts - PresentPieces: the stage ended in the host's last part, the rest of this run goes there)
+            if (r.last) { cmd = r.last; piece_last = r.last; }
+            if (jobs) {
+                age->group_written=r.ok; age->group_share=entry.reuse_share;
+                if (entry.reuse_frames==118 && r.completed)
+                    log("[nr] frame reuse anchor: %u network calls across %u layers",r.network_calls,unsigned(jobs->members.size()));
+            }
+            if (!r.ok) {
+                reuse_state=2;
+                reuse_note_ui=entry.reuse_ui=age && !age->group_reason.empty() ? age->group_reason : frame_reuse::anchor_error;
+                if(age)age->group_reason=entry.reuse_ui;
+                log("[nr] frame reuse: %s",entry.reuse_ui.c_str());
+            } else if (stacked_run) {
+                // the stacked arrangement's passes 2..: on the frame the stage shows, in place, whole, on the layer's
+                // network every frame (their own histories; NRChainedHistory off: restarted every frame, as in a stack)
+                renodx::StageFrame shown = sf;
+                ColourFrame& o = shown.output;
+                o.before = o.after; o.before_stage = o.after_stage; o.before_access = o.after_access;
+                shown.colour = o;
+                net_stage = entry.rest.get();
+                entry.rest->record(cmd, shown, [&](uint32_t k, const ColourFrame& proxy, const ColourFrame& neural, bool reset) {
+                    network(k + 1, proxy, neural, reset || !rs.chained_history);
+                });
+                net_stage = &stage;
+            }
+            delayed_now = r.shown_late != 0;
+            if (delayed_now) g_frames_delay.store(r.shown_late, std::memory_order_relaxed);
+            if (auto* a=frame_pair::PresentAge::active)a->next_frames+=r.next_late;
+            if (delayed_now) frame_pair::PresentAge::record(r.shown_late);
+            // NR Control's share of frames with NR: over windows of 60 frames (the GPU's counters, read a frame late)
+            if ((entry.reuse_frames + 1) % 60 == 0) {
+                const frame_reuse::Stage::Stats st = reuse->stats();
+                if (st.frames > entry.reuse_window.frames)
+                    entry.reuse_share = float(double(st.computed - entry.reuse_window.computed) / double(st.frames - entry.reuse_window.frames));
+                entry.reuse_window = st;
+            }
+            if (++entry.reuse_frames == 120 || entry.reuse_frames % 600 == 0) {   // (early once: it runs at all)
+                const frame_reuse::Stage::Stats st = reuse->stats(), d{st.frames - entry.reuse_logged.frames,
+                    st.computed - entry.reuse_logged.computed, st.planned - entry.reuse_logged.planned};
+                log("[nr] feature #%u: frame reuse, last %llu frames: NR on %llu, rebuilt %llu", unsigned(engine.feature),
+                        (unsigned long long)d.frames, (unsigned long long)d.computed, (unsigned long long)(d.frames - d.computed));
+                entry.reuse_logged = st;
+            }
+        } else if (rs.frame_reuse && !reuse) {
+            frame_reuse::Stage::pass_input(cmd, sf);
+        } else {
+            if (reuse) { reuse->flush(cmd); reuse->reset(); }   // NR off for this frame: the next frame with NR starts afresh
+            else if (entry.reuse) entry.reuse->flush(cmd);      // paused (no vectors / depth): what waits runs first
+            stage.record(cmd, sf, network);
+        }
+        if (rf.present)
+            g_frames_delayed_ms.store((delayed_now || (frame_pair::PresentAge::active && frame_pair::PresentAge::active->frames)) ? std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch()).count()) : 0,
+                                      std::memory_order_relaxed);
         renodx_facts = stage.facts();
         renodx_facts_known = true;
         diag_copy(cmd, 4, output.image, output.format, output.width, output.height, output.usage, output.after,
@@ -3640,7 +5156,11 @@ bool Session::Impl::record_renodx(VkCommandBuffer cmd, renodx::Stage& stage, con
             stage_slot_gen[slot] = layer_gen[call_layer];
             ++stage_recorded;
             stage_slot = (slot + 1) % kStageSlots;
-            read_stage_timing();
+            read_stage_timing();   // (the oldest recording's, in the slot the next one takes)
+            stage_slot_carried[stage_slot] = carried_passes;
+            // (the next slot's carried range, reset here - before the second part recorded now runs, wherever it runs)
+            if (carried_passes)
+                vkCmdResetQueryPool(cmd, stage_timing, stage_slot * kStageQueries + kStageCarriedAt, 2 * carried_passes);
         }
         stage_avg[call_layer].renodx_timed = timed;
     } catch (const std::exception& x) {
@@ -3771,20 +5291,31 @@ Session::Impl::W2Surface* Session::Impl::w2_make(VkCommandBuffer cmd, VkFormat f
 }
 
 namespace {
+// SessionW2Io's split (frame reuse's even frames): the network's steps before `cut` in the recording it began in, the rest
+// in `tail` (with everything the flow records after them)
+struct W2IoSplit { VkCommandBuffer tail; uint32_t cut, steps; ReuseCuts cuts{}; };
 // The flow's route inside the session (the ReShade route's wilsjo2 layers): our surfaces GENERAL throughout, the frame
 // moved to GENERAL for the run and back after, the guides read in their layouts, the stage on the session's device and
 // the network through the session's runtime, network-only (Session::Impl::wilsjo2_runtime).
 class SessionW2Io final : public nr::wilsjo2::FlowIo {
 public:
     using Impl = Session::Impl;
-    SessionW2Io(Impl& s, VkCommandBuffer cmd, const ColourFrame& target, const EngineFrame& engine, const Controls& net,
-                const nr::wilsjo2::Settings& settings, uint64_t feature, bool estimate)
+    // Frame reuse's even frames (Impl::W2Reuse): the network split at `cut` of all its passes' steps; from there on this
+    // flow records into the stage's second part (`cmd_` is the caller's: the copy back after the flow follows it).
+    // `history`: the network's history strength in its place (frame reuse: a history two frames old), < 0 the layer's.
+    SessionW2Io(Impl& s, VkCommandBuffer& cmd, const ColourFrame& target, const EngineFrame& engine, const Controls& net,
+                const nr::wilsjo2::Settings& settings, uint64_t feature, bool estimate,
+                W2IoSplit split = W2IoSplit{VK_NULL_HANDLE, 0, 0}, float history = -1.f, bool asi = false,
+                uint32_t first_pass = 0)
         : s_(s), cmd_(cmd), target_(target), engine_(engine), net_(net), settings_(settings), feature_(feature),
-          estimate_(estimate) {
+          estimate_(estimate), split_(split), history_(history), asi_(asi), first_pass_(first_pass) {
         target_now_ = target.before;
     }
     nr::wilsjo2::Surf target() { return {&target_}; }
     nr::wilsjo2::Surf depth() { return engine_.depth.image ? nr::wilsjo2::Surf{&engine_.depth} : nr::wilsjo2::Surf{}; }
+    // the game's exposure (the .asi's FrameReuse run; an outside image, read in its layout as the guides are)
+    void set_exposure(const ColourFrame& e) { exposure_ = e; }
+    nr::wilsjo2::Surf exposure() { return exposure_.image ? nr::wilsjo2::Surf{&exposure_} : nr::wilsjo2::Surf{}; }
     nr::wilsjo2::Surf motion() { return engine_.motion.image ? nr::wilsjo2::Surf{&engine_.motion} : nr::wilsjo2::Surf{}; }
 
     nr::wilsjo2::Surf make(nr::wilsjo2::Fmt format, uint32_t w, uint32_t h, bool) override {
@@ -3796,6 +5327,7 @@ public:
             case nr::wilsjo2::Fmt::kRG32F: f = VK_FORMAT_R32G32_SFLOAT; break;
             case nr::wilsjo2::Fmt::kF32: f = VK_FORMAT_R32G32B32A32_SFLOAT; break;
             case nr::wilsjo2::Fmt::kRG16F: f = VK_FORMAT_R16G16_SFLOAT; break;
+            case nr::wilsjo2::Fmt::kR16F: f = VK_FORMAT_R16_SFLOAT; break;
         }
         return {s_.w2_make(cmd_, f, w, h)};
     }
@@ -3803,6 +5335,13 @@ public:
         auto* p = static_cast<Impl::W2Surface*>(x.h);
         s_.w2_retire(p);
         x = {};
+    }
+    // (a dynamic resolution) our surfaces may be larger than their pictures
+    bool sized() const override { return true; }
+    void resize(nr::wilsjo2::Surf x, uint32_t w, uint32_t h) override {
+        if (!x || x.h == &target_ || x.h == &engine_.depth || x.h == &engine_.motion || x.h == &exposure_) return;
+        auto* p = static_cast<Impl::W2Surface*>(x.h);
+        if (w < p->w || h < p->h) { p->pw = w; p->ph = h; } else { p->pw = p->ph = 0; }
     }
     void use(nr::wilsjo2::Surf x, nr::wilsjo2::Access) override {
         if (x.h == &target_ && target_now_ != VK_IMAGE_LAYOUT_GENERAL) {
@@ -3818,12 +5357,18 @@ public:
             if (x.h == &target_) {
                 i.image = target_.image; i.format = target_.format; i.width = target_.width; i.height = target_.height;
                 i.layout = target_now_;
-            } else if (x.h == &engine_.depth || x.h == &engine_.motion) {
+                // (a dynamic resolution: the frame in the .asi's copy made for a range of sizes - run_after narrowed it)
+                if (target_.image_width > target_.width || target_.image_height > target_.height) {
+                    i.extent_w = std::max(target_.image_width, target_.width);
+                    i.extent_h = std::max(target_.image_height, target_.height);
+                }
+            } else if (x.h == &engine_.depth || x.h == &engine_.motion || x.h == &exposure_) {
                 const ColourFrame& g = *static_cast<const ColourFrame*>(x.h);
                 i.image = g.image; i.format = g.format; i.width = g.width; i.height = g.height; i.layout = g.before;
             } else {
                 const auto* p = static_cast<const Impl::W2Surface*>(x.h);
                 i.image = p->image; i.format = p->format; i.width = p->w; i.height = p->h; i.layout = VK_IMAGE_LAYOUT_GENERAL;
+                if (p->pw && p->ph) { i.extent_w = p->w; i.extent_h = p->h; i.width = p->pw; i.height = p->ph; }   // (a dynamic resolution)
             }
             return i;
         };
@@ -3841,12 +5386,18 @@ public:
     }
     bool has(nr::wilsjo2::Mode mode) const override { return s_.w2_stage && s_.w2_stage->has(mode); }
     bool has_fast() const override { return !s_.w2_stage || s_.w2_stage->has_fast(); }
+    bool has_il() const override { return !s_.w2_stage || s_.w2_stage->has_il(); }
+    bool style_graded() const override { return s_.net_switch.file().style_grade; }
+    bool style_grade_accelerated() const override {
+        return s_.net_switch.file().style_grade && s_.net_switch.file().style_grade_accel;
+    }
     bool stage_failed() const override { return !s_.w2_stage; }
     nr::wilsjo2::PassReady pass(uint32_t, const nr::wilsjo2::PassControls&, uint32_t, uint32_t) override {
         return nr::wilsjo2::PassReady::kReady;   // the network runtime is made before the recording (wilsjo2_prepare)
     }
     void release_passes(size_t from) override {
-        for (uint32_t k = uint32_t(from); k < nr::wilsjo2::kMaxPasses; ++k) s_.release_everywhere(Impl::stack_feature(feature_, k));
+        for (uint32_t k = uint32_t(from) + first_pass_; k < nr::wilsjo2::kMaxPasses; ++k)
+            s_.release_everywhere(Impl::stack_feature(feature_, k));
     }
     int network(const nr::wilsjo2::NetCall& c) override {
         ColourFrame in = frame_of(c.input), out = frame_of(c.output);
@@ -3854,8 +5405,9 @@ public:
         e.colour = in;
         e.target = out;
         e.reset = c.reset;
-        e.feature = Impl::stack_feature(feature_, c.pass);
-        if (c.depth.h != &engine_.depth) {   // peripheral compression: the packed guides at the model extent
+        e.feature = Impl::stack_feature(feature_, c.pass + first_pass_);   // (the stacked arrangement's passes 2..: one on)
+        if (c.history) e.history = frame_of(c.history);   // Interleaved: the history it made for this pass (GENERAL)
+        if (c.depth.h && c.depth.h != &engine_.depth) {   // peripheral compression: the packed guides at the model extent
             e.depth = frame_of(c.depth);
             e.motion = frame_of(c.motion);
             e.depth_x = e.depth_y = e.motion_x = e.motion_y = 0;
@@ -3863,7 +5415,15 @@ public:
             e.motion_scale_x = c.motion_rect.width ? c.mv_x / float(c.motion_rect.width) : c.mv_x;
             e.motion_scale_y = c.motion_rect.height ? c.mv_y / float(c.motion_rect.height) : c.mv_y;
         }
-        // Otherwise the route's own scales (normalized screen units, at any model extent), as this route ran them.
+        // Otherwise the route's own scales (normalized screen units, at any model extent), as this route ran them - an
+        // .asi layer's as the .asi's flow hands them to the model (NetCall.mv_x over the vectors' region,
+        // nr_dlssnr_model.cpp normalized_mv_scale): the two routes of one layer the same
+        else if (asi_) {
+            const uint32_t mw = c.motion_rect.width ? c.motion_rect.width : e.motion_texture_width;
+            const uint32_t mh = c.motion_rect.height ? c.motion_rect.height : e.motion_texture_height;
+            e.motion_scale_x = mw ? c.mv_x / float(mw) : c.mv_x;
+            e.motion_scale_y = mh ? c.mv_y / float(mh) : c.mv_y;
+        }
         Controls k = net_;
         k.intensity = c.controls.intensity;
         k.style = int(c.controls.style);
@@ -3874,10 +5434,19 @@ public:
         k.noise_every_frame = c.noise_every_frame;
         k.reversible_mode = int(c.proxy_curve);
         k.model_capture_allowed = c.last;
-        k.history_strength = settings_.history_strength;
+        k.history_strength = history_ >= 0.f ? history_ : settings_.history_strength;
+        k.pre_history = settings_.pre_history;
+        k.seed_fixed = !c.noise_every_frame;   // (a wilsjo2 layer's NoiseEveryFrame off: the same seed always)
         try {
-            if (e.motion.image) {
+            if (e.motion.image && split_.tail) {   // frame reuse's parts: the passes before a cut in the part before it
+                split_.cuts.pass(c.pass * split_.steps, split_.steps, cmd_,
+                    [&](VkCommandBuffer x) { s_.runtime->record_engine(x, e, s_.capture_controls(k)); },
+                    [&](VkCommandBuffer x, NetworkSplit& s) { s_.runtime->record_engine_split(x, e, s_.capture_controls(k), s); });
+            } else if (e.motion.image) {
+                // Interleaved with a Style / Intensity: the network plain (no Style grade; Intensity 1 came in controls)
+                if (c.raw) s_.runtime->set_style_grade(false);
                 s_.runtime->record_engine(cmd_, e, s_.capture_controls(k));
+                if (c.raw) s_.runtime->set_style_grade(s_.net_switch.file().style_grade);
             } else {
                 if (in.image != out.image) {
                     w2_everything(cmd_);
@@ -3901,8 +5470,14 @@ public:
         return 0;
     }
     void passes_begin(const nr::wilsjo2::FlowFacts& x) override {
+        s_.w2_facts = x;
+        s_.w2_facts.passes += first_pass_;   // (the stacked arrangement's passes 2..: the stack's count, for NR Control)
+        s_.w2_facts_known = true;
         s_.w2_fast_passes = x.fast_passes;
         s_.w2_fast_fallback = x.fast_fallback;
+        s_.w2_il_missing = x.il_missing;
+        s_.w2_spatial_missing = x.spatial_missing;
+        s_.w2_fast_fallback_spatial = x.fast_fallback_spatial;
     }
     void spatial_ran(const nr::wilsjo2::SpatialLayout& layout) override {
         s_.w2_spatial = layout;
@@ -3919,35 +5494,53 @@ public:
 private:
     ColourFrame frame_of(nr::wilsjo2::Surf x) const {
         ColourFrame f{};
+        if (!x) return f;
         if (x.h == &target_) {
             f = target_;
             f.before = f.after = target_now_;
             return f;
         }
-        if (x.h == &engine_.depth || x.h == &engine_.motion) return *static_cast<const ColourFrame*>(x.h);
+        if (x.h == &engine_.depth || x.h == &engine_.motion || x.h == &exposure_) return *static_cast<const ColourFrame*>(x.h);
         const auto* p = static_cast<const Impl::W2Surface*>(x.h);
         f.image = p->image; f.format = p->format; f.width = p->w; f.height = p->h;
+        if (p->pw && p->ph) { f.image_width = p->w; f.image_height = p->h; f.width = p->pw; f.height = p->ph; }   // (a dynamic resolution)
         f.before = f.after = VK_IMAGE_LAYOUT_GENERAL;
         f.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         return f;
     }
     Impl& s_;
-    VkCommandBuffer cmd_;
+    VkCommandBuffer& cmd_;
     ColourFrame target_;
     VkImageLayout target_now_;
     EngineFrame engine_;
+    ColourFrame exposure_{};
     Controls net_;
     const nr::wilsjo2::Settings& settings_;
     uint64_t feature_;
     bool estimate_;
+    W2IoSplit split_;
+    float history_;
+    bool asi_;
+    uint32_t first_pass_;   // the stack's pass this flow's pass 0 is (the stacked arrangement's passes 2..: 1)
 };
 }  // namespace
 
 void Session::Impl::wilsjo2_release(uint64_t feature) {
     const auto it = w2.find(feature);
     if (it == w2.end()) return;
-    nr::wilsjo2::FlowState& o = it->second.flow;
+    // its frame reuse (a wilsjo2 layer's FrameReuse) goes with the GPU's last use of it, as a RenoDX layer's does
+    retire_stage({},std::move(it->second.pair_fields.reuse));
+    if (it->second.reuse) retire_stage({}, std::move(it->second.reuse));
+    retire_one(it->second.one);
+    for (nr::wilsjo2::FlowState* flow : {&it->second.flow, &it->second.rest_flow}) {
+    nr::wilsjo2::FlowState& o = *flow;
+    {   // Passes (fast) Interleaved's surfaces too (the flow's il_release1, through the surfaces' own retirement)
+        VkCommandBuffer none = VK_NULL_HANDLE;
+        static const nr::wilsjo2::Settings kNone{};
+        SessionW2Io io(*this, none, ColourFrame{}, EngineFrame{}, Controls{}, kNone, feature, false);
+        nr::wilsjo2::il_release1(io, o.il1);
+    }
     for (W2Surface** x : {reinterpret_cast<W2Surface**>(&o.proxy.h), reinterpret_cast<W2Surface**>(&o.keep.h),
                           reinterpret_cast<W2Surface**>(&o.answer.h), reinterpret_cast<W2Surface**>(&o.scratch.h),
                           reinterpret_cast<W2Surface**>(&o.clamp.h), reinterpret_cast<W2Surface**>(&o.small.h),
@@ -3966,7 +5559,8 @@ void Session::Impl::wilsjo2_release(uint64_t feature) {
                           reinterpret_cast<W2Surface**>(&o.f_net.h), reinterpret_cast<W2Surface**>(&o.f_ans.h)})
         w2_retire(*x);
     for (nr::wilsjo2::Surf& x : o.fast) w2_retire(*reinterpret_cast<W2Surface**>(&x.h));
-    w2_retire(it->second.work);
+    }
+    w2_retire(it->second.work); w2_retire(it->second.rest_work); w2_retire(it->second.pq_linear); w2_retire(it->second.pq_result);
     for (uint32_t k = 1; k < nr::wilsjo2::kMaxPasses; ++k) release_everywhere(stack_feature(feature, k));
     w2.erase(it);
 }
@@ -3989,6 +5583,7 @@ bool Session::Impl::wilsjo2_prepare(const Session::Wilsjo2Frame& wf, uint64_t fe
                                     bool guides, const Controls& controls, Controls* net) {
     if (!wf.settings) return false;
     w2_free_retired();
+    free_retired_stages();   // (frame reuse's retired stages: a session running wilsjo2 layers only sweeps them here)
     const auto& e = w2[feature];
     uint32_t mw = w, mh = h;
     bool spatial = false;
@@ -3996,6 +5591,8 @@ bool Session::Impl::wilsjo2_prepare(const Session::Wilsjo2Frame& wf, uint64_t fe
     // the network made for the format the flow will show it (its input and answer)
     namespace w2f = nr::wilsjo2;
     const bool prep = wf.preprocess.active() && (!w2_stage || w2_stage->has(w2f::kPrepBack));
+    if (wf.hdr && frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering() &&
+        (f==VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f==VK_FORMAT_A2R10G10B10_UNORM_PACK32 || wf.pq)) f=VK_FORMAT_R16G16B16A16_SFLOAT;
     const w2f::Fmt nf = w2f::flow_network_format(*wf.settings, spatial, !w2_stage || w2_stage->has_fast(), prep);
     const VkFormat vf = nf == w2f::Fmt::kHalf ? VK_FORMAT_R16G16B16A16_SFLOAT
                       : nf == w2f::Fmt::kF32 ? VK_FORMAT_R32G32B32A32_SFLOAT : [&] {
@@ -4006,8 +5603,9 @@ bool Session::Impl::wilsjo2_prepare(const Session::Wilsjo2Frame& wf, uint64_t fe
     return wilsjo2_runtime(controls, mw, mh, vf, net);
 }
 
-bool Session::Impl::record_wilsjo2(VkCommandBuffer cmd, const ColourFrame& colour, const EngineFrame& engine,
-                                   const Controls& net, const Session::Wilsjo2Frame& wf) {
+bool Session::Impl::record_wilsjo2_flow(VkCommandBuffer& cmd, const ColourFrame& colour, const EngineFrame& engine,
+                                        const Controls& net, const Session::Wilsjo2Frame& wf, const W2Split* split,
+                                        float history, bool rest) {
     if (!wf.settings || !runtime) return false;
     const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
                                          std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -4024,6 +5622,39 @@ bool Session::Impl::record_wilsjo2(VkCommandBuffer cmd, const ColourFrame& colou
     if (!w2_stage) return false;
     w2_uses.touch();
     W2Entry& entry = w2[engine.feature];
+    if (wf.hdr && (colour.format==VK_FORMAT_A2B10G10R10_UNORM_PACK32 || colour.format==VK_FORMAT_A2R10G10B10_UNORM_PACK32 || wf.pq) &&
+        frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering()) {
+        const uint32_t width=colour.width,height=colour.height;
+        auto& buffers=w2[engine.feature];
+        const auto surface=[&](W2Surface*& im,VkFormat format) {
+            if (im && (im->w!=width || im->h!=height || im->format!=format)) w2_retire(im);
+            if (!im) im=w2_make(cmd,format,width,height);
+            return im!=nullptr;
+        };
+        if (!w2_stage || !surface(buffers.pq_linear,VK_FORMAT_R16G16B16A16_SFLOAT) ||
+            !surface(buffers.pq_result,colour.format)) return false;
+        ColourFrame linear=colour;
+        linear.image=buffers.pq_linear->image;linear.format=VK_FORMAT_R16G16B16A16_SFLOAT;
+        linear.before=linear.after=VK_IMAGE_LAYOUT_GENERAL;
+        ColourFrame encoded=colour; encoded.image=buffers.pq_result->image;
+        encoded.before=encoded.after=VK_IMAGE_LAYOUT_GENERAL;
+        nr::wilsjo2::Dispatch pass{};
+        pass.t0={colour.image,colour.format,width,height,colour.before};
+        pass.u0={linear.image,linear.format,width,height,VK_IMAGE_LAYOUT_GENERAL};
+        pass.constants.width=width;pass.constants.height=height;
+        pass.constants.mode=nr::wilsjo2::kFinishedToLinear;
+        w2_everything(cmd); w2_stage->record(cmd,pass); w2_everything(cmd);
+        EngineFrame e=engine;e.colour=linear;
+        Session::Wilsjo2Frame lin=wf;lin.pq=false;   // (the linear copy: its flow as on an scRGB frame)
+        if (!record_wilsjo2_flow(cmd,linear,e,net,lin,split,history,rest)) return false;
+        pass.t2=pass.t0;pass.t0=pass.u0;
+        pass.u0={encoded.image,encoded.format,width,height,VK_IMAGE_LAYOUT_GENERAL};
+        pass.constants.mode=nr::wilsjo2::kFinishedToPq;
+        w2_stage->record(cmd,pass); w2_everything(cmd);
+        renodx::StageFrame copy{};copy.colour=encoded;copy.output=colour;
+        frame_reuse::Stage::pass_input(cmd,copy);
+        return true;
+    }
     w2_everything(cmd);
     // The frame read and written in place when the stage can (sampled + storage, a storable format); else through an
     // image of ours (an sRGB view's bytes as UNORM), copied in before and back after.
@@ -4042,7 +5673,9 @@ bool Session::Impl::record_wilsjo2(VkCommandBuffer cmd, const ColourFrame& colou
             VkImageBlit b{};
             b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             b.srcOffsets[1] = b.dstOffsets[1] = {int32_t(colour.width), int32_t(colour.height), 1};
-            vkCmdBlitImage(cmd, from, from_layout, to, to_layout, 1, &b, VK_FILTER_NEAREST);
+            // (the frame in its format, our working copy in `twin`; nrvk::blit: a compute pass on a compute-only list)
+            nrvk::blit(handles.physical, handles.device, cmd, from, from == colour.image ? colour.format : twin, from_layout,
+                       to, to == colour.image ? colour.format : twin, to_layout, 1, &b, VK_FILTER_NEAREST);
             return;
         }
         VkImageCopy region{};
@@ -4055,7 +5688,7 @@ bool Session::Impl::record_wilsjo2(VkCommandBuffer cmd, const ColourFrame& colou
             status = "the frame cannot be read and written in place or copied (its usage)";
             return false;
         }
-        W2Surface*& work = entry.work;
+        W2Surface*& work = rest ? entry.rest_work : entry.work;
         if (work && (work->format != twin || work->w != colour.width || work->h != colour.height)) w2_retire(work);
         if (!work && !(work = w2_make(cmd, twin, colour.width, colour.height))) {
             status = "wilsjo2: the frame's working copy could not be made";
@@ -4073,39 +5706,369 @@ bool Session::Impl::record_wilsjo2(VkCommandBuffer cmd, const ColourFrame& colou
         target.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
-    SessionW2Io io(*this, cmd, target, engine, net, *wf.settings, engine.feature, wf.estimate_motion);
-    w2_fast_passes = 0.f; w2_fast_fallback = false; w2_spatial_on = false;
+    W2IoSplit io_split{VK_NULL_HANDLE, 0, 0};
+    if (split && split->tail) {   // the cut in all the passes' steps together, as a RenoDX layer's (record_renodx)
+        const uint32_t steps = runtime->network_steps();
+        const uint32_t passes = std::max(1u, nr::wilsjo2::passes_requested(*wf.settings));
+        io_split = {split->tail, uint32_t(std::lround(double(split->cuts ? split->cuts[0] : split->share) * double(passes * steps))), steps};
+        const frame_reuse::Stage::Split reuse_parts{split->tail, split->share, split->rest, split->rest_count, split->cuts};
+        io_split.cuts.make(reuse_parts, passes * steps);
+    }
+    SessionW2Io io(*this, cmd, target, engine, net, *wf.settings, engine.feature, wf.estimate_motion, io_split, history, wf.asi,
+                   rest ? 1u : 0u);
+    w2_fast_passes = 0.f; w2_fast_fallback = false; w2_il_missing = 0; w2_spatial_missing = false; w2_fast_fallback_spatial = false; w2_spatial_on = false;
+    w2_facts_known = false;
     w2_motion = engine.motion.image != VK_NULL_HANDLE && wf.fast_motion;
     nr::wilsjo2::FlowFrame ff;
     ff.target = io.target();
     ff.width = target.width; ff.height = target.height;
+    ff.cap_w = std::max(target.image_width, target.width); ff.cap_h = std::max(target.image_height, target.height);   // (its image)
     ff.unorm = w2_unorm(target.format);
     ff.direct_ok = true;   // the stage reads and writes it in GENERAL at its extent (SessionW2Io::use)
     ff.depth = io.depth();
     ff.motion = io.motion();
     char g[160];
-    std::snprintf(g, sizeof g, "%d:%ux%u:%d:%ux%u", int(engine.depth.format), engine.depth.width, engine.depth.height,
-                  int(engine.motion.format), engine.motion.width, engine.motion.height);
+    if (wf.asi)   // (as the .asi's flow: a region that moves restarts the history too)
+        std::snprintf(g, sizeof g, "%d:%ux%u:%d:%ux%u:%u,%u,%u,%u:%u,%u,%u,%u", int(engine.depth.format), engine.depth.width,
+                      engine.depth.height, int(engine.motion.format), engine.motion_texture_width, engine.motion_texture_height,
+                      engine.depth_x, engine.depth_y, engine.depth.width, engine.depth.height, engine.motion_x, engine.motion_y,
+                      engine.motion.width, engine.motion.height);
+    else
+        std::snprintf(g, sizeof g, "%d:%ux%u:%d:%ux%u", int(engine.depth.format), engine.depth.width, engine.depth.height,
+                      int(engine.motion.format), engine.motion.width, engine.motion.height);
     ff.guide_signature = g;
     ff.depth_rect = {engine.depth_x, engine.depth_y, engine.depth.width, engine.depth.height};
     ff.motion_rect = {engine.motion_x, engine.motion_y, engine.motion.width, engine.motion.height};
     ff.flags = engine.depth_inverted ? (1u << 3) : 0u;
     ff.hdr = wf.hdr;
-    ff.reset = engine.reset;
+    if (wf.exposure_frame.image) {   // (the .asi's FrameReuse run: as its own flow, any size - texel (0, 0) is read)
+        io.set_exposure(wf.exposure_frame);
+        ff.exposure = io.exposure();
+        ff.exposure_valid = true;
+    }
+    uint64_t& last_present = rest ? entry.rest_present : entry.last_present;
+    ff.reset = engine.reset || (wf.present_id && last_present + 1 != wf.present_id);
+    last_present = wf.present_id;
     // the flow's MV scale in pixels of the motion region (as an NGX scale is), so that its peripheral compression maps
     // them to native pixels; the network is given this route's own normalized scale (SessionW2Io::network)
     ff.mv_x = engine.motion_scale_x * float(std::max(engine.motion.width, 1u));
     ff.mv_y = engine.motion_scale_y * float(std::max(engine.motion.height, 1u));
     ff.preprocess = wf.preprocess;
-    ff.at_present = true;
+    ff.pre_exposure = wf.pre_exposure;
+    ff.before_upscale = wf.before_upscale;
+    ff.at_present = wf.at_present;
     ff.fast_motion = wf.fast_motion;
-    const bool ran = nr::wilsjo2::flow_run(io, entry.flow, ff, *wf.settings, uint64_t(target.format));
+    nr::wilsjo2::FlowState& flow = rest ? entry.rest_flow : entry.flow;
+    const bool ran = nr::wilsjo2::flow_run(io, flow, ff, *wf.settings, uint64_t(target.format));
+    if (!ran && flow.reuse_failure && frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering())
+        frame_pair::PresentAge::active->group_reason=flow.reuse_failure;
     w2_everything(cmd);
     if (!in_place) {   // the answer (or the frame as it came) back into the frame
         w2_layout(cmd, colour.image, colour.before, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        copy(entry.work->image, VK_IMAGE_LAYOUT_GENERAL, colour.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        copy((rest ? entry.rest_work : entry.work)->image, VK_IMAGE_LAYOUT_GENERAL, colour.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         w2_layout(cmd, colour.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, colour.after);
     }
+    return ran;
+}
+
+// A wilsjo2 layer: the flow (record_wilsjo2_flow); an .asi layer with FrameReuse, inside frame reuse as a RenoDX layer's
+// runs (record_renodx): two neighbouring NR results per reconstructed frame, shown at Present.
+bool Session::Impl::record_wilsjo2(VkCommandBuffer cmd, const ColourFrame& colour, const EngineFrame& engine,
+                                   const Controls& net, const Session::Wilsjo2Frame& wf) {
+    advance_terminal(cmd);
+    frame_reuse::last_blocked[0] = 0;
+    if (!(wf.asi || wf.reuse_host) || !wf.settings) {   // a route that runs no frame reuse: the flow alone
+        VkCommandBuffer c = cmd;
+        return record_wilsjo2_flow(c, colour, engine, net, wf);
+    }
+    // (this run's frame reuse state from here on: a frame it could not run on is said in the evaluate's log line)
+    reuse_state = 0u; reuse_note_ui.clear();
+    struct BlockedNote {
+        Impl& s;
+        ~BlockedNote() {
+            std::snprintf(frame_reuse::last_blocked, sizeof frame_reuse::last_blocked, "%s",
+                          s.reuse_state == 2u ? s.reuse_note_ui.c_str() : "");
+            if (s.reuse_state == 2u && s.ran_pending) s.reuse_passed(s.reuse_note_ui);
+            s.ran_pending = false;
+        }
+    } blocked_note{*this};
+    const nr::wilsjo2::Settings& ws = *wf.settings;
+    W2Entry& entry = w2[engine.feature];
+    if (!ws.frame_reuse && (entry.reuse || !entry.reuse_failed.empty() || !entry.reuse_ui.empty())) {   // switched off (NR Control, live): the stage and its memory go; on again: afresh
+        if (entry.reuse) {
+            log("[nr] frame reuse switched off (wilsjo2 layer): its %llu MiB go once the GPU is done with them",
+                (unsigned long long)(entry.reuse->image_bytes() >> 20));
+            entry.reuse->flush(cmd);
+            retire_stage({}, std::move(entry.reuse));
+        }
+        entry.reuse_note.clear(); entry.reuse_said.clear(); entry.reuse_failed.clear(); entry.reuse_ui.clear();
+    }
+    // F5 (nr_screenshot.hpp): a layer at the upscaler - the frame NR runs on before and after it (the .asi's own flow
+    // took the pair in its run_begin / run_end); a Present layer's pair is the Present's
+    struct Capture {   // (a pair begun and not finished - the run failed or threw - is abandoned, its buffers retired)
+        Impl& s;
+        std::unique_ptr<Shot> sh;
+        ~Capture() {
+            if (!sh) return;
+            s.shots_out.push_back(std::move(sh));
+            screenshot::abandon("run_failed", "the frame's run could not finish");
+        }
+    } capture{*this, wf.at_present ? nullptr
+                     : w2_capture_begin(cmd, colour, wf.hdr ? 1 : 0, wf.before_upscale ? "nr-before-upscaler" : "nr-after-upscaler")};
+    frame_reuse::Stage* reuse = nullptr;
+    renodx::StageFrame sf;
+    sf.colour = colour; sf.output = colour; sf.reset = engine.reset;
+    sf.motion = engine.motion; sf.motion_x = engine.motion_x; sf.motion_y = engine.motion_y;
+    sf.motion_scale_x = engine.motion_scale_x; sf.motion_scale_y = engine.motion_scale_y;
+    sf.fast_motion_available = wf.fast_motion && engine.motion.image != VK_NULL_HANDLE;
+    sf.depth = engine.depth; sf.depth_x = engine.depth_x; sf.depth_y = engine.depth_y;
+    sf.depth_inverted = engine.depth_inverted;
+    // (the game's exposure: the stage keeps the anchor's copy - its flow reads that one, below)
+    if (wf.exposure_frame.image) sf.exposure = wf.exposure_frame;
+    // (even frames: as record_renodx's at the Present - no other NR layer running, frame generation off or followed,
+    // HUD FIX off)
+    const bool w2_uni = frame_reuse::mode_uni(ws.frame_reuse_mode);
+    const bool w2_single = ws.frame_reuse_mode == 2u;   // (single-frame: as record_renodx's)
+    // (with several passes: pass 1's run in parts in an arena of its own - no other layer's network can reach it)
+    const bool w2_stacked = w2_uni && nr::wilsjo2::uni_stacked(ws);
+    const bool w2_multiple = frame_pair::PresentAge::active ? frame_pair::PresentAge::active->multiple : chain_active(std::chrono::steady_clock::now());
+    // (split with one pass beside another layer working in its network's memory: its parts on an arena of its own;
+    // Bidirectional's run in parts too, not the chain's last nor a group's member - as record_renodx's)
+    const bool w2_bidi_own = ws.frame_reuse && !w2_uni && ws.frame_reuse_mode == 0u && w2_multiple && !frame_pair::PresentAge::terminal() &&
+                             !(frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering()) &&
+                             (frame_pair::PresentAge::active || uni_memory_shared(runtime));   // (the Present's plan)
+    const bool w2_own = (w2_uni && !w2_single && !w2_stacked && w2_multiple && uni_memory_shared(runtime)) || w2_bidi_own;
+    // (unidirectional: at the Present and after the upscaler - as the RenoDX layers')
+    const char* blocked = !wf.at_present && !w2_uni ? frame_reuse::placement
+            : !w2_uni && frame_pair::PresentAge::active && frame_pair::PresentAge::active->interleaved_conflict ? frame_reuse::interleaved
+            : w2_uni && w2_multiple && frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering() ? frame_reuse::uni_between
+            : (!w2_uni && w2_multiple && !frame_pair::PresentAge::terminal() && !frame_pair::PresentAge::isolated()) ? frame_reuse::chain_busy
+            : w2_uni ? nullptr
+            : g_frame_generation.load(std::memory_order_acquire) == 2 ? g_fg_reason.load(std::memory_order_relaxed)
+            : g_hud_fix.load(std::memory_order_relaxed) ? frame_reuse::hud_unsynced : nullptr;
+    using VkJobs=frame_pair::ChainJobs<VkCommandBuffer,renodx::StageFrame>;
+    VkJobs* jobs=nullptr;
+    auto* age=frame_pair::PresentAge::active;
+    if ((!age || !age->paired || !age->gathering() || !ws.frame_reuse) && entry.pair_fields.reuse)
+        retire_stage({},std::move(entry.pair_fields.reuse));
+    if (age && age->gathering()) {
+        if (!age->group_index) age->group_counted.clear();
+        if (!runtime) { group_broken(age); reuse_state=2; reuse_note_ui="Waiting for the other frame reuse layers"; return true; }
+        // (unidirectional between bidirectional layers, or the other bidirectional kind: as RenoDX's)
+        const bool w2_other_kind = ws.frame_reuse && !frame_reuse::mode_uni(ws.frame_reuse_mode) &&
+                                   (ws.frame_reuse_mode == 3u) != age->group_whole;
+        if (ws.frame_reuse && (frame_reuse::mode_uni(ws.frame_reuse_mode) || w2_other_kind)) {
+            reuse_stage_for(cmd,entry.pair_fields,sf,ws,!sf.motion.image,w2_other_kind?frame_reuse::bidi_kinds:frame_reuse::uni_between,
+                            wf.hdr && colour.format==VK_FORMAT_R16G16B16A16_SFLOAT,wilsjo2::reuse_equal,true);
+            jobs=VkJobs::add(handles.device,uint32_t(colour.format),1u,uintptr_t(runtime)^engine.feature,
+                [](VkCommandBuffer& cur,const renodx::StageFrame& a,VkCommandBuffer,uint32_t,uint32_t){
+                    frame_reuse::Stage::pass_input(cur,a); return 0u; });
+            reuse_state=2; reuse_share=-1.f; reuse_note_ui=entry.pair_fields.reuse_ui;
+            return true;
+        }
+        VkJobs::Pair pair;
+        if (age->paired && ws.frame_reuse) {
+            auto* kernel=reuse_stage_for(cmd,entry.pair_fields,sf,ws,!sf.motion.image,
+                                         frame_reuse::mode_uni(ws.frame_reuse_mode)?frame_reuse::uni_between:nullptr,   // (unidirectional between bidirectional)
+                                         wf.hdr && colour.format==VK_FORMAT_R16G16B16A16_SFLOAT,wilsjo2::reuse_equal,true);
+            if (!kernel) {group_broken(age);reuse_state=2;reuse_note_ui=entry.pair_fields.reuse_ui;return true;}
+            pair=[kernel](VkCommandBuffer& c,renodx::StageFrame* o,renodx::StageFrame& e,const VkJobs::Execute& run){
+                return kernel->render_pair(c,o,e,run);
+            };
+        }
+        // (a split group with a layer after it: this member's network on an arena of its own - as a RenoDX member's)
+        const bool group_own=!age->group_whole && age->group_followed;
+        if (group_own) {   // (kept while compatible with the layer's network, extent and format)
+            std::string why;
+            if (!first_pass_runtime(entry.one, entry.one_of, true, &why)) {
+                log("[nr] frame reuse (a group with a layer after it): a member's own network memory could not be made: %s", why.c_str());
+                group_broken(age); reuse_state=2; reuse_note_ui=std::string("Cannot run: its own network memory: ")+why; return true;
+            }
+        }
+        Runtime* rt=group_own && entry.one ? entry.one.get() : runtime;
+        rt->touch_submission();
+        const int row=call_layer;
+        const uint32_t count=std::max(1u,wilsjo2::passes_requested(ws));
+        const uint32_t steps=rt->network_steps()*count;
+        jobs=VkJobs::add(handles.device,uint32_t(colour.format),steps,uintptr_t(rt)^engine.feature,
+            [this,row,rt,engine,wf,net,ws,steps,count](VkCommandBuffer& cur,const renodx::StageFrame& a,
+                                                      VkCommandBuffer tail,uint32_t cut,uint32_t gap) {
+                struct Restore { Impl& impl; Runtime* rt; int layer;
+                    ~Restore(){impl.runtime=rt;impl.call_layer=layer;}
+                } restore{*this,runtime,call_layer};
+                runtime=rt; call_layer=row; rt->touch_submission();
+                auto e=engine;
+                e.colour=a.output; e.reset=a.reset; e.motion=a.motion; e.motion_x=a.motion_x; e.motion_y=a.motion_y;
+                e.motion_texture_width=e.motion.width; e.motion_texture_height=e.motion.height;
+                e.motion_scale_x=a.motion_scale_x; e.motion_scale_y=a.motion_scale_y;
+                e.depth=a.depth; e.depth_x=a.depth_x; e.depth_y=a.depth_y;
+                if(a.output.image!=a.colour.image) frame_reuse::Stage::pass_input(cur,a);
+                // a member without the game's depth (wilsjo2 needs it; frame reuse's own run does not): the anchor as it is
+                if (!a.depth.image && !ws.frame_reuse) { if (tail) cur = tail; return 0u; }   // (the cursor past the cut)
+                const W2Split part{tail,steps?float(cut)/float(steps):0.f};
+                auto frame=wf; frame.settings=&ws;
+                // (the member's frame: its own exposure copy - the stage's - as the single layer's callback reads it)
+                if (a.exposure.image && wf.exposure_frame.image) frame.exposure_frame=a.exposure;
+                if (!record_wilsjo2_flow(cur,a.output,e,net,frame,tail?&part:nullptr,gap>=2?.5f*ws.history_strength:-1.f))
+                    return frame_pair::failed_calls;
+                return count;
+            },std::move(pair));
+        if (!jobs || !jobs->ready) {
+            const bool added=jobs && jobs->members.size()==size_t(age->group_index)+1u;   // (as RenoDX's members)
+            if (added) age->group_counted.push_back(call_layer); else group_broken(age);
+            reuse_state=added?1u:2u; reuse_share=-1.f; reuse_note_ui=added?std::string():std::string("Waiting for the other frame reuse layers");
+            return true;
+        }
+        age->group_counted.clear();
+    }
+    // The stacked arrangement's pass-1 runtime (RenoDX layers': record_renodx); given up when the arrangement ends
+    if (!w2_stacked && !w2_own && entry.one && !(frame_pair::PresentAge::active && frame_pair::PresentAge::active->gathering() &&
+                                                  !frame_pair::PresentAge::active->group_whole && frame_pair::PresentAge::active->group_followed))
+        retire_one(entry.one);
+    if ((w2_stacked || w2_own) && ws.frame_reuse && !blocked && entry.reuse_failed.empty() && runtime) {
+        std::string why;
+        if (!first_pass_runtime(entry.one, entry.one_of, !w2_single, &why)) {
+            entry.reuse_failed = std::string(w2_single ? "pass 1's network: " : "pass 1's own network memory: ") + why;
+            entry.alloc_retry_after = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            log("[nr] frame reuse (unidirectional, wilsjo2 layer, several passes): pass 1's network could not be made: %s "
+                "(retrying after one second)", why.c_str());
+        }
+    }
+    if (ws.frame_reuse) {
+        // (a dynamic resolution: once the size moves, made for the game's whole range - the guides' allocation, as RenoDX's)
+        entry.reuse_cap_w = std::max(engine.motion_texture_width, sf.colour.width);
+        entry.reuse_cap_h = std::max(engine.motion_texture_height, sf.colour.height);
+        reuse = reuse_stage_for(cmd, entry, sf, ws, engine.motion.image == VK_NULL_HANDLE, blocked, wf.hdr && frame_reuse::Stage::float_colour(sf.colour.format), nr::wilsjo2::reuse_equal);
+    }
+    if (reuse && entry.reuse_epoch!=(jobs?jobs->epoch:0)) {
+        reuse->reset(); entry.reuse_epoch=jobs?jobs->epoch:0;
+    }
+    if (reuse) {   // ([Preprocess] changed: as a setting's change, afresh)
+        const Preprocess& a = entry.reuse_prep;
+        const Preprocess& b = wf.preprocess;
+        if (a.enabled != b.enabled || a.exposure != b.exposure || a.bias_ev != b.bias_ev || a.curve != b.curve ||
+            a.contrast != b.contrast || a.saturation != b.saturation || a.inverse != b.inverse) {
+            reuse->reset();
+            entry.reuse_prep = b;
+        }
+    }
+    reuse_state = !ws.frame_reuse ? 0u : reuse ? 1u : 2u;
+    reuse_note_ui = reuse_state == 2u ? entry.reuse_ui : std::string();
+    if (age && age->gathering() && reuse_state==2) age->group_reason=entry.reuse_ui;
+    reuse_share = reuse_state == 1u ? entry.reuse_share : -1.f;
+    bool ran = false, delayed_now = false;
+    const bool stacked_run = w2_stacked && reuse && entry.one;
+    const bool own_run = w2_own && reuse && entry.one;
+    if (reuse && w2_own != entry.own_split) {   // (the memory its parts run in changes: what waits runs, then afresh)
+        if (reuse->pending()) { reuse->flush(cmd); nr::gpu::split_runs_abandoned.fetch_add(1, std::memory_order_acq_rel); }
+        reuse->reset();
+        if (w2_own) log("[nr] frame reuse (%s, wilsjo2 layer): another NR layer works in this network's memory - its parts "
+                        "run on an activation arena of their own", w2_uni ? "unidirectional, split" : "Bidirectional, with a layer after it");
+    }
+    entry.own_split = w2_own;
+    // (the stacked arrangement: pass 1's flow alone on its own runtime inside the stage; passes 2.. after it)
+    const nr::wilsjo2::Settings first_ws = nr::wilsjo2::first_pass_settings(ws);
+    Session::Wilsjo2Frame first_wf = wf;
+    if (stacked_run) first_wf.settings = &first_ws;
+    if (((w2_stacked && !stacked_run) || (w2_own && !own_run)) && reuse) {
+        // (never pass 1 in parts on the layer's own memory with passes 2.. between them: the frame as it came)
+        reuse_state = 2u;
+    } else if (reuse) {
+        const auto paired=[&](VkCommandBuffer& c,renodx::StageFrame* o,renodx::StageFrame& e,VkCommandBuffer tail,float share){
+            return jobs->record_pair(c,o,e,tail,share);
+        };
+        const auto r = jobs && age->paired ? reuse->record_batch(cmd,sf,paired) : reuse->record(cmd, sf, [&](VkCommandBuffer c, const renodx::StageFrame& f) -> uint32_t {
+            if (jobs) {
+                const auto part=reuse->split();
+                return jobs->record(c,f,part.tail,part.tail?part.share:1.f,reuse->gap());
+            }
+            // the stage's copy of the frame (its anchor, kept for the rebuilt frames) into its answer image; the flow runs
+            // in place there
+            w2_everything(c);
+            VkImageCopy region{};
+            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {f.colour.width, f.colour.height, 1};
+            vkCmdCopyImage(c, f.colour.image, VK_IMAGE_LAYOUT_GENERAL, f.output.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            w2_everything(c);
+            EngineFrame e = engine;
+            e.colour = f.output; e.reset = f.reset;
+            e.motion = f.motion; e.motion_x = f.motion_x; e.motion_y = f.motion_y;
+            e.motion_scale_x = f.motion_scale_x; e.motion_scale_y = f.motion_scale_y;
+            // (the game's own vectors: their allocation's extent, as run_after read it; the stage's images: theirs)
+            if (f.motion.image != engine.motion.image) {
+                e.motion_texture_width = f.motion.width; e.motion_texture_height = f.motion.height;
+            }
+            e.depth = f.depth; e.depth_x = f.depth_x; e.depth_y = f.depth_y;
+            const frame_reuse::Stage::Split sp = reuse->split();
+            VkCommandBuffer cur = c;
+            // a history two frames old (after a rebuilt frame) followed half as strongly (the layer's History halved)
+            const W2Split part{sp.tail, sp.share, sp.rest, sp.rest_count, sp.cuts};
+            struct Restore { Impl& impl; Runtime* rt; ~Restore() { impl.runtime = rt; } } restore{*this, runtime};
+            if (stacked_run || own_run) runtime = entry.one.get();   // (pass 1's own runtime: its flow's network calls and split)
+            // (the anchor's exposure: the stage's copy of the game's at this frame - a network in parts reads it in its later
+            // parts, not the texture the game writes again every frame)
+            Session::Wilsjo2Frame anchor_wf = first_wf;
+            if (f.exposure.image && first_wf.exposure_frame.image) anchor_wf.exposure_frame = f.exposure;
+            const bool ok = record_wilsjo2_flow(cur, f.output, e, net, anchor_wf, &part,
+                                                reuse->gap() >= 2 ? (1.0f / float(reuse->gap())) * ws.history_strength : -1.f);
+            return ok ? std::max(1u, nr::wilsjo2::passes_requested(*first_wf.settings)) : frame_pair::failed_calls;
+        }, {});
+        // (its network in parts - PresentPieces: the stage ended in the host's last part, the rest of this run goes there)
+        if (r.last) { cmd = r.last; piece_last = r.last; }
+        if (jobs) {
+            age->group_written=r.ok; age->group_share=entry.reuse_share;
+            if (entry.reuse_frames==118 && r.completed)
+                log("[nr] frame reuse anchor: %u network calls across %u layers",r.network_calls,unsigned(jobs->members.size()));
+        }
+        if (!r.ok) {
+            reuse_state=2;
+            const char* detail=entry.flow.reuse_failure ? entry.flow.reuse_failure : frame_reuse::anchor_error;
+            reuse_note_ui=entry.reuse_ui=age && !age->group_reason.empty() ? age->group_reason : detail;
+            if(age)age->group_reason=entry.reuse_ui;
+            log("[nr] frame reuse: %s",entry.reuse_ui.c_str());
+        }
+        ran = r.ok;   // (the frame the stage shows: NR's or rebuilt)
+        if (r.ok && stacked_run) {
+            // the stacked arrangement's passes 2..: a flow of their own on the frame the stage shows, whole, on the layer's
+            // network every frame (their own histories)
+            const nr::wilsjo2::Settings rest_ws = nr::wilsjo2::rest_pass_settings(ws);
+            Session::Wilsjo2Frame rest_wf = wf;
+            rest_wf.settings = &rest_ws;
+            ColourFrame shown = colour;   // (as the stage left it)
+            shown.before = colour.after; shown.before_stage = colour.after_stage; shown.before_access = colour.after_access;
+            VkCommandBuffer c = cmd;
+            ran = record_wilsjo2_flow(c, shown, engine, net, rest_wf, nullptr, -1.f, true);
+        }
+        outer_reuse = outer_open;
+        delayed_now = r.shown_late != 0;
+        if (delayed_now) g_frames_delay.store(r.shown_late, std::memory_order_relaxed);
+        if (auto* a=frame_pair::PresentAge::active)a->next_frames+=r.next_late;
+        if (delayed_now) frame_pair::PresentAge::record(r.shown_late);
+        // NR Control's share of frames with NR: over windows of 60 frames (the GPU's counters, read a frame late)
+        if ((entry.reuse_frames + 1) % 60 == 0) {
+            const frame_reuse::Stage::Stats st = reuse->stats();
+            if (st.frames > entry.reuse_window.frames)
+                entry.reuse_share = float(double(st.computed - entry.reuse_window.computed) / double(st.frames - entry.reuse_window.frames));
+            entry.reuse_window = st;
+        }
+        if (++entry.reuse_frames == 120 || entry.reuse_frames % 600 == 0) {   // (early once: it runs at all)
+            const frame_reuse::Stage::Stats st = reuse->stats();
+            log("[nr] wilsjo2 layer %d: frame reuse, last %llu frames: NR on %llu, rebuilt %llu", call_layer,
+                (unsigned long long)(st.frames - entry.reuse_logged.frames),
+                (unsigned long long)(st.computed - entry.reuse_logged.computed),
+                (unsigned long long)((st.frames - entry.reuse_logged.frames) - (st.computed - entry.reuse_logged.computed)));
+            entry.reuse_logged = st;
+        }
+    } else {
+        if (entry.reuse) entry.reuse->flush(cmd);   // paused (no vectors / depth): what waits runs first
+        VkCommandBuffer c = cmd;
+        if (!ws.frame_reuse) ran = record_wilsjo2_flow(c, colour, engine, net, wf);
+    }
+    if (wf.at_present)   // (the Present's pictures: only a Present layer says how late they come)
+        g_frames_delayed_ms.store((delayed_now || (frame_pair::PresentAge::active && frame_pair::PresentAge::active->frames)) ? std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch()).count()) : 0,
+                                  std::memory_order_relaxed);
+    if (capture.sh && ran) w2_capture_end(cmd, std::move(capture.sh), colour);
     return ran;
 }
 
@@ -4130,7 +6093,9 @@ bool Session::run_renodx(ID3D12Device* device, ID3D12GraphicsCommandList* list,
         s.status = "RenoDX-style: the colour and the output differ in format or extent";
         return false;
     }
-    const uint32_t w = target.width, h = target.height;
+    // (the .asi, a dynamic resolution) the picture in a larger texture of its own: its extent
+    const bool pictured = picture_inside(resources, target.width, target.height);
+    const uint32_t w = pictured ? resources.picture_width : target.width, h = pictured ? resources.picture_height : target.height;
     const auto motion_vk = resources.motion ? resource_handle(device, resources.motion, resources.motion_state)
                                             : decltype(resource_handle(device, resources.motion, resources.motion_state)){};
     uint32_t nw = w, nh = h;
@@ -4142,11 +6107,12 @@ bool Session::run_renodx(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     // NR off (NeuralUplift): the stage copies the frame through and never asks for the network - none is made or
     // kept in use for it, so [Network] Residency sees NR off
     if (rf.settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &c)) return false;
-    renodx::Stage* stage = s.renodx_stage(resources.feature, w, h, nw, nh, target.format, rf);
+    renodx::Stage* stage = s.renodx_stage(resources.feature, w, h, nw, nh, target.format, rf, motion_vk.width, motion_vk.height);
     if (!stage) return false;
     ColourFrame colour{}, out{};
     fill(&colour, source);
     fill(&out, target);
+    if (pictured) { narrow(&colour, w, h); narrow(&out, w, h); }
     EngineFrame engine{};
     engine.feature = resources.feature;
     engine.reset = resources.reset;
@@ -4161,13 +6127,20 @@ bool Session::run_renodx(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     if (resources.depth &&
         fill(&engine.depth, resource_handle(device, resources.depth, resources.depth_state)))
         apply_guide_subrect(&engine.depth, resources.depth_subrect, "depth", &engine.depth_x, &engine.depth_y);
+    // a wilsjo2 layer's Interleaved pass: the history it made (RGBA16F at the network's size, UNORDERED_ACCESS)
+    if (resources.history) fill(&engine.history, resource_handle(device, resources.history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     // As run_after: full barriers on both sides, vkd3d's tracked compute state forgotten afterwards.
-    const auto everything = [&](VkAccessFlags src_access, VkAccessFlags dst_access) {
+    const auto everything = [&](VkCommandBuffer into, VkAccessFlags src_access, VkAccessFlags dst_access) {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = src_access; mb.dstAccessMask = dst_access;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        vkCmdPipelineBarrier(into, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0, 1, &mb, 0, nullptr, 0, nullptr);
     };
+    // (PresentPieces) the host's further lists for an unsplit frame reuse network run's parts: the run goes on in the last
+    // one handed (the host's continuation, PresentPieces::last_d3d12)
+    Impl::QueuePiecesRun queue_pieces(s, device);   // (the ReShade route: Session::pieces_on_queue)
+    Impl::D3d12Pieces piece_lists(list, rec);
+    Impl::PieceScope piece_scope(s, s.d3d12_piece_next(device, piece_lists));
     ColourFrame exposure{};
     ResourceHandle exposure_vk = rf.exposure ? resource_handle(device, rf.exposure, rf.exposure_state) : ResourceHandle{};
     // An exposure is a float (DLSS's ExposureTexture, as OptiScaler reads it); a typeless one is read as its float
@@ -4198,15 +6171,16 @@ bool Session::run_renodx(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                      exposure_vk.image ? "a format not mapped" : "no Vulkan image");
         }
     }
-    everything(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    everything(cmd, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     if (!s.record_renodx(cmd, *stage, colour, out, engine, c, rf, have_exposure ? &exposure : nullptr)) return false;
-    everything(VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    s.leave_list(device, list, rec);
+    everything(s.piece_last ? s.piece_last : cmd, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    s.leave_list(device, piece_lists.last_list, *piece_lists.last_rec);
     return true;
 }
 
 bool Session::record_raw(ID3D12Device* device, ID3D12GraphicsCommandList* list, const RawRecorder& recorder) {
     auto& s = *impl_;
+    s.free_retired_stages();   // (frame reuse switched off on the .asi's wilsjo2 layers: their stages go here)
     if (!device || !list || !recorder) return false;
     if (!s.ensure_d3d12_device(device)) return false;
     Impl::Recording rec;
@@ -4252,6 +6226,7 @@ bool Session::record_raw(ID3D12Device* device, ID3D12GraphicsCommandList* list, 
 
 bool Session::record_raw_vk(VkCommandBuffer cmd, const RawRecorderVk& recorder) {
     auto& s = *impl_;
+    s.free_retired_stages();   // (frame reuse switched off on the .asi's wilsjo2 layers: their stages go here)
     if (!cmd || !recorder || !s.handles.valid() || !s.access.queue) return false;
     HostDevice host{};
     host.instance = s.handles.instance; host.physical = s.handles.physical; host.device = s.handles.device;
@@ -4277,7 +6252,9 @@ bool Session::record_raw_vk(VkCommandBuffer cmd, const RawRecorderVk& recorder) 
 
 bool Session::record_raw_d3d11(IUnknown* device, const RawRecorder11& recorder) {
     auto& s = *impl_;
-    if (!device || !recorder || !s.dxvk || !s.handles.valid() || !s.access.queue) return false;
+    if (!device || !recorder) return false;
+    if (!s.dxvk_setup(device)) return false;   // (a recording before any run: a wilsjo2 layer's HDR10 conversion)
+    if (!s.handles.valid() || !s.access.queue) return false;
     if (!s.raw11_pool) {
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -4395,6 +6372,32 @@ bool Session::run_present(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     return true;
 }
 
+// DXVK's Vulkan handles and its submission queue (once): a run's first need, and a raw recording's - which can come before
+// any run (a wilsjo2 layer's HDR10 conversion on the ReShade route records before its first run)
+bool Session::Impl::dxvk_setup(IUnknown* device) {
+    if (dxvk) return true;
+    if (failed) return false;
+    log("[nr] d3d11: asking DXVK for its Vulkan handles");
+    handles = d3d11_handles(device, &dxvk);
+    log("[nr] d3d11: instance %p physical %p device %p interop %p",
+        static_cast<void*>(handles.instance), static_cast<void*>(handles.physical),
+        static_cast<void*>(handles.device), static_cast<void*>(dxvk));
+    if (!handles.valid() || !dxvk) {
+        if (dxvk) { dxvk->Release(); dxvk = nullptr; }
+        status = "no Vulkan device underneath; this D3D11 game is not on DXVK";
+        failed = true;
+        log("[nr] %s", status.c_str());
+        return false;
+    }
+    if (!d3d11_queue_access(dxvk, &access)) {
+        status = "DXVK would not hand out its submission queue";
+        failed = true;
+        log("[nr] %s", status.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
     auto& s = *impl_;
     s.current_feature = frame.feature;   // which network memory a new frame size prefers (Impl::inframe)
@@ -4403,26 +6406,7 @@ bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
 
     // DXVK's interop device is the whole of this path: it is where the Vulkan
     // handles, the submission queue and the queue lock all come from.
-    if (!s.dxvk) {
-        log("[nr] d3d11: asking DXVK for its Vulkan handles");
-        s.handles = d3d11_handles(frame.device, &s.dxvk);
-        log("[nr] d3d11: instance %p physical %p device %p interop %p",
-            static_cast<void*>(s.handles.instance), static_cast<void*>(s.handles.physical),
-            static_cast<void*>(s.handles.device), static_cast<void*>(s.dxvk));
-        if (!s.handles.valid() || !s.dxvk) {
-            if (s.dxvk) { s.dxvk->Release(); s.dxvk = nullptr; }
-            s.status = "no Vulkan device underneath; this D3D11 game is not on DXVK";
-            s.failed = true;
-            log("[nr] %s", s.status.c_str());
-            return false;
-        }
-        if (!d3d11_queue_access(s.dxvk, &s.access)) {
-            s.status = "DXVK would not hand out its submission queue";
-            s.failed = true;
-            log("[nr] %s", s.status.c_str());
-            return false;
-        }
-    }
+    if (!s.dxvk_setup(frame.device)) return false;
 
     // Said once per target, not once per frame: this pair used to be two of the
     // fifteen flushed lines every frame wrote (see first_sight in
@@ -4460,7 +6444,8 @@ bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
         uint32_t nw = target.width, nh = target.height;
         s.renodx_extent(frame.feature, target.width, target.height, mv.width, mv.height, frame.renodx->settings, &nw, &nh);
         if (frame.renodx->settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &renodx_controls)) return false;
-        if (!(renodx_stage = s.renodx_stage(frame.feature, target.width, target.height, nw, nh, target.format, *frame.renodx)))
+        if (!(renodx_stage = s.renodx_stage(frame.feature, target.width, target.height, nw, nh, target.format, *frame.renodx,
+                                            mv.width, mv.height)))
             return false;
     } else if (frame.wilsjo2) {
         if (!s.wilsjo2_prepare(*frame.wilsjo2, frame.feature, target.width, target.height, target.format,
@@ -4484,7 +6469,8 @@ bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
     EngineFrame engine{};
     engine.feature = frame.feature;
     engine.colour = colour;
-    engine.reset = frame.reset || s.resized(frame.feature, colour.width, colour.height);
+    engine.reset = frame.reset;   // (a size change is the stages' resize; the network's history: FeatureOwners)
+    s.resized(frame.feature, colour.width, colour.height);
     bool w2_ran = true;   // a wilsjo2 layer's flow ran (else the frame was left as it came; its commands still go in)
     engine.motion_scale_x = frame.motion_scale_x;
     engine.motion_scale_y = frame.motion_scale_y;
@@ -4493,6 +6479,15 @@ bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
     if (frame.depth) fill(&engine.depth, d3d11_image(frame.depth, frame.device));
 
     auto unsubmitted = on_exit([&s] { s.discard_timing(); });
+    // An unsplit frame reuse network run's parts (PresentPieces): this path submits its own work - the further command
+    // buffers go after own_cmd, each alone (its own GPU job); the run ends in the last one handed out
+    std::vector<VkCommandBuffer> parts;
+    PresentPieces pieces;
+    pieces.next_vk = [&s, &parts] { return vk_piece_begin(s.handles.device, s.pool, s.own_pieces, parts, "D3D11 (ReShade)"); };
+    pieces.staged = staged_host_parts_possible();   // (the ReShade route's pacer holds a present that can go between the parts:
+                                                    // the parts staged at the submit below)
+    const PiecesOn pieces_on(&pieces);
+    Impl::PieceScope piece_scope(s, s.vk_piece_next());
     try {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -4512,6 +6507,7 @@ bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
         } else {
             OwnOuterRun timing(*this, s.own_cmd, s.call_layer > 0 && !s.outer_open);
 
+            s.advance_terminal(s.own_cmd);
             if (motion) s.runtime->record_engine(s.own_cmd, engine, s.capture_controls(controls));
             else if (frame.estimate_motion) {
                 TemporalFrame temporal{engine.reset, frame.feature};
@@ -4520,6 +6516,14 @@ bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
 
         }
         vkEndCommandBuffer(s.own_cmd);
+        if (!vk_end_parts(parts)) {   // (nothing of this run is submitted: as a failed submit)
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                log("[nr] D3D11 (ReShade): a command buffer of a network run in parts could not be ended; that frame goes "
+                    "on without NR's work");
+            s.status = "its run could not be recorded (see the log)";
+            return false;
+        }
     } catch (const std::exception& e) {
         s.status = std::string("neural rendering failed: ") + e.what();
         s.failed = true;
@@ -4530,12 +6534,31 @@ bool Session::run_d3d11(const D3D11Frame& frame, const Controls& controls) {
     // Everything the game has recorded goes in front of us - that is what the
     // flush inside the lock is for - and then our submit happens with the queue
     // held, because DXVK shares one VkQueue with everything else in the process.
-    VkResult r;
-    {
+    VkResult r = VK_SUCCESS;
+    PartsGate gate;   // (staged: the parts with a present held - pieces.staged)
+    if (pieces.staged && !parts.empty()) {
+        gate = staged_host_parts_gate();
+        if (!gate.active && gate.now) staged_count(StagedOutcome::closed, gate.now());
+    }
+    bool staged = false;
+    if (gate.active) {   // DXVK's flush on this thread (the game's work first), then its submission lock per submit
+        { QueueAccess::Held flushed(s.access); }
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1; si.pCommandBuffers = &s.own_cmd;
+        bool went = false;
+        staged = vk_submit_parts_staged(s.handles.device, s.access.queue, si, VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO},
+                                        parts, s.own_fence, s.own_marks, gate, s.access.lock_quiet, s.access.unlock_quiet,
+                                        r, went, "own_submit", "D3D11 (ReShade)");
+        if (staged && r == VK_SUCCESS) s.own_cmd_pending = true;
+    }
+    if (!staged) {
         QueueAccess::Held held(s.access);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1; si.pCommandBuffers = &s.own_cmd;
-        r = test_fault("own_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit(s.access.queue, 1, &si, s.own_fence);
+        r = test_fault("own_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+            : vkQueueSubmit(s.access.queue, 1, &si, parts.empty() ? s.own_fence : VK_NULL_HANDLE);
+        if (r == VK_SUCCESS && !parts.empty())   // (the parts, each alone; the fence on the last)
+            r = vk_submit_parts(s.access.queue, VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO}, parts, s.own_fence, "D3D11 (ReShade)");
         if (r == VK_SUCCESS) s.own_cmd_pending = true;
     }
     if (r != VK_SUCCESS) {
@@ -4685,6 +6708,272 @@ void Session::set_vulkan_handles(const DeviceHandles& handles) {
     if (handles.valid()) impl_->handles = handles;
 }
 
+void Session::run_waiting_parts(uint64_t present, VkQueue queue, uint32_t family) {
+    auto& s = *impl_;
+    s.own_part_lists = true;
+    s.part_queue = queue; s.part_family = family;
+    if (present == s.parts_present) return;   // (once a Present: the parts its own recordings leave wait for the next)
+    s.parts_present = present;
+    const auto run = [](std::unique_ptr<frame_reuse::Stage>& r) { if (r && r->pending()) (void)r->advance_now(); };
+    for (auto& item : s.renodx) { run(item.second.reuse); run(item.second.pair_fields.reuse); run(item.second.finishing_reuse); }
+    for (auto& item : s.w2) { run(item.second.reuse); run(item.second.pair_fields.reuse); }
+}
+
+// A waiting frame reuse part (Session::run_waiting_parts): recorded by the stage into a list of the session's, of the
+// session's queue family (its parts' lists are), submitted now on ReShade's queue. False: none went (the stage lets it go).
+bool Session::Impl::submit_part(const std::function<void(VkCommandBuffer)>& record) {
+    if (!part_queue || part_family != access.family || !handles.device) {
+        if (!part_said) {
+            part_said = true;
+            log("[nr] frame reuse (the ReShade route, Vulkan): ReShade's queue %s - a network run in parts cannot go on",
+                part_queue ? "is not of the queue family NR records for" : "was not seen");
+        }
+        return false;
+    }
+    if (!part_pool) {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = part_family;
+        if (vkCreateCommandPool(handles.device, &pci, nullptr, &part_pool) != VK_SUCCESS) { part_pool = {}; return false; }
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = part_pool; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = kPartLists;
+        bool made = vkAllocateCommandBuffers(handles.device, &ai, part_cmd) == VK_SUCCESS;
+        for (int i = 0; made && i < kPartLists; ++i) {
+            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            made = vkCreateFence(handles.device, &fi, nullptr, &part_fence[i]) == VK_SUCCESS;
+        }
+        if (!made) {
+            for (VkFence& f : part_fence) if (f) { vkDestroyFence(handles.device, f, nullptr); f = {}; }
+            vkDestroyCommandPool(handles.device, part_pool, nullptr);
+            part_pool = {};
+            return false;
+        }
+    }
+    const int slot = part_slot;
+    if (!part_fence[slot]) {   // a failed submit's fence that could not be made again (below): made here, or none goes now
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (vkCreateFence(handles.device, &fi, nullptr, &part_fence[slot]) != VK_SUCCESS) { part_fence[slot] = {}; return false; }
+    }
+    if (vkWaitForFences(handles.device, 1, &part_fence[slot], VK_TRUE, 2000000000ull) != VK_SUCCESS) return false;
+    const VkCommandBuffer cmd = part_cmd[slot];
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
+    try {
+        record(cmd);
+    } catch (const std::exception& e) {
+        log("[nr] %s", e.what());
+        vkEndCommandBuffer(cmd);
+        return false;
+    }
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
+    if (vkResetFences(handles.device, 1, &part_fence[slot]) != VK_SUCCESS) return false;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    vkdevice::lock_queue(part_queue);   // (the game's queue calls take it while Even frame pacing holds presents)
+    const VkResult r = test_fault("part_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit(part_queue, 1, &si, part_fence[slot]);
+    vkdevice::unlock_queue(part_queue);
+    if (r != VK_SUCCESS) {   // the fence stays unsignalled: made again signalled so the slot is not waited on for ever
+        vkDestroyFence(handles.device, part_fence[slot], nullptr);
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (vkCreateFence(handles.device, &fi, nullptr, &part_fence[slot]) != VK_SUCCESS) part_fence[slot] = {};
+        return false;
+    }
+    part_slot = (slot + 1) % kPartLists;
+    return true;
+}
+
+void Session::pieces_on_queue(VkQueue queue, uint32_t family, ID3D12CommandQueue* d3d12_queue, std::function<void()> flush) {
+    auto& s = *impl_;
+    s.qp = {};
+    if (!flush || (!queue && !d3d12_queue)) return;
+    if (d3d12_queue) {   // (DIRECT lists: only on a DIRECT queue)
+        const D3D12_COMMAND_QUEUE_DESC d = d3d12_queue->GetDesc();
+        if (d.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+    }
+    s.qp.vk = queue; s.qp.vk_family = family; s.qp.d3d12 = d3d12_queue; s.qp.flush = std::move(flush);
+}
+
+bool Session::Impl::qp_vk_slot() {
+    if (!qp_vk_parts.empty()) return true;   // (checked at this run's first part)
+    if (qp_pool && qp_pool_family != qp.vk_family) {   // ReShade's queue of another family: the ring anew
+        bool idle = true;
+        for (VkFence f : qp_fence) if (f) idle = vkWaitForFences(handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && idle;
+        if (!idle) return false;
+        for (VkFence& f : qp_fence) if (f) { vkDestroyFence(handles.device, f, nullptr); f = {}; }
+        for (auto& v : qp_marks) { for (VkFence f : v) vkDestroyFence(handles.device, f, nullptr); v.clear(); }
+        vkDestroyCommandPool(handles.device, qp_pool, nullptr);
+        qp_pool = {};
+        for (auto& v : qp_vk) v.clear();
+    }
+    if (!qp_pool) {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = qp.vk_family;
+        if (vkCreateCommandPool(handles.device, &pci, nullptr, &qp_pool) != VK_SUCCESS) { qp_pool = {}; return false; }
+        qp_pool_family = qp.vk_family;
+    }
+    VkFence& f = qp_fence[qp_slot];
+    if (!f) {
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (vkCreateFence(handles.device, &fi, nullptr, &f) != VK_SUCCESS) { f = {}; return false; }
+    }
+    return vkWaitForFences(handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS;
+}
+
+bool Session::Impl::qp_d3d12_slot(ID3D12Device* device) {
+    if (!qp_d3d12_parts.empty()) return true;   // (checked at this run's first part)
+    if (qp_d3d12_device && qp_d3d12_device != device) qp_release();   // (another device: its objects go)
+    if (!qp_d3d12_fence) {
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&qp_d3d12_fence)))) { qp_d3d12_fence = nullptr; return false; }
+        qp_d3d12_device = device;
+        qp_d3d12_value = 0;
+        std::fill(std::begin(qp_d3d12_done), std::end(qp_d3d12_done), 0);
+    }
+    if (qp_d3d12_fence->GetCompletedValue() >= qp_d3d12_done[qp_slot]) return true;
+    if (!qp_event) qp_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!qp_event || FAILED(qp_d3d12_fence->SetEventOnCompletion(qp_d3d12_done[qp_slot], qp_event))) return false;
+    return WaitForSingleObject(qp_event, 2000) == WAIT_OBJECT_0;
+}
+
+void Session::Impl::qp_release() {
+    if (qp_pool) {   // nothing freed while the GPU may still run it (not done in 2 s: left as it is)
+        bool idle = true;
+        for (VkFence f : qp_fence) if (f) idle = vkWaitForFences(handles.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS && idle;
+        if (idle) {
+            for (VkFence& f : qp_fence) if (f) { vkDestroyFence(handles.device, f, nullptr); f = {}; }
+        for (auto& v : qp_marks) { for (VkFence f : v) vkDestroyFence(handles.device, f, nullptr); v.clear(); }
+            vkDestroyCommandPool(handles.device, qp_pool, nullptr);
+            qp_pool = {};
+            for (auto& v : qp_vk) v.clear();
+        }
+    }
+    if (qp_d3d12_fence) {
+        bool idle = true;
+        for (uint64_t v : qp_d3d12_done) idle = idle && qp_d3d12_fence->GetCompletedValue() >= v;
+        if (!idle && (qp_event || (qp_event = CreateEventW(nullptr, FALSE, FALSE, nullptr))) &&
+            SUCCEEDED(qp_d3d12_fence->SetEventOnCompletion(qp_d3d12_value, qp_event)))
+            idle = WaitForSingleObject(qp_event, 2000) == WAIT_OBJECT_0;
+        if (idle) {
+            for (auto& v : qp_d3d12) d3d12_release_pieces(v);
+            qp_d3d12_fence->Release();
+            qp_d3d12_fence = nullptr;
+            qp_d3d12_device = nullptr;
+        }
+    }
+    if (qp_event && !qp_d3d12_fence) { CloseHandle(qp_event); qp_event = nullptr; }
+}
+
+Session::Impl::QueuePiecesRun::QueuePiecesRun(Impl& impl, ID3D12Device* d3d12_device) : s(impl), device(d3d12_device) {
+    // (only where the session was asked to - Session::pieces_on_queue - and no host gives parts of its own)
+    if (!s.qp.flush || t_present_pieces || (d3d12_device ? !s.qp.d3d12 : !s.qp.vk)) { s.qp = {}; return; }
+    active = true;
+    s.qp_vk_parts.clear();
+    s.qp_d3d12_parts.clear();
+    if (device) pieces.next_d3d12 = [this]() -> ID3D12GraphicsCommandList* {
+        if (!s.qp_d3d12_slot(device)) return nullptr;
+        return d3d12_piece_begin(device, s.qp_d3d12[s.qp_slot], s.qp_d3d12_parts, "the ReShade route (D3D12)");
+    };
+    else pieces.next_vk = [this]() -> VkCommandBuffer {
+        if (!s.qp_vk_slot()) return VK_NULL_HANDLE;
+        return vk_piece_begin(s.handles.device, s.qp_pool, s.qp_vk[s.qp_slot], s.qp_vk_parts, "the ReShade route (Vulkan)");
+    };
+    pieces.staged = staged_host_parts_possible();   // (the ReShade route's pacer holds a present that can go between the parts:
+                                                    // the parts staged at the end)
+    on.emplace(&pieces);
+}
+
+Session::Impl::QueuePiecesRun::~QueuePiecesRun() {
+    if (!active) return;
+    on.reset();
+    const std::function<void()> flush = std::move(s.qp.flush);
+    const QueuePieces q = s.qp;
+    s.qp = {};
+    if (device) {
+        if (s.qp_d3d12_parts.empty()) return;
+        std::vector<ID3D12GraphicsCommandList*> parts;
+        parts.swap(s.qp_d3d12_parts);
+        if (!d3d12_close_parts(parts)) {   // (its recording lost: the parts never run - the network starts afresh)
+            if (!s.qp_said) { s.qp_said = true; log("[nr] the ReShade route (D3D12): a list of a network run in parts could not be closed; that frame's later parts did not run"); }
+            nr::gpu::split_runs_abandoned.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
+        PartsGate gate;   // (staged: the parts with a present held - pieces.staged)
+        if (pieces.staged) {
+            gate = staged_host_parts_gate();
+            if (gate.active && !s.qp_event) s.qp_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (gate.active && !s.qp_event) {
+                gate.active = false;
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    log("[nr] the ReShade route (D3D12): the parts' event could not be made: the network's parts go to the "
+                        "GPU at once (the held present waits for all of them)");
+            }
+            if (!gate.active && gate.now) staged_count(StagedOutcome::closed, gate.now());
+        }
+        if (gate.active)   // (ReShade's list - the run's first part - goes first: the head)
+            d3d12_execute_parts_staged(q.d3d12, flush, parts, s.qp_d3d12_fence, s.qp_event, s.qp_d3d12_value, gate,
+                                       "the ReShade route (D3D12)");
+        else {
+            flush();   // ReShade's list - the run's first part - goes first
+            d3d12_execute_parts(q.d3d12, parts);
+        }
+        const uint64_t v = ++s.qp_d3d12_value;
+        if (SUCCEEDED(q.d3d12->Signal(s.qp_d3d12_fence, v))) s.qp_d3d12_done[s.qp_slot] = v;
+        s.qp_slot = (s.qp_slot + 1) % kQpSlots;
+        return;
+    }
+    if (s.qp_vk_parts.empty()) return;
+    std::vector<VkCommandBuffer> parts;
+    parts.swap(s.qp_vk_parts);
+    if (!vk_end_parts(parts) || vkResetFences(s.handles.device, 1, &s.qp_fence[s.qp_slot]) != VK_SUCCESS) {
+        if (!s.qp_said) { s.qp_said = true; log("[nr] the ReShade route (Vulkan): a command buffer of a network run in parts could not be ended; that frame's later parts did not run"); }
+        nr::gpu::split_runs_abandoned.fetch_add(1, std::memory_order_acq_rel);
+        return;
+    }
+    PartsGate gate;   // (staged: the parts with a present held - pieces.staged)
+    if (pieces.staged) {
+        gate = staged_host_parts_gate();
+        if (!gate.active && gate.now) staged_count(StagedOutcome::closed, gate.now());
+    }
+    VkResult r = VK_SUCCESS;
+    bool staged = false;
+    if (gate.active) {   // (ReShade's list - the run's first part - flushed after the mark before it; the head: its mark)
+        const VkQueue vq = q.vk;
+        bool went = false;
+        staged = vk_submit_parts_staged(s.handles.device, vq, VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO},
+                                        VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO}, parts, s.qp_fence[s.qp_slot],
+                                        s.qp_marks[s.qp_slot], gate, [vq] { vkdevice::lock_queue(vq); },
+                                        [vq] { vkdevice::unlock_queue(vq); }, r, went, nullptr, "the ReShade route (Vulkan)",
+                                        flush);
+        if (staged && !went) {   // (the mark after ReShade's list did not go: nor did the parts)
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                log("[nr] the ReShade route (Vulkan): a part of a network run in parts could not be submitted (%d); that "
+                    "frame's later parts did not run (the network starts afresh)", int(r));
+            nr::gpu::split_runs_abandoned.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
+    if (!staged) {
+        flush();   // ReShade's list - the run's first part - goes first
+        vkdevice::lock_queue(q.vk);   // (the game's queue calls take it while Even frame pacing holds presents)
+        r = vk_submit_parts(q.vk, VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO}, parts, s.qp_fence[s.qp_slot],
+                            "the ReShade route (Vulkan)");
+        vkdevice::unlock_queue(q.vk);
+    }
+    if (r != VK_SUCCESS) {   // the fence stays unsignalled: made again signalled so the slot is not waited on for ever
+        vkDestroyFence(s.handles.device, s.qp_fence[s.qp_slot], nullptr);
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (vkCreateFence(s.handles.device, &fi, nullptr, &s.qp_fence[s.qp_slot]) != VK_SUCCESS) s.qp_fence[s.qp_slot] = {};
+    }
+    s.qp_slot = (s.qp_slot + 1) % kQpSlots;
+}
+
 VkImageView Session::vulkan_output_view() const { return impl_->vk_output_view; }
 
 VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
@@ -4713,7 +7002,7 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
         if (frame.renodx->settings.nr_enabled && !s.renodx_runtime(controls, nw, nh, &renodx_controls))
             return VK_NULL_HANDLE;
         if (!(renodx_stage = s.renodx_stage(frame.feature, frame.width, frame.height, nw, nh, frame.colour_format,
-                                            *frame.renodx)))
+                                            *frame.renodx, frame.motion_width, frame.motion_height)))
             return VK_NULL_HANDLE;
     } else if (frame.wilsjo2) {
         if (!s.wilsjo2_prepare(*frame.wilsjo2, frame.feature, frame.width, frame.height, frame.colour_format,
@@ -4736,6 +7025,9 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
     colour.width = frame.width; colour.height = frame.height;
     colour.before = colour.after = frame.in_place ? frame.colour_layout : VK_IMAGE_LAYOUT_GENERAL;
     if (frame.in_place) colour.usage = frame.colour_usage;
+    // (the .asi, a dynamic resolution) an image of its own larger than the picture: its extent (read through copies)
+    const auto vk_extent = [](ColourFrame& c, uint32_t iw, uint32_t ih) { if (iw || ih) { c.image_width = std::max(iw, c.width); c.image_height = std::max(ih, c.height); } };
+    if (frame.in_place) vk_extent(colour, frame.colour_image_width, frame.colour_image_height);
 
     EngineFrame engine{};
     engine.colour = colour;
@@ -4749,14 +7041,17 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
         engine.colour.image = frame.colour;
         engine.colour.before = engine.colour.after = frame.colour_layout;
         engine.colour.usage = frame.colour_usage;
+        vk_extent(engine.colour, frame.colour_image_width, frame.colour_image_height);
         engine.target = colour;
         engine.target.image = frame.output;
         engine.target.before = engine.target.after = frame.output_layout;
         engine.target.usage = frame.output_usage;
+        engine.target.image_width = engine.target.image_height = 0;
+        vk_extent(engine.target, frame.output_image_width, frame.output_image_height);
     }
     engine.feature = frame.feature;
     engine.reset = frame.reset;
-    if (s.resized(frame.feature, frame.width, frame.height) && !s.carry(cmd, frame.feature)) engine.reset = true;
+    s.resized(frame.feature, frame.width, frame.height);   // (the network's history: FeatureOwners in Runtime::record)
     engine.motion_scale_x = frame.motion_scale_x;
     engine.motion_scale_y = frame.motion_scale_y;
     engine.depth_inverted = frame.depth_inverted;
@@ -4769,6 +7064,15 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
         engine.motion.usage = frame.motion_usage;
         engine.motion_texture_width = engine.motion.width; engine.motion_texture_height = engine.motion.height;
         apply_guide_subrect(&engine.motion, frame.motion_subrect, "motion-vector", &engine.motion_x, &engine.motion_y);
+    }
+    if (frame.history) {   // a wilsjo2 layer's Interleaved pass: the history it made (GENERAL)
+        engine.history.image = frame.history;
+        engine.history.format = frame.history_format;
+        engine.history.width = frame.history_width;
+        engine.history.height = frame.history_height;
+        vk_extent(engine.history, frame.history_image_width, frame.history_image_height);
+        engine.history.before = engine.history.after = VK_IMAGE_LAYOUT_GENERAL;
+        engine.history.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     }
     if (frame.depth) {
         engine.depth.image = frame.depth;
@@ -4784,8 +7088,11 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
         ColourFrame in{};
         in.image = frame.colour; in.format = frame.colour_format; in.width = frame.width; in.height = frame.height;
         in.before = in.after = frame.colour_layout; in.usage = frame.colour_usage;
+        vk_extent(in, frame.colour_image_width, frame.colour_image_height);
         engine.colour = in;
         bool ran = false;
+        Impl::QueuePiecesRun queue_pieces(s, nullptr);
+        Impl::PieceScope piece_scope(s, s.vk_piece_next());   // (PresentPieces: an unsplit network's parts, as below)
         try {
             OwnOuterRun timing(*this, cmd, s.call_layer > 0 && !s.outer_open);
             ran = s.record_wilsjo2(cmd, in, engine, w2_controls, *frame.wilsjo2);
@@ -4801,10 +7108,13 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
         ColourFrame in{}, out{};
         in.image = frame.colour; in.format = frame.colour_format; in.width = frame.width; in.height = frame.height;
         in.before = in.after = frame.colour_layout; in.usage = frame.colour_usage;
+        vk_extent(in, frame.colour_image_width, frame.colour_image_height);
         const bool to_output = !frame.in_place && frame.output;
         out = in;
         if (to_output) {
             out.image = frame.output; out.before = out.after = frame.output_layout; out.usage = frame.output_usage;
+            out.image_width = out.image_height = 0;
+            vk_extent(out, frame.output_image_width, frame.output_image_height);
         }
         ColourFrame exposure{};
         const ColourFrame* ex = nullptr;
@@ -4814,6 +7124,10 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
             exposure.before = exposure.after = VK_IMAGE_LAYOUT_GENERAL;
             ex = &exposure;
         }
+        // (PresentPieces) the host's further command buffers for an unsplit frame reuse network run's parts: the run goes on
+        // in the last one handed (the host's continuation, PresentPieces::last_vk); the ReShade route's: the session's own
+        Impl::QueuePiecesRun queue_pieces(s, nullptr);
+        Impl::PieceScope piece_scope(s, s.vk_piece_next());
         if (!s.record_renodx(cmd, *renodx_stage, in, out, engine, renodx_controls, *frame.renodx, ex)) return VK_NULL_HANDLE;
         return out.image;
     }
@@ -4834,6 +7148,7 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
     if (frame.in_place) {
         try {
 
+            s.advance_terminal(cmd);
             if (frame.motion) s.runtime->record_engine(cmd, engine, s.capture_controls(controls));
             else s.runtime->record(cmd, colour, s.capture_controls(controls), engine.reset);
 
@@ -4866,6 +7181,7 @@ VkImage Session::run_vulkan(const DeviceHandles& handles, VkCommandBuffer cmd,
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0, 0, nullptr, 0, nullptr, 1, &b);
 
+        s.advance_terminal(cmd);
         if (frame.motion) s.runtime->record_engine(cmd, engine, s.capture_controls(controls));
         else s.runtime->record(cmd, colour, s.capture_controls(controls), engine.reset);
 

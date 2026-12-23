@@ -1,49 +1,49 @@
 {
  "tr1080": {
-  "psnr_db": 45.47,
-  "edit_corr": 0.9942,
+  "psnr_db": 45.62,
+  "edit_corr": 0.9944,
   "mean_diff_255": [
-   0.287,
-   0.388,
-   0.382
+   0.299,
+   0.398,
+   0.388
   ],
-  "rms_255": 1.359,
+  "rms_255": 1.335,
   "edit_rms_real": 12.15,
-  "edit_rms_ours": 12.19,
-  "pct_pixels_within_1_255": 66.3,
-  "ssim": 0.99601,
+  "edit_rms_ours": 12.21,
+  "pct_pixels_within_1_255": 66.37,
+  "ssim": 0.99607,
   "noNR_psnr_db": 26.44,
   "noNR_ssim": 0.96186
  },
  "tr1440": {
-  "psnr_db": 47.71,
-  "edit_corr": 0.995,
+  "psnr_db": 47.93,
+  "edit_corr": 0.9953,
   "mean_diff_255": [
-   0.048,
-   0.088,
-   0.119
+   0.057,
+   0.095,
+   0.123
   ],
-  "rms_255": 1.049,
+  "rms_255": 1.024,
   "edit_rms_real": 10.48,
-  "edit_rms_ours": 10.39,
-  "pct_pixels_within_1_255": 79.79,
-  "ssim": 0.99676,
+  "edit_rms_ours": 10.4,
+  "pct_pixels_within_1_255": 79.89,
+  "ssim": 0.9968,
   "noNR_psnr_db": 27.72,
   "noNR_ssim": 0.96826
  },
  "tr4k": {
-  "psnr_db": 49.02,
-  "edit_corr": 0.9954,
+  "psnr_db": 49.11,
+  "edit_corr": 0.9955,
   "mean_diff_255": [
-   0.065,
-   0.049,
-   0.042
+   0.068,
+   0.052,
+   0.044
   ],
-  "rms_255": 0.903,
+  "rms_255": 0.894,
   "edit_rms_real": 9.37,
   "edit_rms_ours": 9.37,
-  "pct_pixels_within_1_255": 85.75,
-  "ssim": 0.99696,
+  "pct_pixels_within_1_255": 85.81,
+  "ssim": 0.99698,
   "noNR_psnr_db": 28.69,
   "noNR_ssim": 0.97274
  }

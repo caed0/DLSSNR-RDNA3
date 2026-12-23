@@ -41,7 +41,7 @@ list with `GetModuleHandleW` (never `LoadLibrary`) and routes through its export
 | **`nvngx.dll_dlssnr.dll`** | **the forwarder, for the older lineage** | same |
 | **`nvngx_dlssnr.dll`** | **a byte copy of the forwarder** | same |
 | `vulkan-1.dll` | exports forwarded to `winevulkan.dll`, as Proton's own `vulkan-1.dll`; keeps OptiScaler's menu working when Proton loads a native Vulkan loader (not installed when the game brings its own) | `linux/vulkan-loader/vulkan1_forwarder.c`, built by `linux/build/build_package.sh` |
-| `dlssnr-amd/` | the models, the network's SPIR-V, the pipeline cache, int4 mixed's network and Vulkan layer, NR Control's Vulkan layer | `linux/build/build_package.sh`'s package |
+| `dlssnr-amd/` | the models, the network's SPIR-V, the pipeline cache, the int4 levels' networks and Vulkan layer, NR Control's Vulkan layer | `linux/build/build_package.sh`'s package |
 | `dlssnr-amd.ini` | our own settings: `[Network]`, `[Preprocess]`, `[RenoDX]`, `[Log]` | written at install |
 
 The package's `install.sh <game-dir> optiscaler` does all of it. (`install_optiscaler_nr.sh` in this
@@ -154,7 +154,7 @@ NvngxPath=<game-dir>\dlssnr_core.dll
 - `[DlssNr] WhitePointSource=1` — the white point from the game's own exposure (the 1x1 exposure
   texture and pre-exposure it hands DLSS), as v0.8.4 did by default. v0.8.5 made 0, a fixed paper
   white, the default; a game that supplies its exposure then gets a different picture (upstream
-  issue #96: "NR does nothing" until "game exposure" is chosen). A frame without a valid exposure
+  issue 96: "NR does nothing" until "game exposure" is chosen). A frame without a valid exposure
   texture falls back to the paper white either way. v0.8.4's ini has no such key (1 is its built-in
   default), so the key is optional: rewritten where present, not an error where absent.
 - `[Spoofing]` stays at the release's `auto` values: `StreamlineSpoofing` is true, `Dxgi` is true on

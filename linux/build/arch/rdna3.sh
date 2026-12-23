@@ -1,4 +1,4 @@
-# RDNA3 (RX 7000, gfx11): no FP8, so e4m3 values travel as FP16 through the f16 WMMA, wave32.
+# RDNA3 (gfx11): no FP8, so e4m3 values travel as FP16 through the f16 WMMA, wave32.
 # The network in linux/shaders/rdna3/.
 # Sourced by build_package.sh, build_optiscaler_nr.sh and assemble_product_data.sh.
 #
@@ -6,8 +6,8 @@
 # shader-constants.txt disagrees with the defines below. The shaders are built by
 # `python3 linux/build/build_network.py rdna3` from linux/shaders/rdna3/pipelines.json.
 NR_GPU_ARCH=rdna3
-# linux/data/int4/<this>/: the int4 mixed option's tables. They are calibrated on the FP8 network and this build reproduces
-# its e4m3 values, so the RDNA4 tables apply as they are: the weights made from them have the same SHA-256.
+# linux/data/CC_*/<this>/: the int4 layers' tables. They are calibrated on the FP8 network and this build reproduces its
+# e4m3 values, so the RDNA4 tables apply as they are: the weights made from them have the same SHA-256.
 NR_INT4_DATA=rdna4
 NR_PRODUCT_SPV=build/linux/rdna3/network
 NR_PRODUCT_DEFINES=(
@@ -23,4 +23,4 @@ NR_PRODUCT_DEFINES=(
     -DNR_TCHAIN_TILES=1
 )
 # The model pack's file name inside dlssnr-amd/ (linux/src/core/nr_runtime.cpp).
-NR_MODEL_NAME=dlssnr.bin
+NR_MODEL_NAME=CC_SILVER_AARDWOLD.bin

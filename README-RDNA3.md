@@ -6,54 +6,47 @@ Everything in the [main README](README.md) that is not about the card still appl
 warnings: this is an early project, do not use it in online games with anti-cheat, and it comes
 without warranty.
 
-- **Tested only on an RX 7900 XTX** (Mesa 26.2.3, RADV). Other RDNA3 cards should work and are untested.
+- Based on upstream v0.1.1-alpha-hotfix, with all of its networks: `CC_SMALL_FP8` (the default), `CC_SILVER_AARDWOLD`,
+  and [the optimized ones](#the-optimized-networks) at every level.
+- **Tested on an RX 7900 XT** (Mesa 27.0.0-devel, RADV) with the checks below. Earlier versions of this port were
+  tested on an RX 7900 XTX (Mesa 26.2.3), and in one game ([below](#in-game-results)). Other RDNA3 cards should work and are untested.
+- **Not tried in a game on RDNA3 yet:** what upstream added after 0.0.8 around the network - frame reuse, Even frame
+  pacing, Anti-Latency, HDR formats, NR Control with NVIDIA Streamline. That code is upstream's, unchanged.
 - Verified on single frames against NVIDIA's own output, with the frames and settings of
-  [docs/ngx-verification](docs/ngx-verification/NGX-VERIFICATION.md): 45.47 dB at 1080p, 47.71 dB at
-  1440p and 49.02 dB at 4K, against 45.56, 47.99 and 49.06 dB for the RDNA4 build. Moving sequences
-  have not been run on RDNA3.
-- The package also carries the optional [int4 mixed](#int4-mixed-optional) network: 7 to 8 % less time a
-  frame for 3.5 to 5.4 dB less against NVIDIA's output. The installer asks; the default is the network above.
+  [docs/ngx-verification](docs/ngx-verification/NGX-VERIFICATION.md), at 1080p / 1440p / 4K: `CC_SMALL_FP8`
+  49.43 / 49.55 / 50.62 dB (RDNA4: 49.15 / 49.40 / 50.59), `CC_SILVER_AARDWOLD` 45.62 / 47.93 / 49.11 dB
+  (RDNA4: 45.56 / 47.99 / 49.06). Moving sequences have not been run on RDNA3.
+- This port's own temporal reuse (`[Reuse]` Every and Gate) is gone: upstream's Frame reuse, Unidirectional, does the
+  same with 1 to 7 reused frames (main README, Frame reuse).
 
 ## What it costs
 
-The network's time per frame on an RX 7900 XTX, one pass, measured from submit to completion
-(`linux/test/check_rdna3.py --perf`):
+The network's time per frame on an RX 7900 XT, one pass, wall time from submit to completion (medians of three runs of
+40 passes, a desktop running beside them), and PSNR against NVIDIA's output of the same model:
 
-| | 720p | 1080p | 1440p | 4K |
-| --- | --- | --- | --- | --- |
-| RDNA3 (this branch) | 8.5 ms | 15 ms | 26 ms | 56 ms |
-| RDNA3, [int4 mixed](#int4-mixed-optional) | | 13.3 ms | 22.8 ms | 50.8 ms |
-| RDNA3, first working version | | 30 ms | 54 ms | 116 ms |
-| RDNA4, RX 9070 XT (main README) | | 5.6 ms | 9.7 ms | 21.9 ms |
-
-That is about 2.6 times the RDNA4 cost. 1280x720 has 44 % of the pixels of 1080p and takes 57 % of
-the time, so the cost does not fall in step with the pixel count. There is no NVIDIA output at 720p to
-score against, so that column is time only. The part of the frame the game itself needs is on top of this.
-Running the network at a lower resolution than the frame is the lever for 4K: `model_scale` in
-`dlssnr-amd.ini` ("Model resolution" on the add-on's page in the game, 25 to 100 %) runs the network on a
-smaller copy of the frame and carries its edit back onto the full-resolution frame. At 4K:
-
-| Model resolution | Network extent (about) | Time | PSNR vs NVIDIA's full-resolution output |
+| | 1080p | 1440p | 4K |
 | --- | --- | --- | --- |
-| 100 % | 3840x2160 | 56 ms | 49.02 dB |
-| 75 % | 2880x1620 | 34 ms | 39.39 dB |
-| 50 % | 1920x1080 | 16 ms | 35.29 dB |
-| 37.5 % | 1440x810 | 11 ms | 33.83 dB |
-| 25 % | 960x540 | 8 ms | 32.66 dB |
+| `CC_SMALL_FP8` (the default) | 10.6 ms, 49.43 dB | 17.2 ms, 49.55 dB | 38.0 ms, 50.62 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Quality | 9.8 ms, 46.55 dB | 16.0 ms, 46.70 dB | 34.8 ms, 47.88 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Performance | 9.6 ms, 46.09 dB | 15.6 ms, 45.19 dB | 32.7 ms, 44.78 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 8.9 ms, 44.54 dB | 15.0 ms, 43.94 dB | 30.9 ms, 43.15 dB |
+| `CC_SILVER_AARDWOLD` | 17.7 ms, 45.62 dB | 30.7 ms, 47.93 dB | 67.1 ms, 49.11 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 16.4 ms, 44.69 dB | 28.4 ms, 46.47 dB | 62.1 ms, 46.82 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 15.8 ms, 43.41 dB | 27.4 ms, 45.99 dB | 60.2 ms, 46.11 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 15.4 ms, 43.67 dB | 26.8 ms, 45.46 dB | 58.7 ms, 45.30 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 15.0 ms, 42.57 dB | 26.1 ms, 44.15 dB | 57.2 ms, 44.82 dB |
 
-The edit of a network run below the frame's size is stronger than the full-size run's (at half size its RMS
-is about a third higher, and it is contrast, not detail), so the transfer pass scales it by
-`0.49 + 0.52 * model_scale`; that fit is worth 1.0 dB at 75 %, 2.4 dB at 50 %, 2.9 dB at 37.5 % and 3.5 dB at
-25 %, and costs no time. The rest of the loss is the network itself: a perfectly band-limited copy of the full-size
-edit would score 46 to 47 dB at 50 %, so the loss is in what the network does at the smaller size, not in the upsampling.
+The two models are scored against different NVIDIA outputs, so their dB are not one scale. An RX 7900 XTX is faster:
+9.6 / 15.3 / 32.3 ms for `CC_SMALL_FP8` and 14.8 / 25.2 / 56.1 ms for `CC_SILVER_AARDWOLD`, measured before this update,
+which did not change either network's time (measured before and after on the RX 7900 XT). An RX 9070 XT (RDNA4) takes
+12.67 ms for `CC_SMALL_FP8` at 4K. The part of the frame the game itself needs is on top of this.
 
-The PSNR column compares against NVIDIA's output at full resolution, so it measures how much of the
-network's fine detail is lost, not how the frame looks; at 50 % the colour, contrast and edge treatment
-of the full-resolution output are kept and fine texture is slightly softer. The network needs about
-5.3 GB of video memory at 4K, twice what the RDNA4 build uses for the same values.
+Running the network at a lower resolution than the frame is the lever for 4K: Resolution in NR Control
+(`NRResolutionScale` for the RenoDX style, `model_scale` for the wilsjo2 style). Frame reuse is the other: the network
+then runs on part of the frames only.
 
-The matrix work itself is about 38 ms at 4K. Native 4K at a playable frame rate is
-out of reach on this card with this network; a model resolution of 50 % or lower is the setting to use.
+The FP16 twins (below) make the network's working memory and weights three times the RDNA4 build's: at 4K 2.1 GB for
+`CC_SMALL_FP8` and 2.5 GB for `CC_SILVER_AARDWOLD`, images not counted.
 
 ## Companion project
 
@@ -91,14 +84,15 @@ operand built from an accumulator puts (own, partner) into every pair, so the up
 pair swapped, and the host stores the odd rows of the weight tiles such operands meet with their k pairs
 swapped (`kswap` in `shader-constants.txt`; `NR_OP_KSWAP` in `fswin_t.comp`). A build that answers the
 probe differently cannot run these kernels. The host keeps an FP16 twin of the activation arena and of the weights next to the
-byte arenas, indexed like them, and binds it to every binding whose block holds e4m3 data. Raw 32-bit
+byte arenas, indexed like them, and binds it to every binding whose block holds e4m3 data. A twin belongs to the arena it
+shadows and is shared, zeroed, freed and made again with it (`nr_graph.cpp` `use_twins`; `linux/test/run_memory`). Raw 32-bit
 views of an arena (tile counters, sync words, scale tables) live at alias binding 16 plus the arena's
 binding and always get the arena itself.
 
 ## What made it faster
 
 Everything below is verified with `linux/test/check_rdna3.py` and, except where stated, the pictures are
-bit-identical before and after. 4K network time, ms:
+bit-identical before and after. 4K network time of `CC_SILVER_AARDWOLD` on an RX 7900 XTX, ms:
 
 | Step | Before | After |
 | --- | --- | --- |
@@ -125,7 +119,7 @@ What mattered, most important first:
 
 ## Where the time goes now, and the floor
 
-The network is about 3.5 TFLOP at 4K. At the 123 TFLOPS matrix peak that is 28 ms, and 38 ms at a
+`CC_SILVER_AARDWOLD` on an RX 7900 XTX: the network is about 3.5 TFLOP at 4K. At the 123 TFLOPS matrix peak that is 28 ms, and 38 ms at a
 realistic 75 %, against 56 ms now. By family at 4K (ms of the frame, share of the matrix peak reached):
 
 | Kernels | ms | Peak reached |
@@ -139,30 +133,21 @@ realistic 75 %, against 56 ms now. By family at 4K (ms of the frame, share of th
 The C=64 runs are limited by LDS occupancy (8 KB a wave, four waves a SIMD) and cannot be raised exactly:
 both 64-token buffers are live in the same stage and every wave reads both.
 
-## int4 mixed (optional)
+## The optimized networks
 
-The main project's second network, ported: the heavy matrices of the ViT (the FFN and the QKV), of the C=512
-attention (the QKV) and of the C=256 and C=128 Swin runs (the MLP expansion and the Q, K, V products) run in
-int4, the Swin activations use a hard-swish folded into the next weights, and the rest is the default
-network. Its picture is not the default network's: the tables (`linux/data/int4/rdna4`, 1,112 game frames
-of calibration) are what define it. The installer asks (`--int4`, `--no-int4`; Enter is no), makes the weights
-from your model on your machine, checks them against the pinned SHA-256 and prints the two launch options the
-Vulkan layer needs (`VK_ADD_LAYER_PATH`, `VK_INSTANCE_LAYERS`); Ctrl+F11 in game switches between the two
-networks; `[Int4Mixed]` in `dlssnr-amd.ini`. RDNA3 makes the same weights as RDNA4: the tables are calibrated on
-the FP8 network, whose e4m3 values this build reproduces, and `dlssnr-int4.bin` has the same SHA-256.
+Upstream's faster versions of the two models (main README, `CC_SMALL_FP8_OPTIMIZED` and `CC_SILVER_AARDWOLD_OPTIMIZED`),
+with every level of their optimized layers. They replace this port's int4 mixed network, as they did upstream. Their
+weights are made at install from your model and are the same files as on RDNA4, checked against the same SHA-256; the
+int4 tables are calibrated on the FP8 network, whose e4m3 values this build reproduces.
 
-Against the default network (RX 7900 XTX, `linux/test/check_rdna3_int4.py --perf`, wall time of the network):
+What is different from RDNA4 (`linux/shaders/rdna3/pipelines-CC_*.json`): the int4 Swin runs keep one hidden row group at
+a time, the int4 ViT layers load two record banks instead of four, and `CC_SILVER_AARDWOLD_OPTIMIZED`'s Ultra Performance
+runs the encoder's C=256 layers on a pipeline of their own (`fswin256q`).
 
-| | 1080p | 1440p | 4K |
-| --- | --- | --- | --- |
-| default | 14.8 ms, 45.47 dB | 25.2 ms, 47.71 dB | 56.1 ms, 49.02 dB |
-| int4 mixed | 13.3 ms, 41.92 dB | 22.8 ms, 43.36 dB | 50.8 ms, 43.62 dB |
+They gain less than on RDNA4: at 4K 8 / 14 / 19 % for `CC_SMALL_FP8_OPTIMIZED`'s three levels and 7 / 10 / 13 / 15 % for
+`CC_SILVER_AARDWOLD_OPTIMIZED`'s four.
 
-The dB are PSNR against NVIDIA's own output. At 50 % model resolution at 4K the frame takes 13.7 ms instead of 15.0.
-The ViT's own kernels go from 3.8 to 2.4 ms at 4K; the C=256 Swin runs gain only 5 to 6 % (4.8 to 4.5 and 4.6 to
-4.3 ms), where the matrix time they hold would allow far more: they are at the register limit (see below).
-
-How it runs on gfx11:
+How the int4 layers run on gfx11:
 
 - **The instruction.** gfx11 has `v_wmma_i32_16x16x16_iu4`, K = 16, and it runs at twice the rate of iu8 and f16:
   249 against 131 to 134 TOPS (`linux/test/wmma_rate/run.sh`). gfx12 has the K = 32 form instead, a one-byte opcode
@@ -178,7 +163,7 @@ How it runs on gfx11:
   register and broke whenever the compiler spilled between the two; the mark is in the instruction. The
   rewrite counts the marked and the unmarked and refuses a pipeline where they differ, and it matches the whole
   WMMA encoding, not the opcode word alone: that pattern also appeared twice in a 2,688-WMMA kernel's data.
-- **Records.** The weight and activation records are upstream's (512 bytes, slot l is row l%16, bytes 8(l/16)..+7 of
+- **Records.** The weight and activation records are RDNA4's (512 bytes, slot l is row l%16, bytes 8(l/16)..+7 of
   two steps); a gfx11 lane loads slots r and r + 16, whose first halves make fragment 0 and second halves fragment 1.
   An accumulator component is channel 2c + l/16, not 8(l/16) + c, so the folds index that way and the
   wave-wide epilogue goes through `nr_rows8` first.
@@ -189,34 +174,14 @@ How it runs on gfx11:
   order.
 - **Registers.** An FP16 fragment is twice an FP8 one, so the int accumulators are kept to one hidden row group at
   a time (`NR_EXPAND_GROUP=1`, one token tile at a time in the expansion), and the loops that would hoist the weight
-  loads are kept from it. 700 scratch instructions remain in the two 256-thread runs (280 in the default network).
+  loads are kept from it. 700 scratch instructions remain in the two 256-thread runs (280 without int4).
   Doing the Q and K products one token tile at a time as well spilled more.
 
-Limits: int4 mixed needs the persistent kernels (the hard-swish fold and the layer-by-layer C=128 pipelines do not
-go together; the runtime refuses it), `VK_KHR_pipeline_binary` and `VK_KHR_maintenance5` on the game's device
-(the layer adds them), and the first start takes longer (the rewritten pipelines are cached in
-`dlssnr-amd/int4/pipeline-binaries`). `check_rdna3_int4.py` has the checks; it has not been run in a game yet.
-
-## The small model (310.9.16's default)
-
-nvngx_dlssnr.dll 310.9.16 holds a second, smaller network (`WEIGHTS_CC_SMALL_FP8`: 31 blocks and 76 layers
-against 71 and 152) and uses it by default. Upstream's loader runs it here unchanged: the same layer families at
-the same widths, on the same shaders. The installer makes `dlssnr-small.bin` from the 310.9.16 DLL, installs both
-models and sets `[Network] Model` in `dlssnr-amd.ini` (`small` by default, `original` for the 310.8.0 model); there
-is no int4 mixed for the small model.
-
-Against NVIDIA's own output of the 310.9.16 DLL (`docs/ngx-verification/310.9.16`), and the network time on an
-RX 7900 XTX (`linux/test/check_rdna3_small.py --perf`, wall time of the network):
-
-| | 1080p | 1440p | 4K |
-| --- | --- | --- | --- |
-| 310.8.0 model | 14.8 ms, 45.47 dB | 25.2 ms, 47.71 dB | 56.1 ms, 49.02 dB |
-| small model | 9.6 ms, 49.36 dB | 15.3 ms, 49.45 dB | 32.3 ms, 50.58 dB |
-| small model, RDNA4 (upstream) | | | 49.15 / 49.40 / 50.59 dB |
-
-The 310.8.0 row is scored against NVIDIA's 310.8.0 output, the small model's against its own, so the dB figures
-are not one scale. `check_rdna3_small.py --model dlssnr-small.bin` checks the pictures and every layer against a
-golden.
+Limits: the int4 levels need `VK_KHR_pipeline_binary` and `VK_KHR_maintenance5` on the game's device (the OptiScaler route
+adds them itself; on the ReShade routes the Vulkan layer in the launch options the installer prints does), and their
+first start takes longer (the rewritten pipelines are cached in the level's `pipeline-binaries/`). `NR_NO_PERSIST=1`, a
+diagnostic, gives a wrong picture at `CC_SILVER_AARDWOLD_OPTIMIZED`'s Balanced and Performance: `fswin256` then also runs
+decoder layers that have no int4 tables.
 
 ## What did not work
 
@@ -243,8 +208,8 @@ Each of these looked promising and did not pay off.
 - INT8 matrix instructions instead of FP16: on RDNA3 they are not faster. `linux/test/wmma_rate/run.sh` times
   16x16x16 cooperative-matrix multiplies on an RX 7900 XTX and gets 131 to 135 TFLOPS in f16 and 132 to 140 TOPS
   in int8, so int8 would only change the memory traffic, and a simulated int8 network loses 1 to 2.6 dB
-  against NVIDIA. The iu4 form of the same multiply is twice as fast, which is what [int4 mixed](#int4-mixed-optional)
-  uses.
+  against NVIDIA. The iu4 form of the same multiply is twice as fast, which is what [the int4 layers](#the-optimized-networks)
+  use.
 - Other tile shapes for the `gemmprojw` GEMM that keep the host's 64x128 tile: the best gains 0.15 ms on
   one of its two uses and loses 0.4 ms on the other. The frame time itself varies by about 0.1 ms from
   run to run.
@@ -289,7 +254,7 @@ glslang: `fetch_deps.sh` puts glslang 16.5.0 into `toolchain/`, the build uses t
 reproducible only with it.
 
 ```
-git clone <this repository> && cd DLSSNR-AMD && git checkout rdna3
+git clone <this repository> && cd DLSSNR-RDNA3 && git checkout rdna3
 bash fetch_deps.sh                        # pinned third-party sources and glslang 16.5.0 -> toolchain/, artifacts/ref/
 bash linux/build/build_vulkan_loader.sh   # the patched Vulkan loader the vulkan and dx9 routes ship
 NR_GPU=rdna3 bash linux/build/build_package.sh
@@ -306,52 +271,56 @@ ReShade add-on, the OptiScaler DLLs and the model tools, and writes
   agree (`shader-constants.txt` ties them together) and the runtime refuses a shader folder that does not.
   Without it the build is the RDNA4 one.
 - The package carries no model; `install.sh --dll` extracts it from your own DLL. To build one with a model
-  you extracted yourself, for your own use, set `NR_MODEL=/path/to/dlssnr.bin`. Do not share it.
-- `NR_ARCH=i686` builds the 32-bit package for 32-bit games. It has no OptiScaler route and has not been
-  built or run on RDNA3.
-- Only the network shaders: `python3 linux/build/build_network.py rdna3 --out build/linux/rdna3/network`.
-- `windows/` is not part of this port.
+  you extracted yourself, for your own use, set `NR_MODEL_SILVER_AARDWOLD=/path/to/CC_SILVER_AARDWOLD.bin` and
+  `NR_MODEL_SMALL_FP8=/path/to/CC_SMALL_FP8.bin`. Do not share it.
+- `NR_ARCH=i686` builds the 32-bit package for 32-bit games. It has no OptiScaler route; it builds
+  and has not been run on RDNA3.
+- Only the network shaders: `python3 linux/build/build_network.py rdna3`, with `--network <name>` for an optimized one.
+- `windows/` is not part of this port. Upstream's own RDNA3 support there (`windows/shaders/rdna3`, run as machine code
+  made in advance) started from this port's shaders; the optimized networks' RDNA3 shaders here come back from it.
 
 ## Installing
 
 Unpack the package, then point the installer at the folder with the game's exe and at the zip:
 
 ```
-bash install.sh "<folder with the game's exe>" reshade --dll streamline.zip
+bash install.sh "<folder with the game's exe>" optiscaler --dll streamline.zip
 ```
 
-The routes are the main project's: `optiscaler` for games with a DLSS, FSR or XeSS option, `reshade` for
-D3D10/11/12 games without one, `vulkan` for Vulkan and D3D9 games. The installer prints the Steam launch
-options for the route (`WINEDLLOVERRIDES="dxgi=n,b" %command%` for `reshade`) and how to remove it.
+The routes are the main project's: `optiscaler` for games with a DLSS, FSR or XeSS option, `reshade-feeder` for
+D3D10/11/12 games without one, `reshade-feeder-vulkan` for Vulkan and D3D9 games. The installer prints the Steam launch
+options for the route and how to remove it.
 Mesa 26.2 or newer and GE-Proton 11-7 are the tested versions. Logs are `dlssnr-amd.log` and
-`ReShade.log` in the game folder. Set the model resolution on the add-on's page (Home opens ReShade, then
-Add-ons) or with `model_scale` in `dlssnr-amd.ini`.
+`OptiScaler.log` or `ReShade.log` in the game folder. NR Control (End; on the ReShade routes the Add-ons page, Home)
+switches the network, its level and its resolution in game.
 
 ## Checking a change
 
 ```
-python3 linux/test/check_rdna3.py --model dlssnr.bin             # build, then check against the golden
-python3 linux/test/check_rdna3.py --model dlssnr.bin --perf      # also the time per frame
-python3 linux/test/check_rdna3.py --model dlssnr.bin --profile   # and the time of every kernel at 4K
-python3 linux/test/check_rdna3.py --model dlssnr.bin --isa       # and instruction mix, VGPRs, spills
-python3 linux/test/check_rdna3_int4.py --model dlssnr.bin         # the same for int4 mixed (--perf, --update-golden)
+python3 linux/test/check_rdna3.py --models DIR                          # build, then every network against its golden
+python3 linux/test/check_rdna3.py --models DIR --network CC_SMALL_FP8   # one of them (repeat for more)
+python3 linux/test/check_rdna3.py --models DIR --perf                   # also the time per frame
+python3 linux/test/check_rdna3.py --models DIR --network CC_SMALL_FP8 --profile   # and of every kernel at 4K
+python3 linux/test/check_rdna3.py --models DIR --network CC_SMALL_FP8 --isa       # instruction mix, VGPRs, spills
 ```
 
-It builds the network and host, runs the e4m3 quantiser against the reference over every input, runs the
-three NVIDIA frames through the runtime twice each, and hashes every activation value of the 1080p
-network. A change that does not alter the arithmetic (tile shape, occupancy, register allocation,
-scheduling) must come out EXACT; one that reorders a sum may come out CLOSE (`--tolerance close`);
-anything else fails and the first changed layer is named. `--update-golden` records a new golden, which is
-a decision to make and explain in the commit. The tools it uses are in `linux/test/`: `run_frame` (one
-frame through `nr::Runtime`, with a timing loop and a model scale), `mkplan`, `isa_stats.py`, `sweep_defines.py`,
-the two exhaustive rounding tests and `wmma_rate/` (the matrix throughput of the card). Run it with the GPU otherwise idle: a game running on the same card makes the
-timings meaningless.
+`DIR` holds `CC_SILVER_AARDWOLD.bin` and `CC_SMALL_FP8.bin` (`extract_model.sh`). The script builds the networks and the
+host, runs the e4m3 quantiser against the reference over every input, compares the made weights with their SHA-256, builds
+every int4 pipeline, and runs the ways one network's memory serves several runtimes (`run_memory`: resize, network
+switch, offload), each of which must give the bytes of a runtime built alone. Then, for every network, the three NVIDIA
+frames run twice each, 1080p through the engine path as well, and every activation value at 1080p is hashed.
+
+A change that does not alter the arithmetic (tile shape, occupancy, register allocation, scheduling) must come out EXACT;
+one that reorders a sum may come out CLOSE (`--tolerance close`, the two models' own networks only); anything else fails
+and the first changed layer is named. `--update-golden` records a new golden, which is a decision to make and explain in the
+commit. `sweep_defines.py` times a few pipelines rebuilt with other defines, and `wmma_rate/` the matrix throughput of the
+card. Run timings with the GPU otherwise idle: a game running on the same card makes them meaningless.
 
 ## In-game results
 
 Call to Arms - Gates of Hell: Ostfront (Direct3D 11 under Proton, ReShade route with the VORT motion
-vectors and generic depth), 3840x2160 with every setting at maximum, RX 7900 XTX, Mesa 26.2.3, this
-build:
+vectors and generic depth), 3840x2160 with every setting at maximum, RX 7900 XTX, Mesa 26.2.3,
+`CC_SILVER_AARDWOLD`, an earlier version of this port:
 
 | Setting | Frame rate | Frame time | Added by the network | Offline, same setting |
 | --- | --- | --- | --- | --- |
@@ -359,7 +328,7 @@ build:
 | Model resolution 100 % | 15 fps | 66.7 ms | 57.8 ms | 57.5 ms |
 | Model resolution 50 % | 37 fps | 27.0 ms | 18.1 ms | 16.4 ms |
 
-The time the network adds in the game is what `check_rdna3.py --perf` and `run_frame` measure offline, to
+The time the network adds in the game is what `check_rdna3.py --perf` measures offline, to
 within a millisecond or two, so a millisecond saved in the harness is a millisecond in the game. That
 also gives the frame rates to expect from the other settings in this game, which have not been run:
 about 45 fps at 37.5 % (8.9 + 11 ms) and about 60 fps at 25 % (8.9 + 8 ms); 75 % would be about 23 fps.

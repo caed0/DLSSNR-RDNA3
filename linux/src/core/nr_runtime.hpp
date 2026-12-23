@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <string>
 
 namespace nr {
@@ -154,18 +157,11 @@ struct Controls {
     std::function<void(VkCommandBuffer, bool)> network_timestamp;
     uint64_t feature = 0; // identity for non-temporal seed and Preprocess state
     float history_strength = -1.f; // negative: the session default; otherwise this layer's post blend
+    // A layer's Pre history (default on = NVIDIA's DLL): the pre block reads its previous output, moved by the motion
+    // vectors, as input features. Off: it runs as with no history (its gate closed; the history image is still written
+    // for the post block). The post block's blend is history_strength's: 0 closes its gate.
+    bool pre_history = true;
     bool model_capture_allowed = true; // an outer multipass host arms only its final pass
-    // Temporal reuse of the network's edit (RuntimeConfig::reuse). 0 or 1: the network runs on every frame.
-    // N >= 2: it runs on every Nth frame, and the frames between carry its last edit forward - the edit
-    // (answer minus what the network was shown) looked up where the accumulated motion says each pixel was
-    // when it was made - onto what the network would have been shown this frame. A frame with `reset`
-    // always runs the network. Needs the temporal path - the engine's motion vectors, or the fallback estimator's
-    // when there are none - and one pass, no preprocess.
-    int reuse_every = 0;
-    // The most the picture may have moved, in pixels of a 1080p-wide frame (scaled with the frame's width),
-    // for the network to be skipped: a frame whose predicted accumulated motion is larger runs the network
-    // instead. The motion is the mean of the previous frame's, times the frames since the network ran.
-    float reuse_gate = 40.0f;
     // Optional readback of the last pass before and after its network, before composition.
     std::function<void(VkCommandBuffer, const ColourFrame&, const ColourFrame&, bool)> model_capture;
 };
@@ -208,20 +204,23 @@ struct RuntimeConfig {
     std::string adapter_shaders;  // empty: ROOT/build/runtime
     uint32_t width{}, height{};
     VkFormat colour_format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    // The network: the 310.8 model (dlssnr.bin) or the 310.9 small model
-    // (dlssnr-small.bin). Same shaders; the plan and the weights differ.
-    // -1 = as DLSSNR_MODEL / dlssnr-amd.ini [Network] Model say (small or original;
-    // neither: small), 0 = the original model, 1 = the small model, 2 = the small
-    // model's faster variant CC_SMALL_FP8_EXPERIMENTAL (its own weights and shaders,
-    // dlssnr-small-experimental.bin and experimental/; without them, the small model).
-    // The small model needs an installed tree with dlssnr-small.bin; without it, the
-    // original model.
+    // The network: CC_SILVER_AARDWOLD (310.8, CC_SILVER_AARDWOLD.bin) or CC_SMALL_FP8 (310.9, CC_SMALL_FP8.bin).
+    // Same shaders; the plan and the weights differ.
+    // -1 = as DLSSNR_MODEL / dlssnr-amd.ini [Network] Model say (neither: CC_SMALL_FP8), 0 = CC_SILVER_AARDWOLD,
+    // 1 = CC_SMALL_FP8, 2 = CC_SMALL_FP8_OPTIMIZED (its own weights and shaders, CC_SMALL_FP8_OPTIMIZED.bin and
+    // CC_SMALL_FP8_OPTIMIZED/, CC_SMALL_FP8_OPTIMIZED-performance/ or CC_SMALL_FP8_OPTIMIZED-ultra/; without them,
+    // CC_SMALL_FP8), 3 = CC_SILVER_AARDWOLD_OPTIMIZED (CC_SILVER_AARDWOLD_OPTIMIZED.bin and CC_SILVER_AARDWOLD_OPTIMIZED/;
+    // without them, CC_SILVER_AARDWOLD).
+    // CC_SMALL_FP8 needs an installed tree with CC_SMALL_FP8.bin; without it, CC_SILVER_AARDWOLD.
     int network = -1;
-#if NR_INT4
-    // The int4 mixed network: -1 = as DLSSNR_INT4 / dlssnr-amd.ini [Int4Mixed] Enabled say (start), 0 = the original
-    // network, 1 = int4 mixed when installed and the device has VK_KHR_pipeline_binary ([Int4Mixed] Hotkey switches).
-    int int4_mixed = -1;
-#endif
+    // The optimized networks' level of optimized layers (networks 2 and 3, nr_ini_network.hpp): -1 = as dlssnr-amd.ini's
+    // Layers in the section of the network's codename says (network 3: also DLSSNR_INT4; neither: Ultra Performance).
+    // Network 3 (builds with the int4 layers only): 0 = Quality (no int4 layers), 1 = Balanced
+    // (CC_SILVER_AARDWOLD_OPTIMIZED-balanced/), 2 = Performance (CC_SILVER_AARDWOLD_OPTIMIZED-performance/), 3 = Ultra
+    // Performance (CC_SILVER_AARDWOLD_OPTIMIZED-ultra/); 1-3 when installed and the device has VK_KHR_pipeline_binary.
+    // Network 2: 0 / 1 = Quality, 2 = Performance (CC_SMALL_FP8_OPTIMIZED-performance/), 3 = Ultra Performance
+    // (CC_SMALL_FP8_OPTIMIZED-ultra/: int4 layers, the same needs as network 3's; without them Performance).
+    int layers = -1;
     // The game's motion vectors read with point sampling at the colour's coordinate, as NVIDIA's DLL binds them
     // (MIN_MAG_MIP_POINT, the colour's own sampler; launch capture 2026-10-18). Bilinear blends two surfaces'
     // vectors at every silhouette when the vectors are at a lower resolution than the colour (after-SR edge band
@@ -250,11 +249,11 @@ struct RuntimeConfig {
     // beyond this build's need, for other networks to fit.
     std::shared_ptr<ActArenaRef> act_arena;
     double act_slack = 1.0;
-    // Able to run Controls::reuse_every: allocates the stored edit and the motion accumulator and turns the
-    // direct-sampling and direct-store paths off (a frame that skips the network has no post block to store
-    // the answer, so the answer must exist as an image). Needs the temporal path (TemporalConfig::enable).
-    // Off, the runtime is exactly what it was.
-    bool reuse = false;
+    // With `share`: the network's weights and plan in an activation arena of this runtime's own - made here, zero filled
+    // by its first recording - with images of its own (never the memory's image heap): a run in parts kept from one frame
+    // to the next (unidirectional frame reuse's first pass of a stack) while the same network runs whole in its own arena
+    // between the parts. A share that does not fit throws.
+    bool own_act = false;
 };
 
 // SDR encoded RGB, source-sized and upright. Accepts RGBA32F and 8-bit RGBA/BGRA
@@ -276,6 +275,9 @@ struct ColourFrame {
     // With VK_IMAGE_USAGE_SAMPLED_BIT the engine path samples the colour and
     // depth in place instead of copying them (same values, no copy).
     VkImageUsageFlags usage = 0;
+    // The image's own extent when it is larger than the frame (the frame at its origin: a stage's image made at a dynamic
+    // resolution's capacity); 0: width / height. Such a frame is copied, never sampled in place.
+    uint32_t image_width = 0, image_height = 0;
 };
 
 // Explicit engine/integration-provided mask. Linear RGBA32F, TRANSFER_SRC,
@@ -305,6 +307,17 @@ struct ControlMaskFrame {
 // game that exposes engine motion vectors must use those instead, and when that
 // path exists it fills the same motion texture rather than replacing any of
 // this. An estimate never reports itself as engine data.
+class Runtime;
+// The runtimes of one session (TemporalConfig::owners): which runtime last recorded each feature. A feature recorded by a
+// runtime after ANOTHER one recorded it (another network extent - a dynamic resolution - or another network) never reads
+// the history it left in this runtime before: Runtime::record carries the other runtime's history into it (resize_history:
+// [Network] Resize History on) or starts the feature afresh, as NVIDIA's DLL does at a new extent.
+struct FeatureOwners {
+    std::mutex m;
+    std::unordered_map<uint64_t, Runtime*> owner;
+    std::atomic<bool> resize_history{false};
+    std::atomic<uint64_t> switches{0}, carried{0};
+};
 struct TemporalConfig {
     bool enable = false;
     // The original's post block blends the reprojected previous output into the
@@ -317,6 +330,9 @@ struct TemporalConfig {
     // These are variants, not production binaries: the temporal build
     // verifies the shipping pre/post SPIR-V are unchanged when it builds them.
     std::string shaders;
+    // The session's registry of who recorded each feature last (null: this runtime alone - its features' histories are
+    // its own, as before)
+    std::shared_ptr<FeatureOwners> owners;
 };
 
 // Per-frame temporal state. `reset` is `DLSSNR.Reset`, one of the three terms
@@ -334,8 +350,6 @@ struct TemporalFrame {
 struct RecordResult {
     uint32_t network_dispatches{};
     bool applied{};
-    bool reused{};   // the answer came from the stored edit; the network did not run
-    bool reuse_gated{};   // reuse was asked for and the motion was too large: the network ran
     float effective_skin{}, effective_background{};
 
 };
@@ -404,12 +418,31 @@ struct EngineFrame {
     // extent, one pass, the model applied). `colour` is then only read, and the
     // host's seed copy of the colour into the target is not needed.
     ColourFrame target;
+    // A history the caller made for this run (RGBA16F at the network's size, GENERAL): written into the image the
+    // feature's history is read from, before the network runs, when the history gate is open. Passes (fast)
+    // Interleaved: what this pass would have written last frame, made from the slots' increments, so a pass that ran
+    // several frames ago reads a history one frame old (read with this frame's own motion vectors).
+    ColourFrame history;
 };
 
 struct EngineResult {
     RecordResult frame;
     bool history_consumed{};
     const char* motion_provider = "engine";
+};
+
+// A network recorded in two parts (NRFrameReuse's even frames, nr_frame_reuse.hpp): the steps before `before_step` (moved
+// to a safe barrier: never inside a tile-counter chain) into the first recording, the rest into `second`. Both are
+// recorded together and executed in that order on the same queue; the runtime's whole scratch arena stays this
+// evaluation's until `second` has run (nothing else may record this runtime in between), and every image either part
+// reads is the caller's own (no game resource borrowed across the two).
+// `next`: further cuts after this one, in order (unidirectional frame reuse: the network in N parts over N frames, each
+// part's recording run at its own frame - the same rules hold for every part); null: two parts.
+struct NetworkSplit {
+    VkCommandBuffer second = VK_NULL_HANDLE;
+    uint32_t before_step = 0;
+    uint32_t actual_before_step = 0;
+    NetworkSplit* next = nullptr;
 };
 
 // Diagnostics, off by default: every ~600 recordings of an engine frame, read back what the
@@ -456,14 +489,13 @@ public:
     // Requires a runtime built with TemporalConfig::enable, whose extent matches
     // the render resolution rather than the display one.
     EngineResult record_engine(VkCommandBuffer, const EngineFrame&, const Controls&);
-    // Temporal reuse (RuntimeConfig::reuse): whether this runtime was built able to, and what it did so far -
-    // frames that ran the network, frames that skipped it, and skips the motion gate declined.
-    // `motion_*` are the frames' mean motion, in pixels of a 1080p-wide frame (the unit of Controls::reuse_gate),
-    // summed over `motion_samples` frames and the largest one, since the last call; read by the log so the gate
-    // can be set from what a game actually does.
-    struct ReuseCounts { uint64_t ran{}, skipped{}, gated{}; double motion_sum{}; uint64_t motion_samples{}; float motion_peak{}; };
-    bool reuse_allowed() const;
-    ReuseCounts reuse_counts();
+    // record_engine in two recordings (NetworkSplit). Controls::network_timestamp: its end in the first recording at the
+    // split and its begin in the second there too (two pairs: the first part's and the second part's).
+    EngineResult record_engine_split(VkCommandBuffer, const EngineFrame&, const Controls&, NetworkSplit&);
+    uint32_t network_steps() const;
+    // What this runtime's recording uses lives (gpu::Uses) with the recording made now as well (a second part recorded
+    // under another one's ticket).
+    void touch_submission();
     // whether record_engine can take EngineFrame::target with these controls
     // (the model applied, one pass). A host asks before it skips its own seed copy.
     bool takes_target(const Controls&) const;
@@ -494,8 +526,10 @@ public:
     uint32_t model_height() const;
     // The model this runtime runs (RuntimeConfig::network resolved).
     NetworkModel network() const;
-    // Whether it runs CC_SMALL_FP8_EXPERIMENTAL (network() is then NetworkModel::Small).
-    bool experimental() const;
+    // Whether it runs CC_SMALL_FP8_OPTIMIZED (network() is then NetworkModel::SmallFp8; layers() its level).
+    bool small_fp8_optimized() const;
+    // Whether it runs CC_SILVER_AARDWOLD_OPTIMIZED (network() is then NetworkModel::SilverAardwold; int4() says how).
+    bool silver_aardwold_optimized() const;
     // What a runtime at width x height (the frame's extent, as RuntimeConfig::width/height) with this one's
     // configuration otherwise can take over from this one (RuntimeConfig::share): null when its working extent
     // differs, or the frame is taller than this one's network was built for.
@@ -505,8 +539,8 @@ public:
     // Its activation arena (shared with other networks when built with RuntimeConfig::act_arena), and its identity.
     std::shared_ptr<ActArenaRef> act_arena() const;
     const void* act_id() const;
-    // Why it runs another model or network than RuntimeConfig asked for (the small model's file missing, int4 mixed
-    // without what it needs); empty when it runs what was asked.
+    // Why it runs another model or network than RuntimeConfig asked for (CC_SMALL_FP8's file missing, an optimized
+    // level without what it needs); empty when it runs what was asked.
     const std::string& network_note() const;
     // [Network] Motion Without Depth as this runtime read it at construction (true: the depth is not read).
     bool motion_without_depth() const;
@@ -526,6 +560,13 @@ public:
     // goes on too. Recorded into `cmd` before that recording. False, nothing recorded: one model pass only, and
     // `from` must hold a history for the feature.
     bool carry_history(VkCommandBuffer cmd, const Runtime& from, uint64_t feature);
+    // Frame reuse: the network history images `feature`'s last recording read and wrote (rotation; false: none). A
+    // caller that lets the GPU skip that recording's network copies the one read into the one written.
+    bool history_slots(uint64_t feature, ColourFrame* read, ColourFrame* write) const;
+    // Frame reuse: called in every recording right after the post block's parameters are written, with their buffer,
+    // the byte offset of the history weight and the weight written there; the caller may replace it on the GPU.
+    using HistoryWeightHook = std::function<void(VkCommandBuffer, VkBuffer, uint32_t, float)>;
+    void set_history_weight_hook(HistoryWeightHook);
     // A runtime built with RuntimeConfig::plan_only: its lowering, for another runtime's network memory
     // (with_slot_of). Any runtime: its own lowering.
     std::shared_ptr<const RuntimeCore> plan() const;
@@ -535,9 +576,13 @@ public:
     std::shared_ptr<const RuntimeCore> with_slot_of(const std::shared_ptr<const RuntimeCore>& plan) const;
 
 #if NR_INT4
-    // Whether this runtime runs the int4 mixed network (asked for and everything it needs present).
-    bool int4_mixed() const;
+    // Whether this runtime runs CC_SILVER_AARDWOLD_OPTIMIZED with int4 layers (asked for and everything they need
+    // present).
+    bool int4() const;
 #endif
+    // The level an optimized network runs at (nr::kLayers*): CC_SILVER_AARDWOLD_OPTIMIZED's (Quality - also when its
+    // int4 layers could not run - in builds without them), CC_SMALL_FP8_OPTIMIZED's (Quality or Performance); 0 others.
+    int layers() const;
     // Change the post block's history strength (TemporalConfig::history_strength)
     // between frames. Takes effect on the next recording; no-op without a
     // temporal path.
@@ -545,6 +590,17 @@ public:
     // Natural and Cinematic graded after the post block as NVIDIA's DLL does (true, the default), or not (false: the
     // picture these styles had before the grade was ported). Per frame; nothing is rebuilt.
     void set_style_grade(bool);
+    // Whether Natural / Cinematic are graded now (the switch on and the grade's pipelines in the shader folder).
+    bool style_grade_active() const;
+    // [Network] Style Grade Acceleration: the grade in closed form (the *_grade_accel pipelines; true, the default) or
+    // step by step in the table form (false, as before). The same grade; the results differ only by the table form's
+    // float rounding. Per frame; nothing is rebuilt.
+    void set_style_grade_acceleration(bool);
+    // Whether Natural / Cinematic are graded in closed form now (graded, the switch on, its pipelines in the folder).
+    bool style_grade_accelerated() const;
+    // [Network] History Precision, live: true = the history images in RGBA16F (the default), false = RGBA32F. Applied
+    // at the next recording; the history starts afresh then. NR_HIST16 in the environment wins (comparisons).
+    void set_history_f16(bool);
 
     // **What the pass costs on the GPU**, from a timestamp pair around the work
     // this runtime records - everything between the first barrier and the last,
@@ -575,6 +631,6 @@ private:
     // cannot drift apart in barriers or ordering.
     ControlMaskResult record_all(VkCommandBuffer, const ColourFrame&, const Controls&,
                                  const ControlMaskFrame*, const TemporalFrame*, bool*,
-                                 const EngineFrame*);
+                                 const EngineFrame*, NetworkSplit* = nullptr);
 };
 }  // namespace nr

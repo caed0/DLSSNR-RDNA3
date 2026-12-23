@@ -1,17 +1,155 @@
 {
- "1080p": {
-  "sha256": "134842ea954e8b783f88f3209727453d7bb107dba1ea455ada9f54caa7130711",
-  "psnr_nvidia": 45.47,
-  "ssim_nvidia": 0.99601
+ "CC_SMALL_FP8": {
+  "1080p": {
+   "sha256": "d52cfab95df3a49bcb0805874621ad6446e079709993aa59640c1d59c3aef37a",
+   "psnr_nvidia": 49.43,
+   "ssim_nvidia": 0.99708
+  },
+  "1440p": {
+   "sha256": "0143cf81263ecb74bd90b7ce4229bd69a509852afe0ea0870fad65f5863509a8",
+   "psnr_nvidia": 49.55,
+   "ssim_nvidia": 0.99685
+  },
+  "4k": {
+   "sha256": "9e24fa136a5816490d6b011d4ecf06429fb9be7fab7330ed0113d255bb197cd8",
+   "psnr_nvidia": 50.62,
+   "ssim_nvidia": 0.99714
+  }
  },
- "1440p": {
-  "sha256": "bebf1e513680e0ea8e9b02a598c60922c62980b94b01ba89fba78d1eb9d0a9e7",
-  "psnr_nvidia": 47.71,
-  "ssim_nvidia": 0.99676
+ "CC_SILVER_AARDWOLD": {
+  "1080p": {
+   "sha256": "f2f845e83bba073cf1f3fb16878524c84b48e973288e55a257b7e591748a6170",
+   "psnr_nvidia": 45.62,
+   "ssim_nvidia": 0.99607
+  },
+  "1440p": {
+   "sha256": "5900c16caf4f721e25929d965e4942bf7afa99a9c69752ab9ae18ddf6b43c1a3",
+   "psnr_nvidia": 47.93,
+   "ssim_nvidia": 0.9968
+  },
+  "4k": {
+   "sha256": "1065d74b419117833cb3266560a4fea65062a378027f624f24559eef5520b419",
+   "psnr_nvidia": 49.11,
+   "ssim_nvidia": 0.99698
+  }
  },
- "4k": {
-  "sha256": "32713da4dca64b31a3352817cb8bd96e0cb77d01c937bda7e9b3edece5f245a2",
-  "psnr_nvidia": 49.02,
-  "ssim_nvidia": 0.99696
+ "CC_SMALL_FP8_OPTIMIZED": {
+  "1080p": {
+   "sha256": "1c15a7e770384c734e0156b1f3e6ca6e850f8f025fb8ec993a288b772bbd1119",
+   "psnr_nvidia": 46.55,
+   "ssim_nvidia": 0.99595
+  },
+  "1440p": {
+   "sha256": "bc0f7963fa42301f81e70abc827690d0a8a51caef5df2adb17a1d99c880c3478",
+   "psnr_nvidia": 46.7,
+   "ssim_nvidia": 0.99565
+  },
+  "4k": {
+   "sha256": "9a2e1a1e4c8818037ac7a4dc0ab88ec66085b8c8d66ee8b2735ab8b9c547a10d",
+   "psnr_nvidia": 47.88,
+   "ssim_nvidia": 0.99621
+  }
+ },
+ "CC_SMALL_FP8_OPTIMIZED-performance": {
+  "1080p": {
+   "sha256": "48e2faa49c8605747a053dd4429d7a12856912987942eec8c39a9a56045153aa",
+   "psnr_nvidia": 46.09,
+   "ssim_nvidia": 0.99574
+  },
+  "1440p": {
+   "sha256": "aef1657873ed9f4362630693e0c300e3d84bfa4ed6526b0797c4de1cb57b370e",
+   "psnr_nvidia": 45.19,
+   "ssim_nvidia": 0.99534
+  },
+  "4k": {
+   "sha256": "b910d2ea0082c09c5c8e3492d0dd3d44c8f7fcfe83c44acd928f7c9d77fd9fcc",
+   "psnr_nvidia": 44.78,
+   "ssim_nvidia": 0.99573
+  }
+ },
+ "CC_SMALL_FP8_OPTIMIZED-ultra": {
+  "1080p": {
+   "sha256": "b2021be02104fff891cd858273bc1a117f3972ff757e2f66c86de4908ead0c28",
+   "psnr_nvidia": 44.54,
+   "ssim_nvidia": 0.99563
+  },
+  "1440p": {
+   "sha256": "8905dadbda56ebe19f3faf3f6d21444bc23dd14ca6e4c094c0e5606ae02b20d6",
+   "psnr_nvidia": 43.94,
+   "ssim_nvidia": 0.99524
+  },
+  "4k": {
+   "sha256": "f2ac912d977a087868dd855a75f912560d73174c1bd9bc3500a82b04f2541097",
+   "psnr_nvidia": 43.15,
+   "ssim_nvidia": 0.99551
+  }
+ },
+ "CC_SILVER_AARDWOLD_OPTIMIZED": {
+  "1080p": {
+   "sha256": "84d7951b60a4ced5ec6f0c5acfd90050da09ddf3dcfb73bf09fd3877e027f5f8",
+   "psnr_nvidia": 44.69,
+   "ssim_nvidia": 0.99564
+  },
+  "1440p": {
+   "sha256": "32d6d5e3fbc2440a322edcea8368d8e8b59fb213279db5a09bce7094292b62fe",
+   "psnr_nvidia": 46.47,
+   "ssim_nvidia": 0.99631
+  },
+  "4k": {
+   "sha256": "c8e468aa9923752fcc72bd6f781c35064ab82bec56352b11490fd656a2038ff6",
+   "psnr_nvidia": 46.82,
+   "ssim_nvidia": 0.99642
+  }
+ },
+ "CC_SILVER_AARDWOLD_OPTIMIZED-balanced": {
+  "1080p": {
+   "sha256": "af2a33caa8cd60180c08ba080221f10267e7e0516fcae44141bbf7ef9fafe2e3",
+   "psnr_nvidia": 43.41,
+   "ssim_nvidia": 0.99533
+  },
+  "1440p": {
+   "sha256": "0cdce9f8e6eed25f2a56a41bbb3f3cf7d3a7ec30f78797aab9a83587c5a601d6",
+   "psnr_nvidia": 45.99,
+   "ssim_nvidia": 0.99624
+  },
+  "4k": {
+   "sha256": "c894a9dd5ab7da6ce3dd9a91524632c8e329b206a84c2ad7fd3a87bd8d81834e",
+   "psnr_nvidia": 46.11,
+   "ssim_nvidia": 0.9963
+  }
+ },
+ "CC_SILVER_AARDWOLD_OPTIMIZED-performance": {
+  "1080p": {
+   "sha256": "d962d84c4b14cf20b9a1d0c3cbd00806c8429b01fedc4cde5c39246d692baac0",
+   "psnr_nvidia": 43.67,
+   "ssim_nvidia": 0.99506
+  },
+  "1440p": {
+   "sha256": "cc73988901cd3daddc2de7b8c61af62d2d26085d2315c30ba77f297adffb3b23",
+   "psnr_nvidia": 45.46,
+   "ssim_nvidia": 0.99592
+  },
+  "4k": {
+   "sha256": "2bbacb817f11079e2861de1405c06d13a78ca5cb34e2c56b02cb30428ff15ac9",
+   "psnr_nvidia": 45.3,
+   "ssim_nvidia": 0.99599
+  }
+ },
+ "CC_SILVER_AARDWOLD_OPTIMIZED-ultra": {
+  "1080p": {
+   "sha256": "1d6d657e9f68a6be103111ca7e42db58a997d27fc48f95944d446ad08837c4ac",
+   "psnr_nvidia": 42.57,
+   "ssim_nvidia": 0.99481
+  },
+  "1440p": {
+   "sha256": "2e03eab34afda12f9b4a9bf6eafd21efaa4f0cfad8ec341d30155216f506add1",
+   "psnr_nvidia": 44.15,
+   "ssim_nvidia": 0.99567
+  },
+  "4k": {
+   "sha256": "48fc89e2da938aabe02ab03141005deaade02da12d332db41ecd7b9b55c63bb6",
+   "psnr_nvidia": 44.82,
+   "ssim_nvidia": 0.99587
+  }
  }
 }

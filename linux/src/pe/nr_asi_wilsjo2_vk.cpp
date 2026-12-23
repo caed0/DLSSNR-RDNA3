@@ -7,6 +7,7 @@
 // are read in the layouts the call hands them, and the model runs through nr::dlssnr::evaluate_vk_asi.
 #include "nr_asi_wilsjo2.hpp"
 
+#include "nr_frame_pair.hpp"
 #include "nr_pe_config.hpp"
 #include "nr_pe_log.hpp"
 #include "nr_pe_renodx_route.hpp"
@@ -18,6 +19,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <string>
@@ -39,6 +42,7 @@ struct Surface {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t width = 0, height = 0;
+    uint32_t pw = 0, ph = 0;   // (a dynamic resolution) the picture it holds when smaller than the image (FlowIo::resize); 0: all
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
 };
 
@@ -129,11 +133,13 @@ Surface make_surface(VkCommandBuffer cmd, VkFormat format, uint32_t w, uint32_t 
 w2::Image image_of(const Surface& s) {
     w2::Image i;
     i.image = s.image; i.format = s.format; i.width = s.width; i.height = s.height; i.layout = VK_IMAGE_LAYOUT_GENERAL;
+    if (s.pw && s.ph) { i.extent_w = s.width; i.extent_h = s.height; i.width = s.pw; i.height = s.ph; }   // (a dynamic resolution)
     return i;
 }
 w2::Image image_of(const Wilsjo2VkImage& g) {
     w2::Image i;
     i.image = g.image; i.format = g.format; i.width = g.width; i.height = g.height; i.layout = g.layout;
+    if (g.extent_w > g.width || g.extent_h > g.height) { i.extent_w = g.extent_w; i.extent_h = g.extent_h; }   // (the .asi's copy)
     return i;
 }
 nr::dlssnr::VkImageRef ref_of(const Surface& s) {
@@ -149,6 +155,7 @@ nr::dlssnr::VkImageRef ref_of(const Wilsjo2VkImage& g) {   // a guide of the gam
     nr::dlssnr::VkImageRef r;
     r.image = uint64_t(reinterpret_cast<uintptr_t>(g.image));
     r.format = uint32_t(g.format); r.width = g.width; r.height = g.height;
+    if (g.extent_w > r.width || g.extent_h > r.height) { r.width = g.extent_w; r.height = g.extent_h; }   // (its own extent)
     r.layout = uint32_t(g.layout);
     r.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     return r;
@@ -225,6 +232,11 @@ bool record(VkCommandBuffer cmd, const std::function<bool(VkCommandBuffer, nr::p
 struct Wilsjo2VkOwner {
     bool capture_layer = false;
     bool at_present = false;   // wilsjo2_vk_owner_at_present
+    // FrameReuse on an SDR frame: the flow inside the model's session through this feature (run_in_session); else the
+    // flow here (own_flow: its state is there to let go of when the other runs)
+    nr::dlssnr::Feature* session = nullptr;
+    uint32_t session_w = 0, session_h = 0;
+    bool own_flow = false, reuse_hdr_said = false;
     w2::FlowState flow;
     std::vector<nr::dlssnr::Feature*> models;   // pass k's at [k]
 };
@@ -263,6 +275,7 @@ VkFormat vk_of(w2::Fmt f, VkFormat frame) {
         case w2::Fmt::kRG32F: return VK_FORMAT_R32G32_SFLOAT;
         case w2::Fmt::kF32: return VK_FORMAT_R32G32B32A32_SFLOAT;
         case w2::Fmt::kRG16F: return VK_FORMAT_R16G16_SFLOAT;
+        case w2::Fmt::kR16F: return VK_FORMAT_R16_SFLOAT;
     }
     return frame;
 }
@@ -285,6 +298,13 @@ public:
         if (auto* x = static_cast<Surface*>(s.h)) { ::nr::asi::retire(*x); delete x; }
         s = {};
     }
+    // (a dynamic resolution) our surfaces may be larger than their pictures
+    bool sized() const override { return true; }
+    void resize(w2::Surf s, uint32_t w, uint32_t h) override {
+        if (!s || is_game(s)) return;
+        auto* x = static_cast<Surface*>(s.h);
+        if (w < x->width || h < x->height) { x->pw = w; x->ph = h; } else { x->pw = x->ph = 0; }
+    }
     void use(w2::Surf, w2::Access) override {}
     bool record(const Recorder& fn) override {
         return ::nr::asi::record(cmd_, [&](VkCommandBuffer vk, nr::pe::Session& session) {
@@ -301,6 +321,18 @@ public:
     }
     bool has(w2::Mode mode) const override { return g_stage && g_stage->has(mode); }
     bool has_fast() const override { return !g_stage || g_stage->has_fast(); }
+    bool has_il() const override { return !g_stage || g_stage->has_il(); }
+    bool stage_made() const override { return g_stage != nullptr; }
+    bool style_graded() const override {
+        bool on = false;
+        nr::dlssnr::with_vk_session([&](nr::pe::Session& s) { on = s.style_grade_active(); });
+        return on;
+    }
+    bool style_grade_accelerated() const override {
+        bool on = false;
+        nr::dlssnr::with_vk_session([&](nr::pe::Session& s) { on = s.style_grade_accelerated(); });
+        return on;
+    }
     bool stage_failed() const override { return g_stage_retry.blocked(); }
     w2::PassReady pass(uint32_t k, const w2::PassControls&, uint32_t mw, uint32_t mh) override {
         if (k < o_.models.size() && o_.models[k]) return w2::PassReady::kReady;
@@ -323,6 +355,13 @@ public:
         namespace route = nr::pe::renodx_route;
         route::begin_run(rf_);
         const auto rect = [](const w2::Rect& r) { nr::dlssnr::Rect o; o.x = r.x; o.y = r.y; o.width = r.width; o.height = r.height; return o; };
+        route::HistoryRef hist;
+        if (c.history) {   // (Interleaved: our image, GENERAL)
+            const nr::dlssnr::VkImageRef h = ref(c.history);
+            hist.vk_image = h.image; hist.vk_format = h.format; hist.width = h.width; hist.height = h.height;
+        }
+        hist.raw = c.raw;
+        route::CallHistory history(hist);
         const int result = nr::dlssnr::evaluate_vk_asi(cmd_, o_.models[c.pass], ref(c.input), ref(c.output), ref(c.depth),
                                                        ref(c.motion), c.width, c.height, rect(c.depth_rect), rect(c.motion_rect),
                                                        c.depth_inverted ? 1 : 0, c.reset ? 1 : 0,
@@ -336,10 +375,13 @@ public:
         style_.emplace(false);
         facts_.hdr = x.hdr; facts_.exposure = int(x.exposure); facts_.asked = x.asked; facts_.white = x.white;
         facts_.history = x.history; facts_.mode = x.mode; facts_.passes = x.passes;
+        facts_.pre_history = x.pre_history; facts_.noise_every_frame = x.noise_every_frame;
         facts_.prep_outside = x.prep_outside; facts_.prep_missing = x.prep_missing;
-        facts_.fast_passes = x.fast_passes; facts_.fast_fallback = x.fast_fallback;
+        facts_.fast_passes = x.fast_passes; facts_.fast_fallback = x.fast_fallback; facts_.fast_fallback_spatial = x.fast_fallback_spatial; facts_.il_missing = x.il_missing;
+        facts_.spatial_missing = x.spatial_missing;
         told_.emplace(&facts_);
-        route::note_pass(f_->flags, 1.0f, f_->depth_rect.width, f_->depth_rect.height, w_, h_);
+        route::note_pass(f_->flags, 1.0f, f_->depth_rect.width, f_->depth_rect.height, f_->out_w ? f_->out_w : w_,
+                         f_->out_h ? f_->out_h : h_);   // as on D3D12
         rf_.before_upscale = before_;
         rf_.pre_exposure = f_->pre_exposure;
         if (f_->exposure.image) {
@@ -354,6 +396,8 @@ public:
         session_->set_call_layer(nr::pe::renodx_route::call_layer());
         session_->outer_begin(vk);
         // F5 (nr_screenshot.hpp): the frame before this layer's NR, while a capture is armed
+        // (a Present whose screenshot pairs the frame that frame reuse shows with its input takes the pair itself)
+        if (!nr::frame_pair::Observation::current)
         o_.capture_layer = session_->capture_begin(vk, frame.image, frame.format, w_, h_, frame.layout, hdr ? 1 : 0,
                                o_.at_present ? "present" : before_ ? "nr-before-upscaler" : "nr-after-upscaler");
     }
@@ -380,6 +424,7 @@ private:
             nr::dlssnr::VkImageRef r;
             r.image = uint64_t(reinterpret_cast<uintptr_t>(target_->image));
             r.format = uint32_t(target_->format); r.width = target_->width; r.height = target_->height;
+            if (target_->extent_w > r.width || target_->extent_h > r.height) { r.width = target_->extent_w; r.height = target_->extent_h; }   // (its own extent)
             r.layout = uint32_t(target_->layout); r.usage = target_->usage;
             return r;
         }
@@ -397,13 +442,86 @@ private:
     nr::pe::renodx_route::Wilsjo2Facts facts_;
     std::optional<nr::pe::renodx_route::CallWilsjo2> told_;
     nr::pe::renodx_route::Frame rf_;
+public:
 };
+
+// As nr_asi_wilsjo2.cpp's run_in_session: FrameReuse on an SDR frame runs the layer's flow inside the model's session with
+// frame reuse around it, through the owner's own NR feature at the frame's extent; the flow here lets go of its state.
+bool run_in_session(VkCommandBuffer cmd, Wilsjo2VkOwner& o, const Wilsjo2VkFrame& f, const w2::Settings& s,
+                    const Wilsjo2VkImage& target, uint32_t w, uint32_t h, bool before_upscale) {
+    namespace route = nr::pe::renodx_route;
+    if (!target.image || !f.motion.image) return false;   // (as the flow here)
+    if (o.own_flow) {   // (its sizes too: a later run of the flow here allocates afresh)
+        VkIo io(VK_NULL_HANDLE, o, nullptr, nullptr, false, 0, 0);
+        w2::flow_release(io, o.flow);
+        o.flow = w2::FlowState{};
+        o.own_flow = false;
+    }
+    // (its NR feature kept across sizes: each evaluate carries its own - a dynamic resolution keeps the layer's state)
+    if (o.session) { o.session_w = w; o.session_h = h; }
+    if (!o.session) {
+        int rc = 0;
+        o.session = nr::dlssnr::create_vk_asi(w, h, &rc);
+        if (!o.session) {
+            log("[nr] wilsjo2 style (Vulkan): the frame reuse's NR feature could not be made (0x%08X)", unsigned(rc));
+            return false;
+        }
+        o.session_w = w; o.session_h = h;
+    }
+    route::W2Present wp;
+    wp.settings = &s; wp.hdr = before_upscale ? f.hdr_before : f.hdr;
+    wp.at_present = o.at_present; wp.before_upscale = before_upscale; wp.pre_exposure = f.pre_exposure;
+    if (f.exposure.image) {   // (as the flow here reads it: io.game(f.exposure))
+        wp.vk_exposure = uint64_t(reinterpret_cast<uintptr_t>(f.exposure.image));
+        wp.vk_exposure_format = uint32_t(f.exposure.format);
+        wp.vk_exposure_width = f.exposure.width; wp.vk_exposure_height = f.exposure.height;
+        wp.vk_exposure_layout = uint32_t(f.exposure.layout);
+    }
+    route::CallW2Present present(&wp);
+    route::CallStyle style(false);
+    route::note_pass(f.flags, 1.0f, f.depth_rect.width, f.depth_rect.height, f.out_w ? f.out_w : w, f.out_h ? f.out_h : h);
+    route::Frame rf;
+    rf.before_upscale = before_upscale;
+    rf.pre_exposure = f.pre_exposure;
+    route::begin_run(rf);
+    const nr::dlssnr::VkImageRef t = ref_of(target);
+    const auto sane = [](float v) { return std::isfinite(v) && v != 0.0f ? v : 1.0f; };   // (as the flow reads it)
+    nr::dlssnr::evaluate_vk_asi(cmd, o.session, t, t, ref_of(f.depth), ref_of(f.motion), w, h, f.depth_rect, f.motion_rect,
+                                (f.flags & (1u << 3)) ? 1 : 0, f.reset ? 1 : 0, nr::dlssnr::Controls6{}, sane(f.mv_x),
+                                sane(f.mv_y));
+    route::end_run();
+    if (wp.ran)   // peripheral compression's outlines in NR Control, as the flow here notes them
+        nr::dlssnr::with_vk_session([&](nr::pe::Session& session) {
+            if (session.spatial_active()) wilsjo2_note_spatial(route::call_layer(), session.spatial_layout());
+        });
+    return wp.ran;
+}
+// As nr_asi_wilsjo2.cpp's: a float frame at the upscaler is scene light, not display codes (frame reuse needs those)
+bool float_frame(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R32G32B32_SFLOAT:
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+            return true;
+        default:
+            return false;
+    }
+}
+bool test_session() {   // (as nr_asi_wilsjo2.cpp's: NR_TEST_W2_SESSION=1, gates only)
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && (e[0] == '1' || e[0] == '2'); }();
+    return on;
+}
+bool test_session_any() {   // (NR_TEST_W2_SESSION=2: every frame, float frames too - gates only)
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && e[0] == '2'; }();
+    return on;
+}
 }  // namespace
 
 void wilsjo2_vk_release(Wilsjo2VkOwner* o) {
     if (!o) return;
     VkIo io(VK_NULL_HANDLE, *o, nullptr, nullptr, false, 0, 0);
     w2::flow_release(io, o->flow);
+    if (o->session) nr::dlssnr::release_vk(o->session);
     delete o;
 }
 
@@ -411,11 +529,20 @@ bool wilsjo2_run_vk(VkCommandBuffer cmd, Wilsjo2VkOwner& o, const Wilsjo2VkFrame
                     const Wilsjo2VkImage& target, uint32_t w, uint32_t h, bool before_upscale) {
     gpu_uses.touch();
     o.capture_layer = false;
+    const bool hdr = before_upscale ? f.hdr_before : f.hdr;   // the image processed decides (as ff.hdr below)
+    // (IsHDR on a non-float frame is not HDR: the project's rule, wilsjo2_frame / RenoDX's encode)
+    const bool sdr = !hdr && (o.at_present || !float_frame(target.format));
+    if ((s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering()) || (test_session() && (sdr || test_session_any())))) return run_in_session(cmd, o, f, s, target, w, h, before_upscale);
+    if (o.session) { nr::dlssnr::release_vk(o.session); o.session = nullptr; }
+    // this Present's frames on time (a frame reuse of this layer's that delayed them is not running now)
+    if (o.at_present) nr::pe::Session::note_frames_delayed(0);
     if (!target.image || !f.depth.image || !f.motion.image || !g_device) return false;
     VkIo io(cmd, o, &f, &target, before_upscale, w, h);
+    o.own_flow = true;
     w2::FlowFrame ff;
     ff.target = io.game(target);
     ff.width = w; ff.height = h;
+    ff.cap_w = std::max(target.extent_w, w); ff.cap_h = std::max(target.extent_h, h);   // (a dynamic resolution: the copy's extent)
     switch (target.format) {
         case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_R16G16B16A16_UNORM:
@@ -507,13 +634,12 @@ bool wilsjo2_copy_vk(VkCommandBuffer cmd, const VkCopySide& source, bool storage
     });
 }
 
-bool wilsjo2_hudfix_vk(VkCommandBuffer cmd, const HudFixVkImages& im, uint32_t w, uint32_t h, uint32_t source,
-                       bool show_mask, bool fresh, uint32_t parity, bool estimate_too) {
+bool hudfix_vk(VkCommandBuffer cmd, const HudFixVkImages& im, uint32_t w, uint32_t h, uint32_t source,
+               bool show_mask) {
     if (g_stage_retry.blocked()) return false;
     return record(cmd, [&](VkCommandBuffer vk, nr::pe::Session&) {
-        const Wilsjo2VkImage& ref = source == 4 ? im.previous : im.hudless.image ? im.hudless : im.back;
-        const bool warm = estimate_too && source == 2 && im.previous.image;
-        uint32_t src = source;
+        const Wilsjo2VkImage& ref = im.hudless.image ? im.hudless : im.back;
+        const Wilsjo2VkImage& alpha = im.alpha.image ? im.alpha : im.back;
         const auto run = [&](uint32_t mode, const Wilsjo2VkImage& t0, const Wilsjo2VkImage* t1, const Wilsjo2VkImage* t2,
                              const Wilsjo2VkImage* t3, const Wilsjo2VkImage& u0, uint32_t width, uint32_t height) {
             w2::Dispatch d;
@@ -523,25 +649,13 @@ bool wilsjo2_hudfix_vk(VkCommandBuffer cmd, const HudFixVkImages& im, uint32_t w
             if (t3) d.t3 = image_of(*t3);
             d.u0 = image_of(u0);
             d.u1 = image_of(im.stats);
-            d.constants = w2::hudfix_constants(mode, width, height, src, show_mask, fresh, parity);
-            if (mode == w2::kHudEstimate && im.motion.image) {   // the estimate with the game's motion vectors
-                d.t2 = image_of(im.motion);
-                w2::hudfix_motion(d.constants, im.motion_scale_x, im.motion_scale_y, im.motion_x, im.motion_y,
-                                  im.motion_step_x, im.motion_step_y);
-            }
+            d.constants = w2::hudfix_constants(mode, width, height, source, show_mask);
             g_stage->record(vk, d);
         };
         try {
             run(w2::kHudClear, im.back, nullptr, nullptr, nullptr, im.frame, 1, 1);
-            if (warm) {   // the estimate's state, this frame against the last
-                src = 4;
-                run(w2::kHudCount, im.back, &im.previous, nullptr, nullptr, im.frame, w, h);
-                run(w2::kHudEstimate, im.back, &im.previous, nullptr, nullptr, im.alpha, w, h);
-                src = source;
-            }
-            if (source == 2 || source == 4) run(w2::kHudCount, im.back, &ref, nullptr, nullptr, im.frame, w, h);
-            if (source == 4) run(w2::kHudEstimate, im.back, &im.previous, nullptr, nullptr, im.alpha, w, h);
-            run(w2::kHudCompose, im.back, &ref, &im.frame, &im.alpha, im.frame, w, h);
+            if (source == 2) run(w2::kHudCount, im.back, &ref, nullptr, nullptr, im.frame, w, h);
+            run(w2::kHudCompose, im.back, &ref, &im.frame, &alpha, im.frame, w, h);
         } catch (const std::exception& x) {
             log("[nr] HUD FIX: %s", x.what());
             return false;

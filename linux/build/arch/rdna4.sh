@@ -1,11 +1,11 @@
-# RDNA4 (RX 9000, gfx12): FP8 e4m3 WMMA, wave32. The network in linux/shaders/rdna4/.
+# RDNA4 (gfx12): FP8 e4m3 WMMA, wave32. The network in linux/shaders/rdna4/.
 # Sourced by build_package.sh, build_optiscaler_nr.sh and assemble_product_data.sh.
 #
 # The shaders and the host must agree: nr_graph refuses a shader directory whose
 # shader-constants.txt disagrees with the defines below. The shaders are built by
 # `python3 linux/build/build_network.py rdna4` from linux/shaders/rdna4/pipelines.json.
 NR_GPU_ARCH=rdna4
-# linux/data/int4/<this>/: the int4 mixed option's tables (calibrated on the FP8 network).
+# linux/data/CC_*/<this>/: the int4 layers' tables (calibrated on the FP8 network).
 NR_INT4_DATA=rdna4
 NR_PRODUCT_SPV=build/linux/rdna4/network
 NR_PRODUCT_DEFINES=(
@@ -20,4 +20,4 @@ NR_PRODUCT_DEFINES=(
     -DNR_TCHAIN_TILES=1
 )
 # The model pack's file name inside dlssnr-amd/ (linux/src/core/nr_runtime.cpp).
-NR_MODEL_NAME=dlssnr.bin
+NR_MODEL_NAME=CC_SILVER_AARDWOLD.bin

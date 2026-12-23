@@ -5,6 +5,7 @@
 #include <string>
 
 namespace nr::renodx { struct Settings; }
+namespace nr::wilsjo2 { struct Settings; }
 
 namespace nr::pe {
 
@@ -50,13 +51,22 @@ struct Wilsjo2Facts {
     int exposure = 0;            // the white point in effect: 0 manual, 1 the game's exposure texture, 3 metered
     uint32_t asked = 0;          // WhitePointSource as set
     float history = 1.0f;        // this layer's post-block previous-frame blend
+    bool pre_history = true;          // its PreHistory (Controls::pre_history)
+    bool noise_every_frame = true;    // its NoiseEveryFrame (off: Controls::seed_fixed)
     float white = 1.0f;          // WhitePointScale (the manual white point)
     uint32_t mode = 0;           // ReversibleMode
     uint32_t passes = 1;         // model passes this frame
     bool prep_missing = false;   // [Preprocess] wanted but its programs / textures are unavailable: not run at all
     bool prep_outside = false;   // [Preprocess] run by the layer itself from the frame's light (not in the runtime)
     float fast_passes = 0.f;     // Passes (fast) running: its strength (0: legacy passes)
-    bool fast_fallback = false;  // Feedback / Hybrid asked for, Extrapolation run
+    bool fast_fallback = false;  // Feedback / Hybrid asked for and not run (one network pass)
+    bool fast_fallback_spatial = false;   // ... because of peripheral compression
+    uint8_t il_missing = 0;      // Interleaved asked for and not run (nr::wilsjo2::FlowFacts::il_missing)
+    bool spatial_missing = false;   // peripheral compression could not run: NR on the whole picture (FlowFacts)
+    // its FrameReuse in NR Control as Session::State::reuse / reuse_note say a RenoDX layer's (0: off or said elsewhere)
+    uint32_t reuse = 0;
+    float reuse_share = -1.f;   // frames with NR lately (reuse 1; < 0 not yet)
+    const char* reuse_note = "";
 };
 struct CallWilsjo2 {
     explicit CallWilsjo2(const Wilsjo2Facts* facts);
@@ -66,6 +76,31 @@ struct CallWilsjo2 {
     const Wilsjo2Facts* previous;
 };
 const Wilsjo2Facts* call_wilsjo2();
+// The .asi's wilsjo2 Present layer with FrameReuse on: this call runs the layer's whole flow inside the session (frame
+// reuse around it, nr_pe_session.cpp record_wilsjo2) rather than the .asi running the flow around this call's network.
+// `settings`: the layer's (white point already set for HDR); `hdr`: the frame is linear light (scRGB, a decoded HDR10
+// frame). Null outside such a call.
+struct W2Present {
+    const nr::wilsjo2::Settings* settings = nullptr;
+    bool hdr = false;
+    bool at_present = true, before_upscale = false;   // where the layer runs (else at the upscaler, before it or after)
+    float pre_exposure = 1.0f;                         // DLSS's, as given
+    // the game's exposure as DLSS got it (WhitePointSource 1 on a linear frame reads it, as the .asi's own flow does):
+    // D3D12 (the resource, its D3D12_RESOURCE_STATES) or Vulkan (the image, its VkFormat, extent and VkImageLayout); none: 0
+    void* exposure = nullptr;
+    uint32_t exposure_state = 0;
+    uint64_t vk_exposure = 0;
+    uint32_t vk_exposure_format = 0, vk_exposure_width = 0, vk_exposure_height = 0, vk_exposure_layout = 0;
+    mutable bool ran = false;   // set by the call: the layer's frame was recorded (NR's or rebuilt)
+};
+struct CallW2Present {
+    explicit CallW2Present(const W2Present* present);
+    ~CallW2Present();
+    CallW2Present(const CallW2Present&) = delete;
+    CallW2Present& operator=(const CallW2Present&) = delete;
+    const W2Present* previous;
+};
+const W2Present* call_w2_present();
 // The .asi's NR chain: the network a layer asked for (its Network key, nr::NetworkChoice) for this call on the calling
 // thread; -1 (and outside such a call): [Network] Model. One the run cannot serve falls back to [Network] Model.
 struct CallNetwork {
@@ -76,6 +111,21 @@ struct CallNetwork {
     int previous;
 };
 int call_network();
+// A wilsjo2 layer's Passes (fast) Interleaved: the history this call's network reads (the pass's own output of last frame,
+// made from the slots' increments; RGBA16F at the network's size) - a D3D12 resource (UNORDERED_ACCESS) or a Vulkan
+// image (GENERAL); none outside such a call.
+struct HistoryRef {
+    void* d3d12 = nullptr; uint64_t vk_image = 0; uint32_t vk_format = 0, width = 0, height = 0;
+    bool raw = false;   // the network plain (Intensity 1, no Style grade): the layer composes them
+};
+struct CallHistory {
+    explicit CallHistory(const HistoryRef& h);
+    ~CallHistory();
+    CallHistory(const CallHistory&) = delete;
+    CallHistory& operator=(const CallHistory&) = delete;
+    HistoryRef previous;
+};
+const HistoryRef& call_history();
 // The .asi's NR chain: the layer this call runs (its number), for NR Control's per-layer status; 0 outside one.
 struct CallLayer {
     explicit CallLayer(int number);
@@ -129,6 +179,9 @@ struct Frame {
     // The game's DLSS evaluate as MakeDlssNrPass saw it: its render extent (DLSS.Render.Subrect.Dimensions, else
     // Width / Height) and the upscaler's output (OutWidth / OutHeight); 0 not given.
     uint32_t render_width = 0, render_height = 0, output_width = 0, output_height = 0;
+    // (the .asi, a dynamic resolution) its own texture handed to the model is made for a range of sizes: the picture's extent in
+    // it (from the origin); 0: the textures' own
+    uint32_t picture_width = 0, picture_height = 0;
 };
 Frame current_frame();
 // The frame OptiScaler's encode would have copied, when the hook skipped that encode (and so its resolve): the model

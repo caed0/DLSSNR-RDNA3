@@ -1,7 +1,7 @@
 #pragma once
 // A wilsjo2 layer's keys on the ReShade route ([LayerN] Processing = wilsjo2, read by nr_pe_config.cpp layer_config): the
 // original's [DlssNr] names as the .asi's layers have them (nr_wilsjo2_keys.hpp), only those this route runs, Transfer
-// with our two enlargements as 5 and 6, and the route's own ClassicScaler, History and NoiseEveryFrame. The table shape of
+// with our two enlargements as 5 and 6, and the route's own ClassicScaler, NoiseEveryFrame, PreHistory and PostHistory. The table shape of
 // nr_renodx_keys.hpp; Passes and Pass<N> are drawn apart (nr_reshade_addon.cpp).
 #include "nr_renodx_keys.hpp"
 #include "nr_wilsjo2_shared_keys.hpp"
@@ -13,7 +13,6 @@ using renodx_keys::kFloat;
 using renodx_keys::kText;
 using renodx_keys::kUint;
 inline constexpr Key kKeys[] = {
-    wilsjo2_keys::kHistory,
     {"Style", kUint, 0, 0.0f, 2.0f, 0.0f, "Network", "Style", "Style.", "Standard\0Natural\0Cinematic\0"},
     {"Intensity", kFloat, 2, 0.0f, 2.0f, 1.0f, "Network", "Intensity", "Intensity. Enhancement strength.", nullptr},
     {"LocalStructure", kFloat, 2, 0.0f, 2.0f, 1.0f, "Network", "Local structure", "LocalStructure. Fine detail and local contrast.", nullptr},
@@ -45,7 +44,14 @@ inline constexpr Key kKeys[] = {
     {"SkinColour", kFloat, 2, 0.0f, 1.0f, 1.0f, "Skin and environment", "Skin colour", "SkinColour.", nullptr},
     {"EnvironmentDetail", kFloat, 2, 0.0f, 1.0f, 1.0f, "Skin and environment", "Environment detail", "EnvironmentDetail.", nullptr},
     {"EnvironmentColour", kFloat, 2, 0.0f, 1.0f, 1.0f, "Skin and environment", "Environment colour", "EnvironmentColour.", nullptr},
-    {"NoiseEveryFrame", kBool, 0, 0.0f, 0.0f, 0.0f, "This route's own", "New noise without motion vectors", "NoiseEveryFrame. Frames without motion vectors: a new noise seed every frame, as NVIDIA's DLL does.", nullptr},
+    {"NoiseEveryFrame", kBool, 0, 0.0f, 0.0f, 1.0f, "This route's own", "New noise every frame", "NoiseEveryFrame. A new noise seed for the network every frame, as NVIDIA's DLL does (default). Off: the same seed every frame.", nullptr},
+    {"PreHistory", kBool, 0, 0.0f, 0.0f, 1.0f, "This route's own", "Pre history", "PreHistory (ours). The network's input block also reads its previous answer, moved along the motion vectors, as NVIDIA's DLL does (default). Off: it sees this frame only. Without motion vectors there is no history either way (diagnostic).", nullptr},
+    wilsjo2_keys::kPostHistoryOwn,
+    // frame reuse (drawn in its own group, draw_frame_reuse_in): at the Present, as the .asi's Present layers
+    {"FrameReuse", kBool, 0, 0.0f, 0.0f, 0.0f, "Network", "Frame reuse", "FrameReuse. NR runs on part of the frames; the frames between are rebuilt from NR results and the game's motion vectors (Mode).", nullptr},
+    {"FrameReuseMode", kUint, 0, 0.0f, 3.0f, 0.0f, "Network", "Mode", "FrameReuseMode. Bidirectional: each frame between is rebuilt from the NR results before and after it and the game's motion vectors; the picture is shown two frames late. Unidirectional: each frame between is rebuilt from the earlier NR results and the game's motion vectors only; no picture delay is added. It is less accurate than Bidirectional in fast motion, newly revealed areas and translucent HUDs. Split: the network's work is spread over the frames. Unsplit: the network runs whole on one frame, and its result is shown at once. With several passes, Split reuses pass 1 only and runs the passes after it on every frame, with one more network working memory (about 0.2 GB at 1080p, 0.7 GB at 4K). Unsplit reuses the whole stack, as Bidirectional does. Bidirectional, unsplit: as Bidirectional, with the network run whole on one frame; the picture is shown one frame late.", "Bidirectional\0Unidirectional, split\0Unidirectional, unsplit\0Bidirectional, unsplit\0", "0321"},
+    {"FrameReuseFrames", kUint, 0, 1.0f, 7.0f, 1.0f, "Network", "Reused frames", "FrameReuseFrames. Unidirectional only. The frames reused after each NR frame; 1 = NR on every other frame. More is faster, with lower picture quality.", nullptr},
+    {"FrameReusePacing", kBool, 0, 0.0f, 0.0f, 1.0f, "Network", "Even frame pacing", "FrameReusePacing. Holds the lighter frames so every frame reaches the screen at the same interval (no alternating long and short frames). Best with Anti-Latency on.", nullptr},
 };
 inline constexpr int kCount = int(sizeof kKeys / sizeof kKeys[0]);
 }  // namespace nr::reshade_layer_keys

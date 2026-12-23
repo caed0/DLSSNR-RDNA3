@@ -13,6 +13,10 @@
 namespace nr::gpu {
 // Recordings handed to a queue so far (with NR work in them), for the fallback below.
 inline std::atomic<uint64_t> submissions{0};
+// Network runs in parts (frame reuse's NetworkSplit) whose later parts were dropped before they ran: the activation
+// arenas keep sync words and tile counters that count whole runs, so every network makes its arena afresh (zero)
+// before its next run once this has moved (nr_runtime.cpp record_all; the D3D12 passthrough's network record)
+inline std::atomic<uint64_t> split_runs_abandoned{0};
 // A recording with no completion proof (an unknown submit, a receipt that never answers, a list never reset) is taken
 // as done by the rule the retirement used before the proofs (0.0.7 / b3i): 64 later submissions AND 2 s since this one
 // was last submitted (or made). The proof frees earlier; without one nothing waits forever.
@@ -22,6 +26,7 @@ struct Recording {
     std::mutex mutex;
     bool sealed = false;
     bool unknown_submit = false;
+    bool ever_submitted = false;   // (ran_ready: at least one submission known)
     std::chrono::steady_clock::time_point touched = std::chrono::steady_clock::now();
     uint64_t touched_at = submissions.load();
     bool fallback_due() const {
@@ -44,6 +49,27 @@ struct Recording {
         // A secondary can be reset while an executable primary still retains its earlier recording.
         return due || std::all_of(kept.begin(), kept.end(), [](const auto& p) { return p->ready(); });
     }
+    // HUD capture cannot treat elapsed time/submission count as a resource lifetime proof.
+    bool capture_ready() {
+        std::vector<std::shared_ptr<Recording>> owners;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
+            if (!sealed || unknown_submit || !waits.empty()) return false;
+            for (const auto& p:parents) if (auto owner=p.lock()) owners.push_back(std::move(owner));
+        }
+        return std::all_of(owners.begin(),owners.end(),[](const auto& p){return p->capture_ready();});
+    }
+    // Every execution of it known so far has finished on the GPU (at least one; none unknown) - also while it is not
+    // sealed. HUD FIX's chain snapshots: a game that keeps its closed command lists without Reset never
+    // seals them, so capture_ready() never came and each copy made a new back-buffer-size image (23 MB at 3200x1800,
+    // ~190 MB/s) until RAM ran out and the frame rate collapsed. Only a later re-execution of the same closed list is not
+    // covered.
+    bool ran_ready() {
+        std::lock_guard<std::mutex> guard(mutex);
+        waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
+        return ever_submitted && !unknown_submit && waits.empty();
+    }
     void seal() { std::lock_guard<std::mutex> guard(mutex); sealed = true; }
     void submitted(std::function<bool()> wait) {
         std::vector<std::shared_ptr<Recording>> kept;
@@ -51,6 +77,7 @@ struct Recording {
             std::lock_guard<std::mutex> guard(mutex);
             waits.erase(std::remove_if(waits.begin(), waits.end(), [](auto& f) { return f(); }), waits.end());
             kept = children;
+            ever_submitted = true;
             if (wait) waits.push_back(wait); else unknown_submit = true;
             touched = std::chrono::steady_clock::now();
             touched_at = ++submissions;
@@ -86,6 +113,13 @@ inline void forget(const void* key, const Ticket& ticket) {
     const auto i = recordings.find(key);
     if (i != recordings.end() && i->second == ticket) recordings.erase(i);
 }
+// A further list / command buffer a recording goes on in (a network run in parts: nr_present_pieces.hpp), found as that
+// recording: each of its submissions is the recording's too, which is done only when all of them are.
+inline void share(const void* key, const Ticket& t) {
+    if (!t) return;
+    std::lock_guard<std::mutex> guard(registry_mutex);
+    recordings[key] = t;
+}
 inline void inherit(const void* parent, const void* child) {
     if (const auto c = find(child)) {
         auto p = recording(parent);
@@ -119,6 +153,11 @@ struct Uses {
     }
     bool ready() const {
         return std::all_of(tickets.begin(), tickets.end(), [](const Ticket& t) { return t->ready(); });
+    }
+    bool untracked = false;
+    bool proven() const {
+        return !untracked &&
+               std::all_of(tickets.begin(), tickets.end(), [](const Ticket& t) { return t && t->capture_ready(); });
     }
 };
 } // namespace nr::gpu

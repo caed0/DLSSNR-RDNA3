@@ -1,3 +1,5 @@
+#include "nr_frame_reuse_policy.hpp"
+#include "nr_frame_pair.hpp"
 // dlssnr-amd.asi: our NR as a plugin of upstream OptiScaler, which loads every *.asi in <game>\OptiScaler\plugins
 // ([Plugins] LoadAsiPlugins=true) from its own DllMain and calls their InitializeASI there. OptiScaler stays as it
 // is and does the upscaling and frame generation; NR lives in its calls:
@@ -29,15 +31,19 @@
 //     the game makes its D3D12 device, so vkd3d-proton's vkCreateDevice can be wrapped where it gets it.
 // Every file stays where the OptiScaler route keeps it: the module folder is OptiScaler's (dlssnr-amd.ini,
 // dlssnr-amd\, dlssnr-amd.log, control.bin for NR Control).
+#include "nr_path_win.hpp"
 #include "MinHook.h"
 #include "nr_asi_wilsjo2.hpp"
 #include "nr_device_features.hpp"
 #include "nr_dlssnr_model.hpp"
 #include "nr_pe_session.hpp"
+#include "nr_pe_stats.hpp"
 #include "nr_ini_network.hpp"
 #include "nr_ngx_abi.hpp"
 #include "nr_pe_config.hpp"
 #include "nr_pe_control.hpp"
+#include "nr_control_shared.hpp"
+#include "nr_pe_crash.hpp"
 #include "nr_asi_hudcap.hpp"
 #include "nr_pe_interop.hpp"
 #include "nr_pe_vkdevice.hpp"
@@ -55,24 +61,34 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include "nr_frame_latency.hpp"
+#include "nr_ffx_pacing.hpp"
 #include <tlhelp32.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <array>
 #include <set>
+#include <unordered_set>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <deque>
+#include <condition_variable>
 
 #ifndef NR_BUILD_STAMP
 #define NR_BUILD_STAMP "unknown"
@@ -194,16 +210,22 @@ void judge_executable() {
 
 // [Hotfix] *ResourceBarrier in OptiScaler.ini beside OptiScaler (auto / absent: not set).
 void read_ini_barriers() {
-    char ini[MAX_PATH + 32];
+    char ini[MAX_PATH * 4 + 32];
     std::snprintf(ini, sizeof ini, "%s\\OptiScaler.ini", nr::pe::module_folder());
-    auto get = [&](const char* key) {
-        char v[32] = {};
-        GetPrivateProfileStringA("Hotfix", key, "", v, sizeof v, ini);
-        return v[0] >= '0' && v[0] <= '9' ? std::atoi(v) : -1;
+    auto get = [&](const char* key) {   // as OptiScaler's Config::readInt: "0x" hexadecimal, else decimal, the whole value
+        char v[64] = {};
+        if (nr::u8::profile("Hotfix", key, "", v, sizeof v, ini) >= sizeof v - 1) return -1;   // (cut off: not a value)
+        const char* s = v[0] == '+' ? v + 1 : v;
+        const bool hex = s == v && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && s[2];   // ("+0x..": no value, as there)
+        const char* digits = hex ? s + 2 : s;
+        if (!(*digits >= '0' && *digits <= '9') && !(hex && std::isxdigit(static_cast<unsigned char>(*digits)))) return -1;
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(digits, &end, hex ? 16 : 10);
+        return end && *end == 0 && n <= 0x7fffffffUL ? int(n) : -1;
     };
     g_ini.color = get("ColorResourceBarrier");
     g_ini.depth = get("DepthResourceBarrier");
-    g_ini.motion = get("MVResourceBarrier");
+    g_ini.motion = get("MotionVectorResourceBarrier");   // (OptiScaler's name: its Config.cpp; "MVResourceBarrier" was never one)
     g_ini.exposure = get("ExposureResourceBarrier");
     g_ini.output = get("OutputResourceBarrier");
 }
@@ -348,7 +370,10 @@ bool hold_released(int row) { return g_hold_released.erase(row) != 0; }
 // The sizes of a feature's create block (upstream RenoDX dlssnr.hpp, KCD2: an evaluate may carry the render size as
 // OutWidth while the create block and the output resource say the display size; the SDK's evaluate helper never
 // writes OutWidth): Width / Height and OutWidth / OutHeight, 0 not given.
-struct CreateSizes { uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0; };
+// extended: OptiScaler.ini [Menu] ExtendedLimits at the create (as_optiscaler_reads; the evaluates read with it).
+// out_subrects: DLSS.Enable.Output.Subrects at the create - OptiScaler places the output at DLSS.Output.Subrect.Base only
+// when it is on (upscalers/IFeature.cpp); -1 the create not seen (the base taken as given).
+struct CreateSizes { uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0; bool extended = false; int out_subrects = -1; };
 CreateSizes create_sizes(const NVSDK_NGX_Parameter* p) {
     CreateSizes c;
     if (!p) return c;
@@ -357,7 +382,98 @@ CreateSizes create_sizes(const NVSDK_NGX_Parameter* p) {
     if (p->Get("Height", &v) == NVSDK_NGX_Result_Success) c.in_h = v;
     if (p->Get("OutWidth", &v) == NVSDK_NGX_Result_Success) c.out_w = v;
     if (p->Get("OutHeight", &v) == NVSDK_NGX_Result_Success) c.out_h = v;
+    int e = 0;
+    c.out_subrects = p->Get("DLSS.Enable.Output.Subrects", &e) == NVSDK_NGX_Result_Success && e != 0 ? 1 : 0;
     return c;
+}
+// OpenRR (openrr-amd.asi: DLSS Ray Reconstruction on AMD, an OptiScaler plugin as this one, often installed beside it)
+// loaded in this process. What NR does for it below changes nothing while it is not.
+bool openrr_loaded() {
+    return GetModuleHandleW(L"openrr-amd.asi") != nullptr || GetModuleHandleW(L"openrr-amd-loadlate.asi") != nullptr;
+}
+// A feature's create block: its sizes and DLSS.Feature.Create.Flags. With OpenRR loaded it is read before the create
+// call (a create OpenRR answers may rewrite the block) and what it lacks then is taken from after the call; without
+// OpenRR it is read after the call, as always.
+struct CreateBlock { CreateSizes sizes; bool flags_known = false; uint32_t flags = 0; };
+CreateBlock read_create_block(const NVSDK_NGX_Parameter* p) {
+    CreateBlock b;
+    if (!p) return b;
+    b.sizes = create_sizes(p);
+    int flags = 0;
+    if (p->Get("DLSS.Feature.Create.Flags", &flags) == NVSDK_NGX_Result_Success) {
+        b.flags = uint32_t(flags);
+        b.flags_known = true;
+    }
+    return b;
+}
+CreateBlock create_block_before(const NVSDK_NGX_Parameter* p) { return openrr_loaded() ? read_create_block(p) : CreateBlock{}; }
+// OptiScaler.ini [Menu] ExtendedLimits = true: OptiScaler takes a create block's sizes as given (read every 5 s)
+bool optiscaler_extended_limits() {   // (at a feature's create only: a lock, the file read again after 5 s)
+    static std::mutex lock;
+    static bool on = false;
+    static ULONGLONG read = 0;
+    std::lock_guard<std::mutex> guard(lock);
+    const ULONGLONG now = GetTickCount64();
+    if (!read || now - read >= 5000) {
+        char path[MAX_PATH * 4 + 32];
+        std::snprintf(path, sizeof path, "%s\\OptiScaler.ini", nr::pe::module_folder());
+        char v[16] = {};
+        nr::u8::profile("Menu", "ExtendedLimits", "", v, sizeof v, path);
+        on = _stricmp(v, "true") == 0;
+        read = now;
+    }
+    return on;
+}
+// A feature's create sizes as OptiScaler reads them (upscalers/IFeature.cpp SetInitParameters, nightly-20261127), so
+// that NR's sizes are those of the feature OptiScaler made: with an output size given, a value outside 20..16384 is not
+// given, and - unless OptiScaler.ini [Menu] ExtendedLimits = true - each axis's larger value is the output's and the
+// smaller one the render size. (A game that hands CreateFeature the block GetOptimalSettings filled gives Width / Height
+// the display's and OutWidth / OutHeight the render's.) Said in the log when they came the other way round.
+void as_optiscaler_reads(CreateSizes& c) {
+    c.extended = optiscaler_extended_limits();
+    if (!c.out_w || !c.out_h) return;
+    const auto range = [](uint32_t& v) { if (v > 16384 || v < 20) v = 0; };
+    range(c.in_w); range(c.in_h); range(c.out_w); range(c.out_h);
+    if (c.extended) return;
+    const CreateSizes given = c;
+    c.in_w = std::min(given.in_w, given.out_w); c.out_w = std::max(given.in_w, given.out_w);
+    c.in_h = std::min(given.in_h, given.out_h); c.out_h = std::max(given.in_h, given.out_h);
+    static std::atomic<int> said{0};
+    if ((given.in_w > given.out_w || given.in_h > given.out_h) && said.fetch_add(1, std::memory_order_relaxed) < 8)
+        log("[nr] a feature's create block gives Width x Height %ux%u and OutWidth x OutHeight %ux%u: read as OptiScaler "
+            "reads it, render %ux%u, output %ux%u", given.in_w, given.in_h, given.out_w, given.out_h, c.in_w, c.in_h,
+            c.out_w, c.out_h);
+}
+void create_block_after(CreateBlock& b, const NVSDK_NGX_Parameter* p) {
+    const CreateBlock a = read_create_block(p);
+    if (!b.sizes.in_w) b.sizes.in_w = a.sizes.in_w;
+    if (!b.sizes.in_h) b.sizes.in_h = a.sizes.in_h;
+    if (!b.sizes.out_w) b.sizes.out_w = a.sizes.out_w;
+    if (!b.sizes.out_h) b.sizes.out_h = a.sizes.out_h;
+    if (!b.flags_known) { b.flags = a.flags; b.flags_known = a.flags_known; }
+    if (b.sizes.out_subrects <= 0) b.sizes.out_subrects = a.sizes.out_subrects;
+    as_optiscaler_reads(b.sizes);
+}
+// An evaluate's render size without DLSS.Render.Subrect.Dimensions, as OptiScaler takes it (upscalers/IFeature.cpp
+// GetRenderResolution): its Width x Height when its Width is below its OutWidth (no OutWidth given: below the create's
+// render width), else the create's render size; the create's not known: its Width x Height, else the colour's.
+void evaluate_render_size(const NVSDK_NGX_Parameter* p, const CreateSizes& c, uint32_t colour_w, uint32_t colour_h,
+                          uint32_t* w, uint32_t* h) {
+    unsigned int ew = 0, eh = 0, ow = 0, oh = 0;
+    const bool in = p->Get("Width", &ew) == NVSDK_NGX_Result_Success && p->Get("Height", &eh) == NVSDK_NGX_Result_Success &&
+                    ew && eh;
+    const bool out = p->Get("OutWidth", &ow) == NVSDK_NGX_Result_Success && p->Get("OutHeight", &oh) == NVSDK_NGX_Result_Success &&
+                     ow && oh;
+    if (c.in_w && c.in_h) {
+        const bool own = in && (out ? ew < ow : ew < c.in_w);
+        *w = own ? ew : c.in_w;
+        *h = own ? eh : c.in_h;
+        return;
+    }
+    // (the create not seen: its pair read as a create's, the smaller one the render size)
+    if (in && out && !c.extended && (ew > ow || eh > oh)) { *w = std::min(ew, ow); *h = std::min(eh, oh); return; }
+    *w = in ? ew : colour_w;
+    *h = in ? eh : colour_h;
 }
 // NROutputRect: Auto uses create, then evaluate, then resource size. Declared uses evaluate then resource;
 // Resource uses the allocation. Auto logs a disagreement between the create and evaluate sizes.
@@ -369,7 +485,27 @@ void output_size(const NVSDK_NGX_Parameter* p, const CreateSizes& c, uint32_t re
     p->Get("OutHeight", &eh);
     const uint32_t mode = output_rect_mode();
     if (mode == 2) { *w = res_w; *h = res_h; return; }
-    if (mode == 1) { *w = ew ? ew : res_w; *h = eh ? eh : res_h; return; }
+    if (mode == 1) {
+        // Declared: the evaluate's OutWidth x OutHeight - an output size where OptiScaler takes one (above the evaluate's
+        // Width: upscalers/IFeature.cpp GetRenderResolution). Not above it, the block carries the render size there (a
+        // game reusing the block GetOptimalSettings filled) and the output is the feature's as OptiScaler made it - the
+        // create's (as_optiscaler_reads) - else the resource's. [Menu] ExtendedLimits = true: as given.
+        unsigned int iw = 0, ih = 0;   // (each axis the evaluate gives: one below Width / Height rules the pair out)
+        const bool gw = p->Get("Width", &iw) == NVSDK_NGX_Result_Success && iw, gh = p->Get("Height", &ih) == NVSDK_NGX_Result_Success && ih;
+        if ((ew || eh) && ((gw && ew && iw > ew) || (gh && eh && ih > eh)) && !c.extended) {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+                log("[nr] the game's evaluate gives Width x Height %ux%u above OutWidth x OutHeight %ux%u: read as OptiScaler "
+                    "reads it, the output is %ux%u", iw, ih, ew, eh, c.out_w ? c.out_w : res_w, c.out_h ? c.out_h : res_h);
+            // (the create not seen: the larger of the evaluate's pair, as a create's is read)
+            const uint32_t pw = std::max<uint32_t>(iw, ew), ph = std::max<uint32_t>(ih, eh);
+            ew = c.out_w ? c.out_w : pw;
+            eh = c.out_h ? c.out_h : ph;
+        }
+        *w = ew ? ew : res_w;
+        *h = eh ? eh : res_h;
+        return;
+    }
     if (c.out_w && c.out_h) {
         *w = c.out_w; *h = c.out_h;
         static int said = 0;
@@ -391,8 +527,14 @@ struct Tracked {
     CreateSizes create;            // its create block's sizes
     std::map<int, LayerState> layers;   // by layer number ([LayerN]; 0 the one layer of a file without any)
     uint64_t chain_version = 0;         // the chain the layers were last matched against
-    ID3D12Resource* copy = nullptr;            // before the upscaler: the colour NR has run on, handed to it
+    ID3D12Resource* copy = nullptr;            // before the upscaler: the colour's region NR runs on
     D3D12_RESOURCE_STATES copy_state = D3D12_RESOURCE_STATE_COMMON;
+    // (a dynamic resolution) the region's size the copy was last used at, and whether it has moved: then the copy is made
+    // at the colour's allocation (every region fits) instead of at each region's size
+    uint32_t copy_w = 0, copy_h = 0;
+    bool copy_drs = false;
+    ID3D12Resource* mirror = nullptr;          // before the upscaler: the colour as the game made it, NR's answer in its
+    D3D12_RESOURCE_STATES mirror_state = D3D12_RESOURCE_STATE_COMMON;   // region - handed to the upscaler
     ID3D12Resource* out_copy = nullptr;        // after the upscaler, for an output subrect: its region
     D3D12_RESOURCE_STATES out_copy_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;   // UNORDERED_ACCESS between uses
     // [Inspect]: the output before and after the compared layers (NON_PIXEL_SHADER_RESOURCE between uses)
@@ -460,6 +602,7 @@ void forget(Tracked& t) {
     for (auto& [n, l] : t.layers) release_layer(l);
     t.layers.clear();
     release_resource(t.copy);
+    release_resource(t.mirror);
     release_resource(t.out_copy);
     release_resource(t.inspect_off);
     release_resource(t.inspect_on);
@@ -472,21 +615,18 @@ void forget(Tracked& t) {
 
 NVSDK_NGX_Result NR_NGX_MSABI hk_create(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Feature feature,
                                         NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle** out) {
+    CreateBlock block = create_block_before(p);
     const NVSDK_NGX_Result r = real_create(cmd, feature, p, out);
     if (r == NVSDK_NGX_Result_Success && out && *out) {
+        create_block_after(block, p);
         std::lock_guard<std::mutex> guard(g_lock);
         Tracked& t = g_features[(*out)->Id];
         forget(t);
         t = Tracked{};
         t.feature = int(feature);
-        t.create = create_sizes(p);
-        if (p) {
-            int flags = 0;
-            if (p->Get("DLSS.Feature.Create.Flags", &flags) == NVSDK_NGX_Result_Success) {
-                t.flags = uint32_t(flags);
-                t.flags_known = true;
-            }
-        }
+        t.create = block.sizes;
+        t.flags = block.flags;
+        t.flags_known = block.flags_known;
         log("[nr] OptiScaler feature %u made: NGX feature %d, flags 0x%x%s", (*out)->Id, int(feature), t.flags,
             t.flags_known ? "" : " (not given)");
     }
@@ -534,6 +674,7 @@ struct Chain {
     nr::pe::InspectConfig inspect;     // [Inspect]: NR Control's comparison
     nr::pe::HudFixConfig hud;          // [HudFix]
 };
+namespace pace { void configure(bool anti_latency, bool pacing); }
 // Under g_lock. A snapshot: an evaluate keeps the chain it started with while it lets go of the lock.
 std::shared_ptr<const Chain> chain_now() {
     static nr::pe::ChainFile file;
@@ -574,6 +715,18 @@ std::shared_ptr<const Chain> chain_now() {
     }
     chain.inspect = config.inspect;
     chain.hud = config.hud;
+    {   // Anti-Latency ([AntiLatency]) and even frame pacing (a layer with unidirectional, unsplit frame reuse and its pacing on)
+        bool pacing = false;
+        for (const Layer& l : chain.layers) {
+            if (l.cfg.processing == nr::pe::Processing::kWilsjo2)
+                pacing |= l.w2.frame_reuse && nr::frame_reuse::mode_whole(l.w2.frame_reuse_mode) && l.w2.frame_reuse_pacing;
+            else {
+                const auto& v = l.cfg.renodx.values;
+                pacing |= v.frame_reuse && nr::frame_reuse::mode_whole(v.frame_reuse_mode) && v.frame_reuse_pacing;
+            }
+        }
+        pace::configure(config.anti_latency.enabled, pacing);
+    }
     chain.output_rect = config.output_rect;
     ++chain.version;
     std::vector<int> numbers;
@@ -619,7 +772,7 @@ std::shared_ptr<const Chain> chain_now() {
             nr::dlssnr::layer_changed(row_number(was));
             nr::pe::control::layer_changed(row_number(was));
         }
-    nr::pe::events::note(nr::pe::events::kSettings, "NR chain%s: %s",
+    nr::pe::events::note(nr::pe::events::kSettings, "NR%s: %s",
                          config.layered ? "" : " (one layer, from [RenoDX] / [wilsjo2])", said.empty() ? "no layer enabled" : said.c_str());
     current = next;
     return current;
@@ -645,6 +798,25 @@ void match_layers(Tracked& t, const Chain& chain) {
 void layer_note(const Layer& l, uint32_t placement, uint32_t state, const char* note) {
     nr::pe::control::layer_ran(row_number(l), l.cfg.processing == nr::pe::Processing::kWilsjo2 ? 1u : 0u, placement, state,
                                note);
+}
+
+// A layer after the upscaler on an output it cannot write in place, when no copy of ours could be made (its format
+// has no writable twin, or no video memory): it does not run that frame and NR Control says why - nothing in its place.
+void copy_refused(const Layer& l, DXGI_FORMAT format, uint32_t w, uint32_t h) {
+    static DXGI_FORMAT said = DXGI_FORMAT_UNKNOWN;
+    if (said != format) {
+        said = format;
+        log("[nr] after the upscaler: a writable copy of the output (DXGI format %d, %ux%u) could not be made; the layer "
+            "does not run on these frames", int(format), w, h);
+    }
+    layer_note(l, 0, 3, "a writable copy of the output could not be made");
+}
+
+void skip_before_layers(const std::vector<const Layer*>& before, bool nr_on, const char* note) {
+    for (const Layer* l : before) {
+        if (l->cfg.processing == nr::pe::Processing::kWilsjo2 && !nr_on) continue;
+        layer_note(*l, 1u, 3u, note);
+    }
 }
 
 LayerState& layer_state(Tracked& t, const Layer& l) {
@@ -679,6 +851,54 @@ bool ensure_texture(ID3D12Device* device, ID3D12Resource*& tex, D3D12_RESOURCE_S
     return true;
 }
 
+// A typed format the resource can be written in (an sRGB format cannot be a UAV).
+DXGI_FORMAT writable(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM;
+        default: return f;
+    }
+}
+
+// A texture of `source`'s own description - size, format and flags (with unordered access added when `want_uav`, the
+// source's own flags otherwise; without deny-shader-resource), one mip - in COPY_DEST: what the upscaler is handed before
+// it, as the forked OptiScaler of 0.0.7 hands it (DlssNr_Dx12::CreateBufferResource). A texture of another size and
+// flags handed in the colour's place (the region at base 0) ended a game with FSR 4 on Windows at the first frame. False
+// when `source` is not a plain 2D texture, `want_uav` is requested on an sRGB format (no UAV), or it cannot be made.
+bool ensure_mirror(ID3D12Device* device, ID3D12Resource*& tex, D3D12_RESOURCE_STATES& state, ID3D12Resource* source,
+                   bool want_uav = true) {
+    D3D12_RESOURCE_DESC d = source->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1 || d.DepthOrArraySize != 1)
+        return false;
+    if (want_uav && d.Format != writable(d.Format)) return false;
+    d.MipLevels = 1;
+    d.Alignment = 0;
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Flags = (want_uav ? (d.Flags | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) : d.Flags) &
+              ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    if (tex) {
+        const D3D12_RESOURCE_DESC h = tex->GetDesc();
+        if (h.Width == d.Width && h.Height == d.Height && h.Format == d.Format && h.Flags == d.Flags) return true;
+        release_resource(tex);
+    }
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (test_fault("d12_resource") ||
+        FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&tex)))) {
+        tex = nullptr;
+        return false;
+    }
+    nr::vram::track_d3d12(device, tex, nr::vram::kCopies);
+    state = D3D12_RESOURCE_STATE_COPY_DEST;
+    return true;
+}
+
+bool rect_fits(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t tw, uint32_t th) {
+    return w && h && x < tw && y < th && w <= tw - x && h <= th - y;
+}
+
 void copy_region(ID3D12GraphicsCommandList* cmd, ID3D12Resource* dst, uint32_t dx, uint32_t dy, ID3D12Resource* src,
                  uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     D3D12_TEXTURE_COPY_LOCATION d{}, s{};
@@ -689,6 +909,7 @@ void copy_region(ID3D12GraphicsCommandList* cmd, ID3D12Resource* dst, uint32_t d
 }
 
 
+bool reuse_needs_vectors_only();
 bool read_frame(const NVSDK_NGX_Parameter* p, const Tracked& t, Frame& f) {
     // DLSS-D (Ray Reconstruction) blocks may name them DLSSD.*, as the forked OptiScaler reads them.
     f.color = get_resource(p, "Color", &f.color_as_resource);
@@ -700,7 +921,7 @@ bool read_frame(const NVSDK_NGX_Parameter* p, const Tracked& t, Frame& f) {
     f.motion = get_resource(p, "MotionVectors");
     if (!f.motion) f.motion = get_resource(p, "DLSSD.MotionVectors");
     f.exposure = get_resource(p, "ExposureTexture");
-    if (!f.color || !f.output || !f.depth || !f.motion) return false;
+    if (!f.color || !f.output || !f.motion || (!f.depth && !reuse_needs_vectors_only())) return false;
     f.flags_known = t.flags_known;
     f.flags = t.flags;
     if (!f.flags_known) {
@@ -713,14 +934,15 @@ bool read_frame(const NVSDK_NGX_Parameter* p, const Tracked& t, Frame& f) {
     const D3D12_RESOURCE_DESC cd = f.color->GetDesc(), od = f.output->GetDesc();
     f.render_w = f.subrect_w = get_uint(p, "DLSS.Render.Subrect.Dimensions.Width");
     f.render_h = f.subrect_h = get_uint(p, "DLSS.Render.Subrect.Dimensions.Height");
-    if (!f.render_w || !f.render_h) {   // the evaluate's Width / Height, else the create block's, else the colour's
-        f.render_w = get_uint(p, "Width", t.create.in_w ? t.create.in_w : uint32_t(cd.Width));
-        f.render_h = get_uint(p, "Height", t.create.in_h ? t.create.in_h : cd.Height);
-    }
+    if (!f.render_w || !f.render_h)   // as OptiScaler takes it: the evaluate's Width / Height or the create's render size
+        evaluate_render_size(p, t.create, uint32_t(cd.Width), cd.Height, &f.render_w, &f.render_h);
     f.color_x = get_uint(p, "DLSS.Input.Color.Subrect.Base.X");
     f.color_y = get_uint(p, "DLSS.Input.Color.Subrect.Base.Y");
-    f.out_x = get_uint(p, "DLSS.Output.Subrect.Base.X");
-    f.out_y = get_uint(p, "DLSS.Output.Subrect.Base.Y");
+    const uint32_t cw = uint32_t(cd.Width), ch = cd.Height;
+    if (!cw || !ch) return false;
+    // (the output's base only where the create turned output subrects on, as OptiScaler places it; create not seen: given)
+    f.out_x = t.create.out_subrects != 0 ? get_uint(p, "DLSS.Output.Subrect.Base.X") : 0;
+    f.out_y = t.create.out_subrects != 0 ? get_uint(p, "DLSS.Output.Subrect.Base.Y") : 0;
     output_size(p, t.create, uint32_t(od.Width), od.Height, &f.out_w, &f.out_h);
     if (!f.out_w || !f.out_h) { f.out_w = uint32_t(od.Width); f.out_h = od.Height; }
     // a region that does not fit the resource: clamped to it
@@ -732,7 +954,7 @@ bool read_frame(const NVSDK_NGX_Parameter* p, const Tracked& t, Frame& f) {
     f.depth_rect = {get_uint(p, "DLSS.Input.Depth.Subrect.Base.X"), get_uint(p, "DLSS.Input.Depth.Subrect.Base.Y"),
                     f.render_w, f.render_h};
     const bool low_res_mv = !f.flags_known || (f.flags & kFlagMvLowRes) != 0;
-    f.motion_rect = {get_uint(p, "DLSS.Input.MV.SubrectBase.X"), get_uint(p, "DLSS.Input.MV.SubrectBase.Y"),
+    f.motion_rect = {get_uint(p, "DLSS.Input.MV.Subrect.Base.X"), get_uint(p, "DLSS.Input.MV.Subrect.Base.Y"),
                      low_res_mv ? f.render_w : f.out_w, low_res_mv ? f.render_h : f.out_h};
     if (!low_res_mv && f.motion) {   // display-size vectors declared that the resource cannot hold: the part it holds (0.0.7's)
         const D3D12_RESOURCE_DESC md = f.motion->GetDesc();
@@ -777,6 +999,7 @@ bool inspect_span(const nr::pe::InspectConfig& ic, const std::vector<const Layer
 bool inspect_format(DXGI_FORMAT f) {
     switch (f) {
         case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
         case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS:
         case DXGI_FORMAT_R11G11B10_FLOAT:
         case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
@@ -807,9 +1030,10 @@ bool inspect_copy(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Re
 // off), or the comparison of before (`off`, taken by inspect_copy) and now.
 void inspect_show(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const nr::pe::InspectConfig& ic, ID3D12Resource* off,
                   D3D12_RESOURCE_STATES& off_state, ID3D12Resource*& on, D3D12_RESOURCE_STATES& on_state,
-                  ID3D12Resource* frame) {
+                  ID3D12Resource* frame, uint32_t pw = 0, uint32_t ph = 0) {
     if (!off) return;
-    const D3D12_RESOURCE_DESC d = frame->GetDesc();
+    D3D12_RESOURCE_DESC d = frame->GetDesc();
+    if (pw && ph) { d.Width = pw; d.Height = ph; }   // (a dynamic resolution: the region in our larger copy)
     if (!ic.apply_model) {
         transition(cmd, off, off_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transition(cmd, frame, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -871,10 +1095,13 @@ long chosen_index(const nr::pe::InspectConfig& ic, const std::vector<const Layer
     return -1;
 }
 
-void run_renodx(ID3D12GraphicsCommandList* cmd, LayerState& ls, const Layer& layer, int placement, const Frame& f,
-                ID3D12Resource* target, uint32_t w, uint32_t h, const States& st) {
+// `colour`: when given, the picture read from another resource, in NON_PIXEL_SHADER_RESOURCE (the game's colour before the
+// upscaler), its answer stored into `target` (UNORDERED_ACCESS); null: `target` in place. True when it evaluated (then
+// `target` holds the answer, or the colour where the network did not run).
+bool run_renodx(ID3D12GraphicsCommandList* cmd, LayerState& ls, const Layer& layer, int placement, const Frame& f,
+                ID3D12Resource* target, uint32_t w, uint32_t h, const States& st, ID3D12Resource* colour = nullptr) {
     ID3D12Device* device = nullptr;
-    if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
+    if (FAILED(cmd->GetDevice(IID_PPV_ARGS(&device))) || !device) return false;
     Feature*& feature = ls.nr[placement];
     if (!feature) {
         int rc = 0;
@@ -882,7 +1109,7 @@ void run_renodx(ID3D12GraphicsCommandList* cmd, LayerState& ls, const Layer& lay
         if (!feature) {
             log("[nr] NR feature could not be made (0x%08X): %s", unsigned(rc), nr::dlssnr::last_error());
             device->Release();
-            return;
+            return false;
         }
     }
     // What the forked OptiScaler's hooks told the model (nr_pe_renodx_route.hpp), from the game's own block: the
@@ -897,9 +1124,13 @@ void run_renodx(ID3D12GraphicsCommandList* cmd, LayerState& ls, const Layer& lay
     rf.pre_exposure = f.pre_exposure;
     rf.exposure = f.exposure;
     rf.exposure_state = uint32_t(st.exposure);
+    {   // (a dynamic resolution) our copy made for a range of sizes: the picture's extent in it
+        const D3D12_RESOURCE_DESC td = target->GetDesc();
+        if (!colour && (uint64_t(w) < td.Width || h < td.Height)) { rf.picture_width = w; rf.picture_height = h; }
+    }
     route::begin_run(rf);
     route::note_encode(hdr, w, h);
-    route::set_direct(target);
+    route::set_direct(colour ? nullptr : target);
     // The guides in the state the model reads them in, as the forked OptiScaler held them for it.
     transition(cmd, f.depth, st.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (f.motion != f.depth) transition(cmd, f.motion, st.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -908,7 +1139,7 @@ void run_renodx(ID3D12GraphicsCommandList* cmd, LayerState& ls, const Layer& lay
         route::CallSettings settings(&layer.cfg.renodx.values);
         route::CallNetwork network(layer.network);
         route::CallLayer number(row_number(layer));
-        nr::dlssnr::evaluate_d3d12(cmd, feature, nullptr, target, f.depth, f.motion, target, w, h, f.depth_rect,
+        nr::dlssnr::evaluate_d3d12(cmd, feature, nullptr, colour ? colour : target, f.depth, f.motion, target, w, h, f.depth_rect,
                                    f.motion_rect, (f.flags & kFlagDepthInverted) ? 1 : 0, f.reset || hold_released(row_number(layer)) ? 1 : 0,
                                    nr::dlssnr::Controls6{}, f.mv_x, f.mv_y);
     }
@@ -916,6 +1147,7 @@ void run_renodx(ID3D12GraphicsCommandList* cmd, LayerState& ls, const Layer& lay
     transition(cmd, f.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, st.depth);
     route::end_run();
     device->Release();
+    return true;
 }
 
 // ---- RenoDX's NR screenshot of the final picture -----------------------------------------------------------------
@@ -960,6 +1192,17 @@ bool clone_of(ID3D12Device* device, ID3D12Resource*& clone, ID3D12Resource* sour
     return true;
 }
 
+// Before copying a game's guides at its evaluate: a full barrier (aliasing, no resources). The states we assume for
+// them are a guess (OptiScaler's DepthResourceBarrier; a game may leave them as it wrote them), and with only the
+// transitions the depth copy took some tiles before the game's last write to it had landed - runs of one game differed,
+// those tiles holding last frame's depth (a test game under vkd3d-proton; with the full barrier: identical).
+// It waits for ALL of the queue's earlier GPU work: only where a depth copy is made (capture_guides: depth_wanted).
+void guide_copy_barrier(ID3D12GraphicsCommandList* cmd) {
+    D3D12_RESOURCE_BARRIER ab{};
+    ab.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    cmd->ResourceBarrier(1, &ab);
+}
+
 // The source metadata and guide textures belong to the held input, not the live game's next frame.
 bool hold_inputs(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, HoldCopy& h,
                  Frame& f, States& st, nr::asi::Wilsjo2Frame& wf) {
@@ -971,6 +1214,7 @@ bool hold_inputs(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, HoldCopy&
         // Allocate the complete set before recording any copy.
         for (int i = 0; i < 3; ++i)
             if (src[i] && !clone_of(device, h.guides[i], src[i])) { h.held = false; return false; }
+        guide_copy_barrier(cmd);
         for (int i = 0; i < 3; ++i) if (src[i]) {
             transition(cmd, src[i], from[i], D3D12_RESOURCE_STATE_COPY_SOURCE);
             cmd->CopyResource(h.guides[i], src[i]);
@@ -1002,6 +1246,7 @@ void late_capture(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const Fr
     }
     const std::pair<ID3D12Resource*, std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> pairs[2] = {
         {g_late.depth, {f.depth, st.depth}}, {g_late.motion, {f.motion, st.motion}}};
+    guide_copy_barrier(cmd);
     for (const auto& pr : pairs) {
         transition(cmd, pr.second.first, pr.second.second, D3D12_RESOURCE_STATE_COPY_SOURCE);
         cmd->CopyResource(pr.first, pr.second.first);
@@ -1009,16 +1254,6 @@ void late_capture(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const Fr
     }
     g_late.f = f;
     g_late.armed = true;
-}
-
-// A typed format the back buffer's copy can be written in (an sRGB format cannot be a UAV).
-DXGI_FORMAT writable(DXGI_FORMAT f) {
-    switch (f) {
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM;
-        default: return f;
-    }
 }
 
 void late_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
@@ -1125,11 +1360,34 @@ void late_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
 // never does). Frame generation's cadence below; not yet: the composition around the game's HUD (HUD FIX).
 constexpr uint32_t kPresentRing = 8;                 // present_path.hpp kPresentRing
 constexpr DWORD kPresentSlotWaitMs = 100;            // kPresentSlotWaitMs
-constexpr uint32_t kPresentGuideSets = 4;            // kPresentGuideSets
+// The log's pacing line (pacing_watch below): the game's Presents the layers ran in, the time they took on the CPU,
+// and their waits for a ring slot (a Present of eight ago still on the GPU), in microseconds
+struct PacingStats {
+    std::atomic<uint64_t> top_calls{0}, top_us{0}, top_max_us{0}, waits{0}, wait_us{0};
+    // DLSS-G through NGX: evaluates that ran the layers; the game's presents left to them (counted down / held by the
+    // last evaluate's time); presents that ran the layers themselves while DLSS-G evaluated (none expected)
+    std::atomic<uint64_t> dlssg_evals{0}, dlssg_taken{0}, dlssg_held{0}, dlssg_at_present{0};
+    // at those evaluates, frame generation's HUD-less frame given NR's change: DLSS-G's own (its evaluate's), another
+    // hand-over's, none
+    std::atomic<uint64_t> dlssg_hud_own{0}, dlssg_hud_other{0}, dlssg_hud_none{0};
+};
+PacingStats g_pacing;
+uint64_t pacing_us() {
+    static const double per_us = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return double(f.QuadPart) / 1e6; }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return uint64_t(double(c.QuadPart) / per_us);
+}
+constexpr uint32_t kPresentGuideSets = 4;            // kPresentGuideSets (the Vulkan and D3D11 paths: the oldest is reused)
+// D3D12: four sets, more (up to eight, each made when first needed) while every one is still read by a Present on the
+// GPU - a GPU-bound game whose Presents run frames behind found all four in use, its capture skipped: wilsjo2 at
+// Present then left those frames alone and the cadence lost them (NR Control flicking between running and not run)
+constexpr uint32_t kD12GuideSets = 8, kD12GuideSetsBase = 4;
 constexpr uint64_t kPresentGuideMaxAge = 8;          // kPresentGuideMaxAge (presents)
 constexpr ULONGLONG kPresentGuideMaxAgeMs = 250;     // kPresentGuideMaxAgeNs
 
 struct GuideSet {
+    uint32_t feature=0;
     ID3D12Resource *depth = nullptr, *motion = nullptr;   // copies, in COPY_DEST between uses
     Frame f;                                   // the evaluate's contract (its resources are not used at the Present)
     nr::asi::Wilsjo2Frame w2;                  // the same for the wilsjo2 processing (its own guide regions)
@@ -1138,6 +1396,10 @@ struct GuideSet {
     ULONGLONG captured_ms = 0;
     uint32_t out_w = 0, out_h = 0;             // the upscaler's output (the aspect a back buffer must have)
     uint64_t read_value = 0;                   // the ring's fence value of the last Present that read it
+    uint64_t read_order = 0;                   // when it was last read (PresentPath::reads then): the newest is kept
+    // read on another's command list (DLSS-G's evaluate, present_layers' DlssgAt): that recording; the set is reused
+    // only once it is done (nr_gpu_completion.hpp)
+    nr::gpu::Ticket read_ticket;
     // submission (g_capture_lock): the game's list it was recorded on until that list is executed; then the queue it
     // ran on and our tracker's signal after it
     ID3D12CommandList* list = nullptr;
@@ -1145,9 +1407,14 @@ struct GuideSet {
     ID3D12Fence* fence = nullptr;
     uint64_t value = 0;
 };
-struct PresentLayer {                          // a Present layer's own
+struct PresentLayer {
+    uint8_t input_age=0;                          // a Present layer's own
     Feature* nr = nullptr;                     // RenoDX: its model feature at the back buffer's extent
     nr::asi::Wilsjo2Owner* w2 = nullptr;       // wilsjo2: its state (the common pipeline's)
+    ID3D12Resource* pq[3]{};
+    D3D12_RESOURCE_STATES pq_state[3]{};
+    uint32_t pq_index = 0;
+    void clear_pq() { for (auto*& p : pq) if (p) release_resource(p); pq_index = 0; }
     bool w2_reset = true;                      // wilsjo2: the last finished picture did not run
     uint32_t w = 0, h = 0;
     bool real_guides = false;                  // its last run had the game's guides (a change restarts its history)
@@ -1156,41 +1423,91 @@ struct PresentLayer {                          // a Present layer's own
     nr::pe::Processing processing = nr::pe::Processing::kRenoDX;   // what it was made for
 };
 struct PresentPath {
-    GuideSet sets[kPresentGuideSets];
+    struct ToolInput {
+        ID3D12Resource* image = nullptr;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    };
+    ToolInput tool_input[3];
+    nr::frame_pair::History tool_history;
+    void clear_tool_inputs() {
+        if (!tool_history.width) return;
+        for (auto& input : tool_input) release_resource(input.image);
+        tool_history = {};
+    }
+
+    GuideSet sets[kD12GuideSets];
     // [Inspect]: the back buffer's copy before and after the compared Present layers (NON_PIXEL_SHADER_RESOURCE)
     ID3D12Resource* inspect_off = nullptr;
     ID3D12Resource* inspect_on = nullptr;
     D3D12_RESOURCE_STATES inspect_off_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                           inspect_on_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     HoldCopy hold;                             // [Inspect] HoldFrame of a Present layer
-    uint64_t serial = 0, presents = 0;
+    uint64_t serial = 0, presents = 0, reads = 0;
     ID3D12Device* device = nullptr;            // the ring's
     ID3D12CommandAllocator* allocators[kPresentRing] = {};
     ID3D12GraphicsCommandList* list = nullptr;
     ID3D12Fence* fence = nullptr;
     uint64_t submitted = 0, slot_value[kPresentRing] = {};
+    // An unsplit frame reuse network run's further parts (nr::pe::PresentPieces): lists of their own a ring slot has,
+    // executed one by one after the slot's list - each its own GPU job (made when first wanted; the slot's fence covers them)
+    std::vector<nr::pe::D3d12PieceList> pieces[kPresentRing];
+    // The staged submission's fence (execute_d3d12_parts_staged): signalled after each part, its own event to wait on
+    ID3D12Fence* piece_fence = nullptr;
+    HANDLE piece_event = nullptr;
+    uint64_t piece_value = 0;
+    void release_pieces() { for (auto& ring : pieces) nr::pe::d3d12_release_pieces(ring); }
+    // HUD FIX's chain capture: its HUD count copied out by the slot's list (READBACK, 512 bytes a slot) and the image
+    // whose copy it was checking (0: none in that slot)
+    ID3D12Resource* hud_rb = nullptr;
+    uint64_t hud_rb_image[kPresentRing] = {};
+    uint32_t hud_rb_total[kPresentRing] = {};
     HANDLE event = nullptr;
     bool slot_wait_off = false;
     ID3D12Resource* target = nullptr;          // the back buffer's copy NR runs on, in place
     D3D12_RESOURCE_STATES target_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     // wilsjo2's HDR10 finished picture: the linear BT.709 copy it runs on and the re-encoded one (UNORDERED_ACCESS)
     ID3D12Resource *linear = nullptr, *encoded = nullptr;
-    // HUD FIX (wilsjo2_hudfix.comp): the frame before the layers, the last one (the estimate's), the HUD's alpha and
-    // confidence (R16G16B16A16_FLOAT), the counts and the estimate's tile flags (R32_UINT, hud_stats_size);
+    // HUD FIX (hudfix.comp): the frame before the layers and the counts (R32_UINT, kHudStatsW x kHudStatsH);
     // UNORDERED_ACCESS between uses
-    ID3D12Resource *hud_back = nullptr, *hud_prev = nullptr, *hud_alpha = nullptr, *hud_stats = nullptr;
+    struct HudInput {
+        ToolInput back, clean, alpha, stats, fg;
+        uint64_t tick = 0, version = 0, chain_image = 0;
+        uint32_t source = 0, width = 0, height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        bool has_fg = false, from_fg = false;
+    };
+    HudInput hud_inputs[3];
+    uint64_t guide_history[3]{};
+    uint64_t hud_tick = 0;
+    void clear_hud_inputs() {
+        for (HudInput& slot : hud_inputs) {
+            for (auto* t : {&slot.back,&slot.clean,&slot.alpha,&slot.stats,&slot.fg}) release_resource(t->image);
+            slot = {};
+        }
+        std::fill_n(guide_history,3,0); hud_tick = 0;
+    }
+    ID3D12Resource *hud_back = nullptr, *hud_stats = nullptr;
+    ID3D12Resource* hud_ui = nullptr; // typed copy of the game's authored UI; UNORDERED_ACCESS between uses
+    D3D12_RESOURCE_STATES hud_ui_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    int hud_ui_report = -1;
     D3D12_RESOURCE_STATES hud_back_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          hud_prev_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          hud_alpha_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                           hud_stats_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    bool hud_prev_valid = false, hud_fresh = true, hud_said = false;
-    uint32_t hud_parity = 0;
-    uint64_t hud_estimated_at = ~0ull;   // the estimate's last Present: after a gap it starts afresh
+    bool hud_said = false;
+    // frame generation's HUD-less frame with the layers' change (present_layers' fg_delta): the frame before the layers
+    // (when HUD FIX keeps none), the result, an alpha of 0 (R16G16B16A16_FLOAT, zero at creation); UNORDERED_ACCESS
+    ID3D12Resource *fg_pre = nullptr, *fg_out = nullptr, *fg_zero = nullptr;
+    D3D12_RESOURCE_STATES fg_pre_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                          fg_out_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                          fg_zero_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    bool fg_said = false;
     D3D12_RESOURCE_STATES linear_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, encoded_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     std::map<int, PresentLayer> layers;        // by layer number
     std::atomic<bool> unusable{false};         // this swap chain cannot be served: the layers run after the upscaler
     std::atomic<bool> unusable_w2{false};      // the same for wilsjo2 layers (its finished picture's formats)
     std::atomic<uint64_t> served_ms{0};        // the last Present that ran its layers (GetTickCount64)
+    std::atomic<uint64_t> top_seen{0};         // the game's own Presents seen (game_present_before)
+    std::atomic<uint64_t> sys_calls{0};        // the system's Presents seen (on_present)
+    std::atomic<uint32_t> skip_mask{0};        // why Presents since the last served one did not run the layers (bits)
     uint64_t wanted_since_ms = 0;              // since when evaluates have Present layers (0: none), under g_lock
     std::atomic<bool> wanted{false};           // the chain has RenoDX layers at Present (evaluates copy guides)
     std::atomic<uint64_t> wanted_checked_ms{0};   // when a Present last let present_layers look at the chain (below)
@@ -1207,6 +1524,18 @@ struct PresentPath {
     struct Declaration { uint32_t w = 0, h = 0, multiplier = 0; ULONGLONG ms = 0; uint64_t presents = 0; } declaration;
     std::atomic<ULONGLONG> top_ms{0};          // the game's own swap chain served the layers then (game_present)
     uint64_t chain_version = 0;
+    // The game's swap chain as its last Present saw it (screen_of): colour space and HDR white for the layers at DLSS-G's
+    // evaluate, which has no swap chain in hand
+    struct Screen { int space = 0; bool space_set = false; float white = 0.f; bool known = false; } screen;
+    // DLSS-G through NGX (Streamline's sl.dlss_g with OptiScaler's DLSSG replacement): the layers ran at its evaluate
+    // (dlssg_layers); the presents of that game frame - its generated ones and the real one, made by Streamline on the
+    // swap chain under its proxy - are left alone. dlssg_left: those still to come; dlssg_ms: the last such evaluate.
+    std::atomic<uint32_t> dlssg_left{0};
+    std::atomic<ULONGLONG> dlssg_ms{0};
+    std::atomic<IDXGISwapChain*> dlssg_sc{nullptr};   // the game's swap chain its last Present came on (a key only)
+    ID3D12Resource* dlssg_back = nullptr;      // the last evaluate's DLSSG.Backbuffer (a key only, for one log line)
+    bool dlssg_said = false, dlssg_back_said = false;
+    bool dlssg_menu_frame = false;             // the next taken present is the first of a game frame (for NR Control)
 };
 PresentPath g_present;                         // under g_lock, but the submission fields of `sets`
 std::mutex g_capture_lock;                     // GuideSet's submission fields; never held across ExecuteCommandLists
@@ -1217,101 +1546,234 @@ bool aspect_matches(uint32_t sw, uint32_t sh, uint32_t tw, uint32_t th) {   // p
 }
 
 bool present_layer(const Layer& l) { return l.cfg.placement == nr::pe::Placement::kPresent; }
-// HUD FIX's counts image (wilsjo2_hudfix.comp): its counts in row 0, a texel an 8 x 8 tile below
-uint32_t hud_stats_w(uint32_t w) { return std::max(4u, (w + 7) / 8); }
-uint32_t hud_stats_h(uint32_t h) { return 1 + 2 * ((h + 7) / 8); }   // two tile-flag sets
+// HUD FIX's counts (hudfix.comp u1): four counters in one row
+constexpr uint32_t kHudStatsW = 4, kHudStatsH = 1;
 
 // HUD FIX's line for NR Control (nr_pe_control.hpp hud_facts), from a Present that reached its layers (`layers`: some
 // run there). `follows`: the capture follows this API (D3D12, D3D11, Vulkan); `captured` this frame, else `why` not.
 void hud_report(bool layers, bool follows = false, bool captured = false, const std::string& why = std::string(),
                 bool fg_api = false, bool fg = false, const std::string& fg_why = std::string(), const char* fg_source = "",
-                bool broken = false) {
+                bool broken = false, bool fg_offered = false, int capture_ok = -1, const char* how = nullptr) {
     const bool d3d12 = follows;
-    // greyed while it cannot run: frame generation's HUD-less frame not handed over for 2 s; the capture's hooks failed
-    static ULONGLONG fg_seen = 0, fg_watched = 0;   // a hand-over last seen; watched since (Auto / Game armed it)
+    // greyed while it cannot run: frame generation's HUD-less frame not handed over for 2 s; the capture's hooks failed.
+    // Hand-overs are followed in every mode (fg_offered while not armed), so the menu shows what can run before a
+    // method is picked - it used to be watched only once Auto / Game armed it, and greyed only after it was chosen.
+    static ULONGLONG fg_seen = 0, fg_watched = 0;   // a hand-over last seen; watched since
     const ULONGLONG now_ms = GetTickCount64();
-    const uint32_t mode_now = chain_now() ? chain_now()->hud.mode : 0;
-    if (!(mode_now == 1 || mode_now == 2)) fg_watched = 0;
-    else if (!fg_watched) fg_watched = now_ms;
-    if (fg) fg_seen = now_ms;
-    // greyed only once it was watched for 2 s and nothing came (off: it is not watched, so not greyed)
+    if (!fg_watched) fg_watched = now_ms;
+    if (fg || fg_offered) fg_seen = now_ms;
+    // greyed once it was watched for 2 s and nothing came
     const bool fg_absent = fg_api && fg_watched && now_ms - fg_watched > 2000 && (!fg_seen || now_ms - fg_seen > 2000);
     const std::shared_ptr<const Chain> c = chain_now();
     const uint32_t mode = c ? c->hud.mode : 0;
-    const char* const no_game = "frame generation's HUD-less frame is read for D3D12 games only";
-    const char* const no_capture = "the capture before the HUD does not follow this game's API";
-    std::string now = mode == 0 ? "off"
-                      : !layers ? "nothing: no layer runs at Present"
-                      : mode == 4 ? "estimated"
-                      : fg && (mode == 1 || mode == 2) ? std::string("frame generation's HUD-less frame (") + fg_source + ")"
-                      : mode == 2 ? (fg_api ? "nothing this frame: " + fg_why : std::string("nothing: ") + no_game)
-                      : captured  ? "captured before the HUD"
-                      : mode == 1 ? (d3d12 ? "estimated (captured: " + why + ")" : std::string("estimated"))
-                      : d3d12     ? "nothing this frame: " + why : std::string("nothing: ") + no_capture;
-    static std::string said;   // the log: its changes, the first 40
+    // the capture before the HUD the same way: armed (Auto, Captured) for 2 s with layers running and nothing captured
+    // greys it, until a capture succeeds; the verdict stays while another method is chosen (unarmed, it is not tried)
+    static ULONGLONG cap_seen = 0, cap_watched = 0;
+    static bool cap_absent = false;
+    static std::string cap_why;
+    const bool cap_armed = d3d12 && layers && (mode == 1 || mode == 3);
+    const bool cap_now = capture_ok < 0 ? captured : capture_ok != 0;
+    if (!cap_armed) cap_watched = 0;
+    else {
+        if (!cap_watched) cap_watched = now_ms;
+        if (cap_now) { cap_seen = now_ms; cap_absent = false; }
+        else if (now_ms - cap_watched > 2000 && (!cap_seen || now_ms - cap_seen > 2000)) {
+            cap_absent = true;
+            if (!why.empty()) cap_why = why;
+        }
+    }
+    const char* const no_game = NR_N("frame generation's HUD-less frame is read for D3D12 games only");
+    const char* const no_capture = NR_N("the capture before the HUD does not follow this game's API");
+    const bool estimated_off = c && c->hud.estimated_asked;
+    std::string now = estimated_off ? NR_N("off: Estimated is switched off in this version")
+                      : mode == 0 ? NR_N("off")
+                      : !layers ? NR_N("nothing: no layer runs at Present")
+                      : fg && (mode == 1 || mode == 2) ? std::string(NR_N("frame generation's HUD-less frame (")) + fg_source + ")"
+                      : mode == 2 ? (fg_api ? NR_N("nothing this frame: ") + fg_why : std::string(NR_N("nothing: ")) + no_game)
+                      : captured  ? std::string(how ? how : NR_N("captured before the HUD"))
+                      : mode == 1 ? (d3d12 ? NR_N("nothing this frame: ") + why : std::string(NR_N("nothing: ")) + no_capture)
+                      : d3d12     ? NR_N("nothing this frame: ") + why : std::string(NR_N("nothing: ")) + no_capture;
+    static std::string said;
     static int changes = 0;
+    static uint32_t logged_mode=~0u;
+    if (logged_mode!=mode) {
+        static const char* modes[]={"off","auto","game","captured","estimated"};
+        log("[nr] HUD FIX mode: %s",mode<5 ? modes[mode] : "unknown");
+        logged_mode=mode;
+        said.clear(); changes=0; // Each selected mode needs its own actual-source status, even after startup chatter.
+    }
     if (now != said && changes < 40) {
         ++changes;
         log("[nr] HUD FIX now: %s%s", now.c_str(), changes == 40 ? " (further changes not logged)" : "");
         said = now;
     }
     const std::string why_game = !fg_api ? std::string(no_game)
-                                 : fg_absent ? (fg_why.empty() ? std::string("the game hands its frame generation no HUD-less frame") : fg_why)
+                                 : fg_absent ? (fg_why.empty() ? std::string(NR_N("the game hands its frame generation no HUD-less frame")) : fg_why)
                                              : std::string();
-    const std::string why_capture = !d3d12 ? std::string(no_capture) : broken ? why : std::string();
+    const std::string why_capture = !d3d12 ? std::string(no_capture) : broken ? why
+                                    : cap_absent ? (cap_why.empty() ? std::string(NR_N("no frame before the HUD was found in this game")) : cap_why)
+                                                 : std::string();
     nr::pe::control::hud_facts(now.c_str(), why_game.c_str(), why_capture.c_str(), "");
 }
 bool renodx_layer(const Layer& l) { return l.cfg.processing == nr::pe::Processing::kRenoDX; }
+// A layer with frame reuse switched on (RenoDX's NRFrameReuse, a wilsjo2 layer's FrameReuse): at the Present the frame it
+// shows can be an earlier frame's (even frames), so the screenshot / Compare pair takes the input that frame came from.
+bool reuse_layer(const Layer& l) { return renodx_layer(l) ? l.cfg.renodx.values.frame_reuse : l.w2.frame_reuse; }
+bool reuse_needs_vectors_only() {
+    const auto chain=chain_now();
+    return std::any_of(chain->layers.begin(),chain->layers.end(),[](const Layer& l){return present_layer(l) && reuse_layer(l);});
+}
+// A layer whose picture is shown later: frame reuse - the pair tools, DLSS-G's hand-over, the per-Present age and the
+// guide cuts follow it
+// (unidirectional frame reuse: nothing shown late - not delayed, not grouped; it runs alone at its Present)
+bool uni_reuse_layer(const Layer& l) {
+    return reuse_layer(l) && nr::frame_reuse::mode_uni(renodx_layer(l) ? l.cfg.renodx.values.frame_reuse_mode : l.w2.frame_reuse_mode);
+}
+bool delayed_layer(const Layer& l) { return reuse_layer(l) && !uni_reuse_layer(l); }
+// The delayed Present stages that run in a chain: frame reuse layers only where no Interleaved layer is (beside one each
+// is left out), several of them one group
+unsigned delayed_present_runs(const std::vector<Layer>& layers, bool interleaved_conflict) {
+    if (interleaved_conflict) return 0u;
+    return unsigned(std::count_if(layers.begin(), layers.end(), [](const Layer& l) { return present_layer(l) && delayed_layer(l); }));
+}
+// Two-sided reuse needs the following rendered frame. An upscaler consumes
+// its input and returns its output in the same evaluation.
+bool refuse_reuse_placement(const Layer& layer) {
+    if (present_layer(layer) || !reuse_layer(layer)) return false;
+    // (unidirectional: nothing shown late - every placement: after the upscaler, and before it on its jittered input)
+    if (uni_reuse_layer(layer)) return false;
+    const int row=row_number(layer);
+    const unsigned place=layer.cfg.placement==nr::pe::Placement::kBefore?1u:0u;
+    layer_note(layer,place,3,nr::frame_reuse::placement);
+    nr::pe::control::layer_reuse_failed(row,nr::frame_reuse::placement);
+    return true;
+}
+// Contiguous opted-in layers can share their anchors and one budget for
+// network work. Layers outside that interval still evaluate every picture.
+void group_reuse(nr::frame_pair::PresentAge& age,const std::vector<const Layer*>& runs) {
+    if (age.interleaved_conflict) return;
+    unsigned first=unsigned(runs.size()),last=0,count=0;
+    for (unsigned i=0;i<runs.size();++i) if (delayed_layer(*runs[i])) {
+        first=std::min(first,i);last=i;++count;
+    }
+    if (count<2) return;
+    age.group_first=first;age.group_size=last-first+1;
+    age.paired=count!=age.group_size;
+    // (its kind: the last delayed layer's - the one whose stage schedules the group; a member of the other kind is left out)
+    const Layer& tail=*runs[last];
+    age.group_whole=(renodx_layer(tail) ? tail.cfg.renodx.values.frame_reuse_mode : tail.w2.frame_reuse_mode)==3u;
+    age.group_followed=last+1<runs.size();
+    age.isolate_chain=true;
+
+}
+// A delayed member of the group's own Bidirectional kind (the other kind is refused inside it and keeps its reason)
+bool group_kind(const Layer& l,const nr::frame_pair::PresentAge& age) {
+    return ((renodx_layer(l) ? l.cfg.renodx.values.frame_reuse_mode : l.w2.frame_reuse_mode)==3u)==age.group_whole;
+}
+
+// A real evaluate that omits its guides cuts that feature's stream. Do not
+// extend the previous vector field across loading screens or missing frames.
+template<class Sets> void cut_reuse_guides(Sets& sets,uint32_t feature) {
+    const auto chain=chain_now();
+    for(const auto& layer:chain->layers) {
+        if (refuse_reuse_placement(layer)) continue;
+        if (!present_layer(layer) || !reuse_layer(layer))continue;   // (frame reuse, every mode: no vectors carried past it)
+        for(auto& guide:sets) if(guide.feature==feature) guide.serial=0;
+    }
+}
+void no_reuse_motion(const Layer& layer) {
+    layer_note(layer,2,3,nr::frame_reuse::motion_missing);
+    nr::pe::control::layer_reuse_failed(row_number(layer),nr::frame_reuse::motion_missing);
+}
+// With a single delayed layer at the end, its second half can run at the
+// start of the next Present, before any preceding layer touches network scratch.
+bool terminal_chain(const Chain& chain,const std::vector<const Layer*>& runs) {
+    return runs.size()>1 && delayed_layer(*runs.back()) &&
+           std::all_of(chain.layers.begin(),chain.layers.end(),present_layer) &&
+           std::none_of(runs.begin(),runs.end()-1,[](const Layer* l){return delayed_layer(*l);});
+}
+
+
 
 // At a game evaluate, while the chain has Present layers: its motion vectors and depth copied into the oldest set no
 // Present on the GPU still reads (none free: no copy this frame).
 void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const Frame& f, const States& st,
-                    const nr::asi::Wilsjo2Frame& wf, uint32_t feature) {
+                    const nr::asi::Wilsjo2Frame& wf, uint32_t feature, bool depth_wanted) {
     GuideSet* target = nullptr;
     const uint64_t done = g_present.fence ? g_present.fence->GetCompletedValue() : ~0ull;
     // the set a Present read last is kept (present_path.hpp: a capture in flight must not leave every candidate
     // unusable - neutral guides and a history reset at the next Present)
     const GuideSet* last_read = nullptr;
     for (const GuideSet& s : g_present.sets)
-        if (s.serial && s.read_value && (!last_read || s.read_value > last_read->read_value)) last_read = &s;
-    for (GuideSet& s : g_present.sets) {
+        if (s.serial && s.read_order && (!last_read || s.read_order > last_read->read_order)) last_read = &s;
+    GuideSet* spare = nullptr;   // a set not made yet beyond the first four: taken only when no other is free
+    for (uint32_t k = 0; k < kD12GuideSets; ++k) {
+        GuideSet& s = g_present.sets[k];
         if (s.read_value > done && done != ~0ull) continue;   // a Present on the GPU still reads it
+        if (s.read_ticket && !s.read_ticket->ready()) continue;   // DLSS-G's evaluate list still reads it (or may)
         if (&s == last_read) continue;
+        if (s.serial && std::find(std::begin(g_present.guide_history),std::end(g_present.guide_history),s.serial)!=std::end(g_present.guide_history)) continue;
+        if (k >= kD12GuideSetsBase && !s.motion) {   // (the motion copy marks a set made; depth may be none)
+            if (!spare) spare = &s;
+            continue;
+        }
         if (!target || s.serial < target->serial) target = &s;
     }
-    if (!target) return;
+    if (!target && spare) {
+        target = spare;
+        log("[nr] Present layers: guide set %u taken into use (every other one still read by a Present on the GPU)",
+            unsigned(spare - g_present.sets) + 1);
+    }
+    // The stream's cadence counts captures of its shape - this game frame, copied or not; two features feeding it at
+    // once are ambiguous for a second (StampPresentCapture: two renders must not read as half the frame generation)
+    const ULONGLONG now_ms = GetTickCount64();
+    if (aspect_matches(f.out_w, f.out_h, g_present.back_w, g_present.back_h)) {
+        if (g_present.cadence_source && g_present.cadence_source != feature &&
+            now_ms - g_present.cadence_source_ms <= kPresentGuideMaxAgeMs)
+            g_present.cadence_ambiguous_until_ms = now_ms + 1000;
+        g_present.cadence_source = feature;
+        g_present.cadence_source_ms = now_ms;
+        ++g_present.cadence_captures;
+    }
+    if (!target) {
+        static int told = 0;
+        if (told++ < 8) log("[nr] Present layers: no free guide set for this game frame (all %u still read on the GPU)",
+                            unsigned(kD12GuideSets));
+        return;
+    }
+    depth_wanted = depth_wanted && f.depth;
     for (ID3D12Resource* r : {f.depth, f.motion}) {
+        if (!r) continue;
         const D3D12_RESOURCE_DESC d = r->GetDesc();
         if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1) return;
     }
-    if (!clone_of(device, target->depth, f.depth) || !clone_of(device, target->motion, f.motion)) {
+    // The depth copied only when a Present reads it (Motion Without Depth off, a wilsjo2 Present layer, a held
+    // frame): a RenoDX layer's network with Motion Without Depth (the default, as NVIDIA's DLL) never binds it - four
+    // render-size depth copies less (4K render, 32-bit depth: 4 x 33 MB) and one copy a frame
+    if (!depth_wanted && target->depth) release_resource(target->depth);
+    if ((depth_wanted && !clone_of(device, target->depth, f.depth)) || !clone_of(device, target->motion, f.motion)) {
         target->serial = 0;
         return;
     }
     const std::pair<ID3D12Resource*, std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> pairs[2] = {
         {target->depth, {f.depth, st.depth}}, {target->motion, {f.motion, st.motion}}};
+    // (the full barrier only where the depth is copied - the race it closes was the depth's; a motion-only copy, the
+    // usual Present layer (Motion Without Depth), takes the transitions alone, as 0.0.8.3: no GPU-wide wait a frame)
+    if (depth_wanted) guide_copy_barrier(cmd);
     for (const auto& pr : pairs) {
+        if (!pr.first) continue;
         transition(cmd, pr.second.first, pr.second.second, D3D12_RESOURCE_STATE_COPY_SOURCE);
         cmd->CopyResource(pr.first, pr.second.first);
         transition(cmd, pr.second.first, D3D12_RESOURCE_STATE_COPY_SOURCE, pr.second.second);
     }
+    target->feature=feature;
     target->f = f;
     target->w2 = wf;
     target->serial = ++g_present.serial;
     target->captured_at = g_present.presents;
-    target->captured_ms = GetTickCount64();
+    target->captured_ms = now_ms;
     target->out_w = f.out_w;
     target->out_h = f.out_h;
-    // The stream's cadence counts captures of its shape; two features feeding it at once are ambiguous for a second
-    // (StampPresentCapture: two renders must not read as half the frame generation)
-    if (aspect_matches(f.out_w, f.out_h, g_present.back_w, g_present.back_h)) {
-        if (g_present.cadence_source && g_present.cadence_source != feature &&
-            target->captured_ms - g_present.cadence_source_ms <= kPresentGuideMaxAgeMs)
-            g_present.cadence_ambiguous_until_ms = target->captured_ms + 1000;
-        g_present.cadence_source = feature;
-        g_present.cadence_source_ms = target->captured_ms;
-        ++g_present.cadence_captures;
-    }
     std::lock_guard<std::mutex> guard(g_capture_lock);
     target->list = cmd;
     target->queue = nullptr;
@@ -1321,8 +1783,45 @@ void capture_guides(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
 
 // After every ExecuteCommandLists (nr_pe_menu.hpp on_execute): a guide set recorded on one of these lists is submitted
 // on this queue; our fence on it is signalled after them, so a Present on another queue can tell when they ran.
+namespace pace {
+void executed(ID3D12CommandQueue*);
+bool holding();
+bool parts_possible();   // (below: whether a run asks for parts)
+nr::pe::PartsGate parts_gate();   // (below, after the worker's job queue: piece_gate_* as nr::pe::vk_submit_parts_staged asks)
+// The staged submission's gate on the even frame pacing worker (below, after its job queue): open while a present the
+// worker holds is due; seq0 = presents made when the frame began, deadline = when its parts must be in at the latest
+struct PieceGate { bool active = false; uint64_t seq0 = 0; double deadline = 0.0; };
+PieceGate piece_gate_begin();
+int piece_gate_check(const PieceGate& pg, double grace_ms, double horizon_ms, bool& imminent, bool& presented, double& wait_cap_ms);
+void piece_gate_wait(const PieceGate& pg, double max_ms);
+double now_ms();
+void sleep_until(double t);
+}
+
+// Unsplit frame reuse at the Present with even frame pacing: the screen waits for all GPU work queued before a
+// present goes in, so the held light frame's present, made while this heavy frame's network is being submitted, would
+// wait for the whole network. Its parts go in one by one (about two on the GPU at a time) and stop while the held
+// present is due (within 2.5 ms), until it has gone in + 1.5 ms; then the rest at once. The frame's deadline (or the
+// worker holding nothing) sends the rest at once too. The game thread waits here meanwhile.
+void execute_d3d12_parts_staged(ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* first,
+                                const std::vector<ID3D12GraphicsCommandList*>& parts,
+                                ID3D12Fence* fence, HANDLE event, uint64_t& val) {
+    const nr::pe::PartsGate gate = pace::parts_gate();
+    const auto head = [&] {
+        ID3D12CommandList* one[] = {first};
+        queue->ExecuteCommandLists(1, one);
+    };
+    if (!gate.active) {
+        head();
+        nr::pe::d3d12_execute_parts(queue, parts);
+        nr::pe::staged_count(nr::pe::StagedOutcome::closed, pace::now_ms());
+        return;
+    }
+    nr::pe::d3d12_execute_parts_staged(queue, head, parts, fence, event, val, gate, "the Present layers (D3D12)");
+}
 void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* const* lists) {
-    nr::asi::hudcap::d3d12_executed(count, lists);   // HUD FIX's capture: the writes in the GPU's order
+    pace::executed(queue);   // (Anti-Latency: the game thread's first lists of a frame)
+    nr::asi::hudcap::d3d12_executed(count, lists, queue);   // HUD FIX's capture: the writes in the GPU's order
     std::lock_guard<std::mutex> guard(g_capture_lock);
     bool any = false;
     for (GuideSet& s : g_present.sets) {
@@ -1337,20 +1836,27 @@ void on_execute(ID3D12CommandQueue* queue, unsigned count, ID3D12CommandList* co
     if (!tracker.first) {
         ID3D12Device* device = nullptr;
         if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
-            for (const auto& t : tickets) t->submitted({}); return;
+            for (const auto& t : tickets) t->submitted({});
+            { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a game queue's device could not be read: NR's recordings it runs are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
+            return;
         }
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&tracker.first)))) tracker.first = nullptr;
         device->Release();
-        if (!tracker.first) { for (const auto& t : tickets) t->submitted({}); return; }
+        if (!tracker.first) {
+            for (const auto& t : tickets) t->submitted({});
+            { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a completion fence for a game queue could not be made: NR's recordings it runs are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
+            return;
+        }
     }
     const uint64_t value = ++tracker.second;
     const bool signalled = SUCCEEDED(queue->Signal(tracker.first, value));
     tracker.first->AddRef();
     const auto fence = std::shared_ptr<ID3D12Fence>(tracker.first, [](ID3D12Fence* f) { f->Release(); });
     for (const auto& t : tickets) {
-        if (signalled) t->submitted([fence, value] { return fence->GetCompletedValue() >= value; });
+        if (signalled) t->submitted([fence, value] { const auto done=fence->GetCompletedValue(); return done!=UINT64_MAX && done>=value; });
         else t->submitted({});
     }
+    if (!signalled) { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] a game queue's completion fence could not be signalled: NR's recordings it ran then are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
     for (GuideSet& s : g_present.sets)
         if (s.queue == queue && !s.fence) { s.fence = tracker.first; s.value = tracker.second; }
 }
@@ -1402,7 +1908,12 @@ bool ensure_ring(ID3D12Device* device) {
     if (g_present.device == device && g_present.list) return true;
     if (g_present.list) { g_present.list->Release(); g_present.list = nullptr; }
     for (auto*& a : g_present.allocators) if (a) { a->Release(); a = nullptr; }
+    g_present.release_pieces();
     if (g_present.fence) { g_present.fence->Release(); g_present.fence = nullptr; }
+    if (g_present.piece_fence) { g_present.piece_fence->Release(); g_present.piece_fence = nullptr; }
+    if (g_present.hud_rb) { g_present.hud_rb->Release(); g_present.hud_rb = nullptr; }
+    for (auto& v : g_present.hud_rb_image) v = 0;
+    g_present.clear_hud_inputs();
     g_present.device = nullptr;
     for (auto*& a : g_present.allocators)
         if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return false;
@@ -1412,6 +1923,10 @@ bool ensure_ring(ID3D12Device* device) {
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_present.fence))))
         return false;
     if (!g_present.event) g_present.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_present.piece_fence))))
+        g_present.piece_fence = nullptr;
+    if (!g_present.piece_event) g_present.piece_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_present.piece_value = 0;
     g_present.device = device;
     g_present.submitted = 0;
     for (auto& v : g_present.slot_value) v = 0;
@@ -1421,37 +1936,50 @@ bool ensure_ring(ID3D12Device* device) {
 // A RenoDX mod's Game Brightness (present_path.hpp present_mod_white), as the ReShade route reads it: a renodx-*.addon
 // loaded in the process and its [renodx-preset1] ToneMapGameNits (48..10000) with its tone mapper on, read from the
 // ReShade.ini beside the ReShade module (else the game's folder). 0: none. Polled at most once a second.
+// Every DLL loaded or unloaded in the process (the loader notification, fg_library_loaded): the module list changed.
+// renodx_mod_white walks the modules again only then - a module snapshot under Wine costs ~2 ms on the game's Present
+// thread, and it used to run once a second whatever happened (a 2 ms hitch every second at Present).
+std::atomic<uint64_t> g_module_changes{0};
+std::atomic<bool> g_module_notified{false};   // the loader notification is registered (else: a walk once a second)
 float renodx_mod_white() {
     static ULONGLONG polled = 0;
     static float white = 0.f;
+    static uint64_t walked = ~0ull;   // g_module_changes at the last walk
+    static bool mod = false;
+    static std::wstring reshade_dir;
     const ULONGLONG now = GetTickCount64();
     if (polled && now - polled < 1000) return white;
     polled = now;
     white = 0.f;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
-    if (snap == INVALID_HANDLE_VALUE) return white;
-    MODULEENTRY32W me{};
-    me.dwSize = sizeof me;
-    bool mod = false;
-    std::wstring reshade_dir;
-    for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
-        std::wstring n = me.szModule;
-        for (wchar_t& c : n) c = wchar_t(std::towlower(c));
-        mod |= n.rfind(L"renodx-", 0) == 0 && n.find(L".addon") != std::wstring::npos;
-        if (n == L"reshade64.dll" || n == L"reshade32.dll" || GetProcAddress(me.hModule, "ReShadeRegisterAddon")) {
-            std::wstring path = me.szExePath;
-            reshade_dir = path.substr(0, path.find_last_of(L"\\/"));
+    const uint64_t changes = g_module_changes.load();
+    if (!g_module_notified.load() || changes != walked) {
+        walked = changes;
+        mod = false;
+        reshade_dir.clear();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+        if (snap == INVALID_HANDLE_VALUE) { walked = ~0ull; return white; }
+        MODULEENTRY32W me{};
+        me.dwSize = sizeof me;
+        for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
+            std::wstring n = me.szModule;
+            for (wchar_t& c : n) c = wchar_t(std::towlower(c));
+            mod |= n.rfind(L"renodx-", 0) == 0 && n.find(L".addon") != std::wstring::npos;
+            if (n == L"reshade64.dll" || n == L"reshade32.dll" || GetProcAddress(me.hModule, "ReShadeRegisterAddon")) {
+                std::wstring path = me.szExePath;
+                reshade_dir = path.substr(0, path.find_last_of(L"\\/"));
+            }
         }
+        CloseHandle(snap);
     }
-    CloseHandle(snap);
     if (!mod) return white;
-    if (reshade_dir.empty()) {
+    std::wstring dir = reshade_dir;
+    if (dir.empty()) {
         wchar_t exe[MAX_PATH] = {};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        reshade_dir = exe;
-        reshade_dir = reshade_dir.substr(0, reshade_dir.find_last_of(L"\\/"));
+        dir = exe;
+        dir = dir.substr(0, dir.find_last_of(L"\\/"));
     }
-    const std::wstring ini = reshade_dir + L"\\ReShade.ini";
+    const std::wstring ini = dir + L"\\ReShade.ini";
     wchar_t type[32] = {}, nits[32] = {};
     GetPrivateProfileStringW(L"renodx-preset1", L"ToneMapType", L"0", type, 32, ini.c_str());
     GetPrivateProfileStringW(L"renodx-preset1", L"ToneMapGameNits", L"0", nits, 32, ini.c_str());
@@ -1477,15 +2005,17 @@ uint32_t present_encoding(const nr::renodx::Settings& s, int space, bool space_s
                                : space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? 3u : 0u;
     uint32_t e = s.present_encoding;
     if (e != 0 && automatic != 0 &&
-        ((e == 2 && format != DXGI_FORMAT_R10G10B10A2_UNORM && !float_format) || (e == 3 && !float_format)))
-        e = automatic;   // one the back buffer cannot carry takes Auto's
+        ((e == 2 && format != DXGI_FORMAT_R10G10B10A2_UNORM && !float_format) || (e == 3 && !float_format))) {
+        if (s.frame_reuse) return 0;
+        e = automatic;
+    }
     if (e == 0) e = automatic;
     if (e == 2) return format == DXGI_FORMAT_R10G10B10A2_UNORM || float_format ? 2u : 0u;
     if (e == 3) return float_format ? 3u : 0u;
     return e == 1 ? 1u : 0u;
 }
 
-uint32_t w2_present_encoding(int space, bool space_set, DXGI_FORMAT format);
+uint32_t w2_present_encoding(int space, bool space_set, DXGI_FORMAT format,bool extended_sdr=false);
 
 // At the swap chain's Present (NR Control's D3D12 Present hook): the RenoDX layers placed there, in layer order, on the
 // back buffer.
@@ -1505,7 +2035,7 @@ struct PresentShot {
     bool submitted = false;   // our list with the copies was executed: the buffers are freed only once it is done
     bool prepare(ID3D12Device* device, ID3D12Resource* target) {
         const D3D12_RESOURCE_DESC d = target->GetDesc();
-        if (!nr::pe::screenshot::readable(nr::pe::vulkan_format_of(d.Format))) {
+        if (!nr::pe::screenshot::readable(nr::pe::vulkan_colour_format_of(d.Format))) {
             nr::pe::screenshot::fail("unsupported_present", "the frame's format cannot be read back");
             return false;
         }
@@ -1528,14 +2058,15 @@ struct PresentShot {
         nr::pe::screenshot::recorded();
         return ok = true;
     }
-    void copy(ID3D12GraphicsCommandList* l, ID3D12Resource* target, int i) {
+    void copy(ID3D12GraphicsCommandList* l, ID3D12Resource* target, int i,
+              D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
         if (!ok) return;
-        transition(l, target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(l, target, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
         dst.pResource = rb[i]; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = fp;
         src.pResource = target; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        transition(l, target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(l, target, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
     }
     // `hdr`: 0 SDR, 1 scRGB (1.0 = 80 nits), 2 PQ; `layers` the chain's
     void deliver(ID3D12Fence* fence, uint64_t value, uint8_t hdr, size_t layers) {
@@ -1554,7 +2085,7 @@ struct PresentShot {
         if (FAILED(rb[0]->Map(0, &all, &m[0])) || FAILED(rb[1]->Map(0, &all, &m[1]))) return;
         nr::pe::screenshot::Pair pair;
         pair.width = w; pair.height = h; pair.row_pitch = fp.Footprint.RowPitch;
-        pair.format = nr::pe::vulkan_format_of(format);
+        pair.format = nr::pe::vulkan_colour_format_of(format);
         pair.hdr_mode = hdr; pair.linear_unit_nits = 80.0f;
         pair.pre = m[0]; pair.post = m[1];
         pair.bytes = uint64_t(fp.Footprint.RowPitch) * h;
@@ -1579,8 +2110,33 @@ struct PresentShot {
     }
 };
 
-void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
-    nr::pe::watchdog::Phase phase("Present layers");
+// The swap chain's colour space and the display's HDR white (polled at most once a second: DisplayConfig can block),
+// kept for the layers at DLSS-G's evaluate. g_lock.
+PresentPath::Screen screen_of(IDXGISwapChain* sc) {
+    PresentPath::Screen& s = g_present.screen;
+    s.space = 0;
+    s.space_set = nr::pe::menu::colour_space_of(sc, &s.space);
+    static ULONGLONG polled = 0;
+    if (const ULONGLONG now = GetTickCount64(); !polled || now - polled >= 1000) {
+        polled = now;
+        s.white = sdr_white(sc);
+    }
+    s.known = true;
+    return s;
+}
+
+// The Present layers at DLSS-G's evaluate (dlssg_layers): recorded on its command list, in place on its back buffer
+// (in `back_state` there), before frame generation reads it.
+struct DlssgAt {
+    ID3D12GraphicsCommandList* list;
+    ID3D12Resource* back;
+    D3D12_RESOURCE_STATES back_state;
+};
+
+// `sc` / `queue`: the game's swap chain and the queue it presents on; `at`: at DLSS-G's evaluate instead (sc null,
+// `queue` the one the game's swap chain presents on, for the guides' order).
+void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top, const DlssgAt* at = nullptr) {
+    nr::pe::watchdog::Phase phase(at ? "Present layers (at DLSS-G's evaluate)" : "Present layers");
     const nr::asi::hudcap::Own own;   // its commands pass HUD FIX's capture hooks unseen
     std::unique_lock<std::mutex> guard(g_lock);
     tick_retired();
@@ -1590,6 +2146,11 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
     for (const Layer& l : chain->layers)
         if (present_layer(l)) layers.push_back(&l);
     g_present.wanted = !layers.empty();
+    if (g_present.hud_tick && std::none_of(layers.begin(), layers.end(), [](const Layer* l){return delayed_layer(*l);}))
+        g_present.clear_hud_inputs();
+    if (g_present.tool_history.width &&
+        (layers.empty() || (!chain->inspect.compare && chain->inspect.apply_model && !nr::pe::screenshot::wants_final())))
+        g_present.clear_tool_inputs();
     // no game evaluate for a second (the game in its menus, Present layers alone): the frame's keys here (NR on / off,
     // the screenshot keys), as an evaluate takes them
     if (!layers.empty() && GetTickCount64() - g_present.evaluate_ms.load() > 1000) nr::dlssnr::frame_keys();
@@ -1603,6 +2164,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
             });
             if (keep) { ++it; continue; }
             if (it->second.nr) nr::dlssnr::release_d3d12(it->second.nr);
+            it->second.clear_pq();
             if (it->second.w2) nr::asi::wilsjo2_release(it->second.w2);
             it = g_present.layers.erase(it);
         }
@@ -1614,27 +2176,38 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
         return;
     }
     ID3D12Device* device = nullptr;
-    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
+    if (FAILED(at ? at->list->GetDevice(IID_PPV_ARGS(&device)) : queue->GetDevice(IID_PPV_ARGS(&device))) || !device) {
+        g_present.skip_mask.fetch_or(0x40u, std::memory_order_relaxed);
+        return;
+    }
     struct Dev { ID3D12Device* d; ~Dev() { d->Release(); } } hold{device};
-    IDXGISwapChain3* sc3 = nullptr;
-    if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
-    const UINT index = sc3->GetCurrentBackBufferIndex();
-    sc3->Release();
     ID3D12Resource* back = nullptr;
-    if (FAILED(sc->GetBuffer(index, IID_PPV_ARGS(&back))) || !back) return;
+    if (at) {
+        back = at->back;
+        back->AddRef();
+    } else {
+        IDXGISwapChain3* sc3 = nullptr;
+        if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
+            g_present.skip_mask.fetch_or(0x80u, std::memory_order_relaxed);
+            return;
+        }
+        const UINT index = sc3->GetCurrentBackBufferIndex();
+        sc3->Release();
+        if (FAILED(sc->GetBuffer(index, IID_PPV_ARGS(&back))) || !back) {
+            g_present.skip_mask.fetch_or(0x100u, std::memory_order_relaxed);
+            return;
+        }
+    }
     struct Back { ID3D12Resource* r; ~Back() { r->Release(); } } back_hold{back};
+    // the back buffer's state where the layers find it and leave it
+    const D3D12_RESOURCE_STATES back_state = at ? at->back_state : D3D12_RESOURCE_STATE_PRESENT;
     const D3D12_RESOURCE_DESC bd = back->GetDesc();
     const uint32_t w = uint32_t(bd.Width), h = bd.Height;
     const DXGI_FORMAT format = writable(bd.Format);
-    int space = 0;
-    const bool space_set = nr::pe::menu::colour_space_of(sc, &space);
-    // The white for HDR (polled at most once a second: DisplayConfig can block)
-    static ULONGLONG polled = 0;
-    static float windows_white = 0.f;
-    if (const ULONGLONG now = GetTickCount64(); !polled || now - polled >= 1000) {
-        polled = now;
-        windows_white = sdr_white(sc);
-    }
+    const PresentPath::Screen screen = at ? g_present.screen : screen_of(sc);
+    const int space = screen.space;
+    const bool space_set = screen.space_set;
+    const float windows_white = screen.white;   // the white for HDR
     struct Run { const Layer* layer; uint32_t encoding; float white; };
     std::vector<Run> runs;
     bool unusable = false;
@@ -1645,14 +2218,20 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
                          : int(bd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                                           : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     // (an 8-bit BGRA back buffer too, as on D3D11 / Vulkan - one rule, w2_present_encoding)
-    const uint32_t w2_encoding = plain ? w2_present_encoding(space, space_set, bd.Format) : 0u;
+    const uint32_t w2_default = plain ? w2_present_encoding(space, space_set, format) : 0u;
+    bool w2_served=false;
     static uint32_t w2_said = ~0u;
     bool w2_any = false;
     for (const Layer* l : layers) {
         if (!renodx_layer(*l)) {
+            const uint32_t w2_encoding=w2_default?w2_default:plain && l->w2.frame_reuse?w2_present_encoding(space,space_set,format,true):0;
+            w2_served|=w2_encoding!=0;
             w2_any = true;
             if (w2_encoding != w2_said) {
                 w2_said = w2_encoding;
+                if (w2_encoding)
+                    log("[nr] wilsjo2 Present encoding: %s (DXGI %u, colour space %d)", w2_encoding == 2 ? "HDR10 PQ" :
+                        w2_encoding == 3 ? "scRGB" : "SDR", unsigned(bd.Format), w2_space);
                 if (!w2_encoding)
                     log("[nr] wilsjo2 finished picture: this screen colour format is not supported (colour space %d, "
                         "format %u)", w2_space, unsigned(bd.Format));
@@ -1669,11 +2248,12 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
         if (!e) {
             unusable = true;
             layer_note(*l, 2, 3, "Present cannot serve this swap chain's colour format");
+            if(reuse_layer(*l))nr::pe::control::layer_reuse_failed(row_number(*l),nr::frame_reuse::unsupported_format);
             continue;
         }
-        runs.push_back({l, e, present_white_of(rs, windows_white)});
+        runs.push_back({l, e, e == 1u ? 0.f : present_white_of(rs, windows_white)});
     }
-    g_present.unusable_w2 = w2_any && !w2_encoding;
+    g_present.unusable_w2 = w2_any && !w2_served;
     if (unusable != g_present.unusable.exchange(unusable)) {
         if (unusable)
             log("[nr] Present layers: this swap chain cannot be served (colour space %d%s, format %u); the RenoDX ones do "
@@ -1682,17 +2262,25 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
             log("[nr] Present layers: the swap chain can be served again");
     }
     g_present.served_ms = GetTickCount64();   // a Present of the game's reached its layers (evaluates: Present is alive)
+    g_present.skip_mask.store(0u, std::memory_order_relaxed);
     // HUD FIX's capture (nr_asi_hudcap.hpp): armed for Auto and Captured, its verdict on this frame
     const uint32_t hud_mode = chain->hud.mode;
+    nr::asi::hudcap::set_capture_wanted(hud_mode == 1 || hud_mode == 3);   // (its view bookkeeping: only then)
     // and frame generation's HUD-less frame (Auto's first choice, Game): what the game handed it this frame
     const nr::asi::hudcap::Frame hud_cap = nr::asi::hudcap::d3d12_present(
         device, sc, queue, back, format, w, h, !runs.empty() && (hud_mode == 1 || hud_mode == 3),
-        !runs.empty() && (hud_mode == 1 || hud_mode == 2));
-    const bool hud_fg = hud_cap.fg.seen && hud_cap.fg.copy && (hud_mode == 1 || hud_mode == 2);
+        !runs.empty(),   // (every mode: fg_delta below)
+        hud_mode == 1 || hud_mode == 2);   // copies on the hand-over's own command list only for HUD FIX (as 0.0.8.1)
+    const bool hud_fg = hud_cap.fg.seen && hud_cap.fg.copy && hud_cap.fg.hudless && (hud_mode == 1 || hud_mode == 2);
     const bool hud_captured = hud_fg || (hud_cap.result == nr::asi::hudcap::Result::kCaptured && hud_cap.hudless);
     ID3D12Resource* const hud_hudless = hud_fg ? hud_cap.fg.copy : hud_cap.hudless;
+    // (the chain capture: the copy of the final pass's input; until it is trusted the layers run on the frame itself and
+    // the copy only says where the HUD is - source 5)
+    const bool hud_chain_check = hud_captured && !hud_fg && hud_cap.chain;   // (checked on the GPU every frame: source 5 / 6)
     hud_report(!runs.empty(), true, hud_captured && !hud_fg, hud_cap.why, true, hud_fg, hud_cap.fg.why, hud_cap.fg.source,
-               hud_cap.broken);
+               hud_cap.broken, hud_cap.fg.offered || (hud_cap.fg.seen && hud_cap.fg.hudless),
+               hud_cap.result == nr::asi::hudcap::Result::kCaptured && hud_cap.hudless,
+               !hud_cap.chain || hud_fg ? nullptr : NR_N("captured: the final pass's input"));
     if (runs.empty()) return;
     // Frame generation (present_path.hpp RunPresentPath): a matching DLSS-G declaration is authoritative; without one
     // the cadence of presents against fresh captures, over windows (nr_present_cadence.hpp)
@@ -1725,7 +2313,8 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
             double(g_present.cadence.cadence), what.c_str(),
             g_present.cadence.declared ? "DLSSG.MultiFrameCount"
             : g_present.cadence.source == nr::pe::present::FgSource::kLegacyTiming ? "legacy timing" : "stable timing",
-            top ? "at the game's own Present: once a game frame, frame generation made from their picture"
+            at  ? "at DLSS-G's evaluate: once a game frame, frame generation made from their picture"
+            : top ? "at the game's own Present: once a game frame, frame generation made from their picture"
             : first_renodx && first_renodx->layer->cfg.renodx.values.present_frames == 1
                 ? "on the first present after each game frame (NRPresentFrames=1)"
                 : m > 1 ? "on every present, motion scaled by 1/multiplier (NRPresentFrames=0)"
@@ -1737,7 +2326,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
     // The ring's next slot, waited for (bounded) while a Present of eight ago still runs
     const uint32_t slot = uint32_t((g_present.submitted + 1) % kPresentRing);
     uint64_t done = g_present.fence->GetCompletedValue();
-    if (done < g_present.slot_value[slot]) {
+    if (!at && done < g_present.slot_value[slot]) {   // (at DLSS-G's evaluate the ring is not used)
         if (g_present.slot_wait_off) return;
         // the event may still hold an older wait's signal (one that timed out and completed later): the fence's own
         // value, read after the wake, is what says the slot is free
@@ -1747,7 +2336,10 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
         ID3D12Resource* const target_was = g_present.target;
         const uint64_t waited_for = g_present.slot_value[slot], submitted_was = g_present.submitted;
         guard.unlock();
+        const uint64_t wait_from = pacing_us();
         const bool completed = WaitForSingleObject(g_present.event, kPresentSlotWaitMs) == WAIT_OBJECT_0;
+        ++g_pacing.waits;
+        g_pacing.wait_us += pacing_us() - wait_from;
         guard.lock();
         // the lock was let go: the ring and the copy may have been made anew meanwhile (another device, a resize), or
         // another Present took the slot: this one leaves the frame alone
@@ -1762,12 +2354,25 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
             return;
         }
     }
-    g_present.slot_wait_off = false;
+    if (!at) g_present.slot_wait_off = false;
+    // HUD FIX's chain capture: the count this slot's last list read back (the slot is free: its list is done)
+    if (!at && g_present.hud_rb && g_present.hud_rb_image[slot] && g_present.fence->GetCompletedValue() >= g_present.slot_value[slot]) {
+        const D3D12_RANGE range{size_t(slot) * 512, size_t(slot) * 512 + 16};
+        void* mapped = nullptr;
+        if (SUCCEEDED(g_present.hud_rb->Map(0, &range, &mapped)) && mapped) {
+            uint32_t counts[4];
+            std::memcpy(counts, static_cast<const uint8_t*>(mapped) + size_t(slot) * 512, sizeof counts);
+            const D3D12_RANGE none{0, 0};
+            g_present.hud_rb->Unmap(0, &none);
+            nr::asi::hudcap::chain_checked(g_present.hud_rb_image[slot], counts[0], g_present.hud_rb_total[slot]);
+        }
+        g_present.hud_rb_image[slot] = 0;
+    }
     // Which guide sets this Present may read: submitted and ordered before it (on its queue, or complete on another)
-    bool ordered[kPresentGuideSets] = {};
+    bool ordered[kD12GuideSets] = {};
     {
         std::lock_guard<std::mutex> cg(g_capture_lock);
-        for (uint32_t k = 0; k < kPresentGuideSets; ++k) {
+        for (uint32_t k = 0; k < kD12GuideSets; ++k) {
             const GuideSet& gs = g_present.sets[k];
             ordered[k] = gs.serial && !gs.list && gs.queue &&
                          (gs.queue == queue || (gs.fence && gs.fence->GetCompletedValue() >= gs.value));
@@ -1775,27 +2380,124 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
     }
     // RenoDX's guides: the newest fresh one of the back buffer's aspect
     GuideSet* guides = nullptr;
-    for (uint32_t k = 0; k < kPresentGuideSets; ++k) {
+    uint64_t newest_any = 0;   // (the newest captured at all: one not yet ordered before this list is said below)
+    for (uint32_t k = 0; k < kD12GuideSets; ++k) {
         GuideSet& gs = g_present.sets[k];
+        if (gs.serial && fresh(gs)) newest_any = std::max(newest_any, gs.serial);
         if (!ordered[k] || !fresh(gs) || (guides && gs.serial < guides->serial)) continue;
         guides = &gs;
     }
-    ID3D12GraphicsCommandList* l = g_present.list;
-    if (FAILED(g_present.allocators[slot]->Reset()) || FAILED(l->Reset(g_present.allocators[slot], nullptr))) return;
-    nr::gpu::reset(l);
+    {   // (diagnostic, at most every 5 s: a newer capture exists than the one this Present may read - the game's frame on
+        // another queue not known done; at DLSS-G's evaluate a picture of this frame then gets an older frame's vectors)
+        static ULONGLONG said_ms = 0;
+        const ULONGLONG now_ms = GetTickCount64();
+        if (newest_any && (!guides || guides->serial < newest_any) && now_ms - said_ms >= 5000) {
+            said_ms = now_ms;
+            log("[nr] Present layers%s: the newest guides (capture %llu) are not yet ordered before this list (its queue %p): "
+                "%s", at ? " at DLSS-G's evaluate" : "", (unsigned long long)newest_any, static_cast<void*>(queue),
+                guides ? ("capture " + std::to_string(guides->serial) + " read instead").c_str() : "none read");
+        }
+    }
+    ID3D12GraphicsCommandList* l = at ? at->list : g_present.list;
+    if (!at) {
+        if (FAILED(g_present.allocators[slot]->Reset()) || FAILED(l->Reset(g_present.allocators[slot], nullptr))) return;
+        nr::gpu::reset(l);
+    }
     nr::gpu::Scope recording(nr::asi::hudcap::d3d12_recording(l));
+    nr::asi::hudcap::d3d12_use_chain(hud_cap);
     g_d12_uses.touch();
-    transition(l, back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    // An unsplit frame reuse network run's parts (nr::pe::PresentPieces): further lists of this slot, executed in the order
+    // handed out after `l` - each its own GPU job (a compositor's work waits for one part, not the whole network). Not at
+    // DLSS-G's evaluate: its list is the game's, submitted by it. `parts`: the lists handed out this Present.
+    std::vector<ID3D12GraphicsCommandList*> parts;
+    nr::pe::PresentPieces pieces;
+    if (!at) pieces.next_d3d12 = [&parts, device, slot] {
+        return nr::pe::d3d12_piece_begin(device, g_present.pieces[slot], parts, "Present layers");
+    };
+    pieces.staged = !at && pace::parts_possible();   // (execute_d3d12_parts_staged: the held present between the parts)
+    const nr::pe::PiecesOn pieces_on(at ? nullptr : &pieces);
+    // NRFrameReuse's even frames with frame generation: this frame's inputs it was handed valid until the present,
+    // copied for the next Present (nr_asi_hudcap.hpp fg_delay)
+    if (!at) nr::asi::hudcap::fg_delay_present(l);
+    // The first layer, a RenoDX one, reads the back buffer itself (a shader resource view) and stores its answer
+    // into our copy, which then goes back as before - the copy of the back buffer into ours goes (4K RGBA16F 0.11 ms,
+    // 8-bit 0.03). Only where nothing else reads our copy before that layer: no HUD FIX, comparison, hold, F5 pair or
+    // frame generation hand-over, the back buffer in our copy's format. Whatever reads our copy before the layer has
+    // written it fills it first (fill_target). NR_PRESENT_READ_BACK=0: the copy as before.
+    static const bool read_back_off = [] { const char* e = std::getenv("NR_PRESENT_READ_BACK"); return e && e[0] == '0'; }();
+    bool read_back = false;
+    if (!read_back_off && !at && bd.Format == format && renodx_layer(*runs.front().layer) && !reuse_layer(*runs.front().layer) &&
+        !nr::pe::screenshot::wants_final()) {
+        std::vector<const Layer*> rl;
+        for (const Run& run : runs) rl.push_back(run.layer);
+        size_t a0 = 0, b0 = 0;
+        // a captured HUD-less frame the layers run on (HUD FIX, frame generation's) needs our copy first
+        const bool hud_any = hud_fg || (hud_cap.result == nr::asi::hudcap::Result::kCaptured && hud_cap.hudless);
+        const bool fg_any = hud_cap.fg.seen && hud_cap.fg.substitute && hud_cap.fg.copy && hud_cap.fg.game && !hud_fg;
+        read_back = !hud_any && !fg_any && !inspect_span(chain->inspect, rl, true, &a0, &b0) &&
+                    chosen_index(chain->inspect, rl) < 0 && !g_present.hold.held;
+    }
+    D3D12_RESOURCE_STATES back_now = D3D12_RESOURCE_STATE_COPY_SOURCE;   // where the back buffer is until the end
+    bool filled = !read_back;
+    if (read_back) {
+        back_now = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        transition(l, back, back_state, back_now);
+        transition(l, g_present.target, g_present.target_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    } else {
+    transition(l, back, back_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     transition(l, g_present.target, g_present.target_state, D3D12_RESOURCE_STATE_COPY_DEST);
     l->CopyResource(g_present.target, back);
     transition(l, g_present.target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    const auto fill_target = [&] {   // our copy made now, for whatever reads it before the first layer wrote it
+        if (filled) return;
+        filled = true;
+        transition(l, back, back_now, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(l, g_present.target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyResource(g_present.target, back);
+        transition(l, g_present.target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(l, back, D3D12_RESOURCE_STATE_COPY_SOURCE, back_now);
+    };
+    std::vector<const Layer*> run_layers;
+    for (const Run& run : runs) run_layers.push_back(run.layer);
+    size_t ia = 0, ib = 0;
+    const bool inspect = inspect_span(chain->inspect, run_layers, true, &ia, &ib) && inspect_format(format);
+    const long held = chosen_index(chain->inspect, run_layers);
+    const bool want_shot = nr::pe::screenshot::wants_final();
+    // F5 / Compare where a delayed layer (frame reuse) is in the compared span: the picture shown
+    // is paired with the frame it came from (frame_pair tags through the layers), saved where the span starts - a shot's
+    // the chain's input, Compare's its first layer's (both at once when that is the chain's start). HUD FIX: the shown
+    // frame's own inputs (defer_shot, and Compare's off side at its end).
+    const size_t pair_from = inspect ? ia : 0;
+    const bool delayed_span = !runs.empty() && std::any_of(run_layers.begin() + pair_from,
+        run_layers.begin() + (want_shot ? runs.size() : ib + 1), [](const Layer* layer) { return delayed_layer(*layer); });
+    const bool pair_tools = !at && (want_shot || inspect) && !chain->hud.mode && (!inspect || !want_shot || ia == 0) &&
+                            delayed_span;
+    const bool defer_shot = want_shot && !at && chain->hud.mode && !runs.empty() &&
+                            std::any_of(run_layers.begin(), run_layers.end(), [](const Layer* layer) { return delayed_layer(*layer); });
+    // (defer_shot too: a stage's own screenshot - the session's, Direct's - is not taken mid-chain while this one waits)
+    nr::frame_pair::Observation pair(pair_tools || defer_shot);
+    bool pair_copy_failed = false;
+    if (!pair_tools) g_present.clear_tool_inputs();
+    // The final comparison's off side includes the game's HUD, even if HUD FIX runs NR on a HUD-less copy.
+    const bool compare_before_hud = inspect && chain->inspect.layer == 0 && chain->hud.mode != 0;
+    if (compare_before_hud) {
+        fill_target();
+        inspect_copy(l, device, g_present.inspect_off, g_present.inspect_off_state, g_present.target);
+    }
     PresentShot shot;   // F5: the frame as the game presents it
-    if (nr::pe::screenshot::wants_final() && shot.prepare(device, g_present.target)) shot.copy(l, g_present.target, 0);
+    if (want_shot && !pair_tools && !defer_shot) {
+        if (at)   // its pair needs our own submission's fence to read back
+            nr::pe::screenshot::fail("unsupported_present", "the Present layers run at DLSS-G's evaluate (DLSS-G through "
+                                     "NGX): the final picture's pair is not taken there");
+        else if (shot.prepare(device, g_present.target))
+            shot.copy(l, g_present.target, 0);
+    }
     // The guide sets read by this Present, shader-readable for it and back to COPY_DEST after
     std::vector<GuideSet*> readable;
     auto read = [&](GuideSet* gs) {
         if (!gs || std::find(readable.begin(), readable.end(), gs) != readable.end()) return;
-        transition(l, gs->depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (gs->depth) transition(l, gs->depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         transition(l, gs->motion, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         readable.push_back(gs);
     };
@@ -1803,35 +2505,19 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
     namespace route = nr::pe::renodx_route;
     // [Inspect]: the Present layers compared (the final picture is theirs: Present is the last placement), the frame
     // taken before the first of them and shown after the last
-    std::vector<const Layer*> run_layers;
-    for (const Run& run : runs) run_layers.push_back(run.layer);
-    size_t ia = 0, ib = 0;
-    const bool inspect = inspect_span(chain->inspect, run_layers, true, &ia, &ib) && inspect_format(format);
-    const long held = chosen_index(chain->inspect, run_layers);
     if (held < 0 && g_present.hold.held) {   // the hold moved off these layers: the held one back to live
         g_hold_released.insert(g_present.hold.layer);
         g_present.hold.held = false;
     }
     // HUD FIX: the frame before the layers kept; composed after the last of them (before a final-picture comparison
-    // shows it). Captured (Auto's first choice): the layers run on the copy made before the HUD, the difference of the
-    // two is the HUD (source 2; Auto keeps the estimate's state too); else the estimate (Auto, Estimated).
-    const uint32_t hud_source = hud_captured ? 2u : hud_mode == 1 || hud_mode == 4 ? 4u : 0u;   // hud_captured: FG's too
-    const bool hud_estimate = hud_source == 4 || (hud_captured && hud_mode == 1);
+    // shows it). Captured (Auto's first choice) or frame generation's HUD-less frame: the layers run on that copy
+    // without the HUD, the difference of the two is the HUD (source 2); without one HUD FIX does nothing.
+    uint32_t hud_source = hud_captured ? (hud_chain_check ? 5u : 2u) : 0u;   // hud_captured: FG's too
     bool hud = false;
     if (hud_source && !runs.empty()) {
         PresentPath& P = g_present;
-        const auto desc_of = [](ID3D12Resource* r) { return r ? r->GetDesc() : D3D12_RESOURCE_DESC{}; };
-        if (desc_of(P.hud_back).Format != format || desc_of(P.hud_back).Width != w || desc_of(P.hud_back).Height != h)
-            P.hud_prev_valid = false;
-        if (desc_of(P.hud_alpha).Width != w || desc_of(P.hud_alpha).Height != h) P.hud_fresh = true;
-        if (hud_estimate && P.hud_estimated_at + 1 != P.presents) {   // after a gap: no stale confidence
-            P.hud_fresh = true;
-            P.hud_prev_valid = false;
-        }
         hud = ensure_texture(device, P.hud_back, P.hud_back_state, format, w, h) &&
-              ensure_texture(device, P.hud_prev, P.hud_prev_state, format, w, h) &&
-              ensure_texture(device, P.hud_alpha, P.hud_alpha_state, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h) &&
-              ensure_texture(device, P.hud_stats, P.hud_stats_state, DXGI_FORMAT_R32_UINT, hud_stats_w(w), hud_stats_h(h));
+              ensure_texture(device, P.hud_stats, P.hud_stats_state, DXGI_FORMAT_R32_UINT, kHudStatsW, kHudStatsH);
         if (!hud && !P.hud_said) { P.hud_said = true; log("[nr] HUD FIX: its textures could not be made; it does not run"); }
         const auto copy = [&](ID3D12Resource* from, ID3D12Resource* to) {
             transition(l, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1841,8 +2527,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
             transition(l, from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         };
         if (hud) {
-            copy(P.target, P.hud_back);
-            if (!P.hud_prev_valid) { copy(P.target, P.hud_prev); P.hud_prev_valid = true; }
+            copy(P.target, P.hud_back);   // (HUD FIX runs only with a HUD-less frame: our copy is made, not read back)
             if (hud_fg && !hud_cap.fg.copied) {   // frame generation's HUD-less frame, valid until the present: copied now
                 transition(l, hud_cap.fg.game, hud_cap.fg.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 transition(l, hud_cap.fg.copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1850,67 +2535,224 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
                 transition(l, hud_cap.fg.copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 transition(l, hud_cap.fg.game, D3D12_RESOURCE_STATE_COPY_SOURCE, hud_cap.fg.state);
             }
-            if (hud_captured) copy(hud_hudless, P.target);   // the layers run on the frame without its HUD
+            // Read alpha from a separately tagged UI only after the pairing/lifetime gate in hudcap.
+            // Copied to a typed texture in the UI's own format group (hudcap::ui_alpha_format: a TYPELESS source, DXGI 27
+            // in a game seen, or a BGRA8 / 10-bit one beside any SDR swap chain); an HDR back buffer keeps the RGB
+            // difference (the UI was blended before the PQ / scRGB encoding, its alpha does not hold there)
+            const DXGI_FORMAT ui_format = hud_fg && hud_cap.fg.ui ? nr::asi::hudcap::ui_alpha_format(hud_cap.fg.ui->GetDesc().Format)
+                                                                  : DXGI_FORMAT_UNKNOWN;
+            const bool sdr_back = w2_present_encoding(space, space_set, bd.Format) == 1u;
+            if (ui_format != DXGI_FORMAT_UNKNOWN && sdr_back &&
+                ensure_texture(device, P.hud_ui, P.hud_ui_state, ui_format, w, h)) {
+                transition(l, hud_cap.fg.ui, hud_cap.fg.ui_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(l, P.hud_ui, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                l->CopyResource(P.hud_ui, hud_cap.fg.ui);
+                transition(l, P.hud_ui, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                transition(l, hud_cap.fg.ui, D3D12_RESOURCE_STATE_COPY_SOURCE, hud_cap.fg.ui_state);
+                hud_source = 1; // existing HUD_COMPOSE UI.a path; no alpha estimation or dilation
+            }
+            if (hud_fg && P.hud_ui_report != int(hud_source == 1)) {
+                P.hud_ui_report = int(hud_source == 1);
+                log("[nr] HUD FIX alpha: %s (XeSS presentId %u)", hud_source == 1 ?
+                    "authored UI.a, paired full-frame SDR texture"
+                    : hud_cap.fg.ui && !sdr_back ? "the back buffer is HDR; RGB-difference fallback"
+                                                 : "no paired UI; RGB-difference fallback", hud_cap.fg.ui_frame);
+            }
+            if (hud_captured && !hud_chain_check) copy(hud_hudless, P.target);   // the layers run on the frame without its HUD
+            // the chain capture's copy where it fits the frame (else the frame: the composition then takes NR's answer
+            // whole), decided on the GPU before the layers; not recorded: the layers run on the frame
+            if (hud_chain_check) (void)nr::asi::hudfix_select_d3d12(l, device, P.hud_back, hud_hudless, P.hud_stats, P.target, w, h);
         }
     }
+    // Frame generation reads the game's HUD-less frame at the present: FSR and XeSS frame generation interpolate the
+    // HUD-less frames and take, as HUD, the pixels where the presented frame differs from it (FSR: by 10 % in a channel,
+    // ffx_frameinterpolation_inpainting.h). The layers change the presented frame only, so the generated frames were made
+    // from frames without NR and NR's change partly pasted on as HUD - each generated frame weaker than the real ones
+    // (FSR frame generation with the game's HUD-less frame: NR's strength alternating 9-7-9-7). Unless HUD FIX runs the
+    // layers on that frame itself (hud_fg, which hands NR's answer over), the HUD-less frame gets the layers' change:
+    //     HUD-less' = HUD-less + (presented - frame before the layers),
+    // so frame generation interpolates frames with NR and finds the same HUD as before (presented - HUD-less' = frame
+    // before the layers - HUD-less). The game's resource is written as hud_fg writes it (the substitute rule: only a
+    // hand-over frame generation reads at this present). The frame before: HUD FIX's copy of the back buffer, else ours.
+    bool fg_delta = hud_cap.fg.seen && hud_cap.fg.substitute && hud_cap.fg.copy && hud_cap.fg.game && !hud_fg;
+    if (fg_delta) {
+        const D3D12_RESOURCE_DESC gd = hud_cap.fg.game->GetDesc(), cd = hud_cap.fg.copy->GetDesc();
+        // the game's frame is only copied (CopyResource: one typeless group is enough; a game's RGBA8 HUD-less frame can
+        // be TYPELESS, DXGI 27, beside an R8G8B8A8_UNORM swap chain); the shader reads our copy, made in the swap chain's
+        // format. The same group rule as the capture's (hudcap fg_note), so the two can never disagree again.
+        using nr::asi::hudcap::copy_group;
+        if (copy_group(gd.Format) != copy_group(format) || gd.Width != w || gd.Height != h || cd.Format != format ||
+            cd.Width != w || cd.Height != h) {
+            fg_delta = false;
+            static uint32_t said = ~0u;
+            if (said != uint32_t(gd.Format))
+                log("[nr] Present layers: %s's HUD-less frame (DXGI format %u, %llux%u) is not the swap chain's (%u, %ux%u): "
+                    "it keeps the frame without NR", hud_cap.fg.source, unsigned(gd.Format),
+                    static_cast<unsigned long long>(gd.Width), gd.Height, unsigned(format), w, h);
+            said = uint32_t(gd.Format);
+        }
+    }
+    ID3D12Resource* fg_before = nullptr;
+    // NRFrameReuse's even frames: the back buffer gets the answer of the frame before (the frame frame generation is then
+    // handed too): the HUD-less frame gets that frame's change - its frame before the layers, kept from that Present
+    if (fg_delta) {
+        PresentPath& P = g_present;
+        const bool ready = (hud || ensure_texture(device, P.fg_pre, P.fg_pre_state, format, w, h)) &&
+                           ensure_texture(device, P.fg_out, P.fg_out_state, format, w, h) &&
+                           ensure_texture(device, P.fg_zero, P.fg_zero_state, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h) &&
+                           ensure_texture(device, P.hud_stats, P.hud_stats_state, DXGI_FORMAT_R32_UINT, kHudStatsW,
+                                          kHudStatsH);
+        if (!ready) {
+            if (!P.fg_said) {
+                P.fg_said = true;
+                log("[nr] Present layers: frame generation's HUD-less frame: textures could not be made; it keeps the "
+                    "frame without NR");
+            }
+        } else {
+            if (hud) {
+                fg_before = P.hud_back;
+            } else {
+                transition(l, P.target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(l, P.fg_pre, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                l->CopyResource(P.fg_pre, P.target);
+                transition(l, P.fg_pre, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                transition(l, P.target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                fg_before = P.fg_pre;
+            }
+            if (!hud_cap.fg.copied) {   // the game's frame, valid until the present: copied now
+                transition(l, hud_cap.fg.game, hud_cap.fg.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(l, hud_cap.fg.copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                l->CopyResource(hud_cap.fg.copy, hud_cap.fg.game);
+                transition(l, hud_cap.fg.copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                transition(l, hud_cap.fg.game, D3D12_RESOURCE_STATE_COPY_SOURCE, hud_cap.fg.state);
+            }
+        }
+    }
+    const bool watch_age = std::any_of(run_layers.begin(),run_layers.end(),[](const Layer* layer){return delayed_layer(*layer);});
+    nr::frame_pair::PresentAge age; age.publish=&nr::pe::Session::publish_delay;
+    age.terminal_chain=terminal_chain(*chain,run_layers);
+    age.version=chain->version;
+    age.multiple=chain->layers.size()>1;
+    age.interleaved_conflict=std::any_of(chain->layers.begin(),chain->layers.end(),[](const Layer& l){
+        return renodx_layer(l)?l.cfg.renodx.values.passes_mode==1 && l.cfg.renodx.values.fast_method==0
+                              :l.w2.passes_mode==1 && l.w2.fast_method==0;
+    });
+    age.isolate_chain=age.multiple && !age.terminal_chain && delayed_present_runs(chain->layers,age.interleaved_conflict)==1;
+    group_reuse(age,run_layers);
+    auto& history = g_present;
+    const uint64_t tick = watch_age ? ++history.hud_tick : 0;
+    history.guide_history[tick%3]=age.isolate_chain && guides?guides->serial:0;
+    auto& now = history.hud_inputs[tick % 3];
+    now.tick = 0;
+    // The frame used by NR and the provider's current HUD-less input can be different.
+    // Keep both. The provider destination may already name its delayed ring slot.
+    if (watch_age && (hud || fg_before)) {
+        auto save = [&](PresentPath::ToolInput& out, ID3D12Resource* src) {
+            if (!src) return false;
+            const auto desc=src->GetDesc();
+            if (!ensure_texture(device,out.image,out.state,desc.Format,uint32_t(desc.Width),desc.Height)) return false;
+            transition(l,src,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(l,out.image,out.state,D3D12_RESOURCE_STATE_COPY_DEST);
+            l->CopyResource(out.image,src);
+            transition(l,out.image,D3D12_RESOURCE_STATE_COPY_DEST,out.state);
+            transition(l,src,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            return true;
+        };
+        now.width=w; now.height=h; now.format=format; now.version=chain->version;
+        now.source=hud?hud_source:0; now.chain_image=hud_chain_check?hud_cap.chain_image:0;
+        now.from_fg=hud && hud_fg; now.has_fg=fg_before!=nullptr;
+        const bool saved = save(now.back,hud?history.hud_back:fg_before) &&
+            (!hud || (save(now.clean,hud_hudless) && save(now.stats,history.hud_stats) &&
+                      (hud_source!=1 || save(now.alpha,history.hud_ui)))) &&
+            (!fg_before || save(now.fg,hud_cap.fg.copy));
+        if (saved) now.tick=tick;
+        nr::pe::Session::note_hud_fix(!saved);
+    } else nr::pe::Session::note_hud_fix(false);
+    const auto shown_inputs = [&]() -> PresentPath::HudInput* {
+        if (!watch_age || !age.frames || age.frames>2 || tick<=age.frames) return nullptr;
+        auto& old=history.hud_inputs[(tick-age.frames)%3];
+        return old.tick==tick-age.frames && old.version==chain->version && old.width==w && old.height==h && old.format==format ? &old : nullptr;
+    };
     const auto hud_end = [&] {
         PresentPath& P = g_present;
+        auto* old=shown_inputs();
+        if (age.frames && (!old || !old->source)) return;
+        if (!age.frames && !hud) return;
+        const unsigned source=old?old->source:hud_source;
+        const bool from_fg=old?old->from_fg:hud_fg;
         nr::asi::HudFixD3D12 r;
-        r.back = P.hud_back; r.frame = P.target; r.alpha = P.hud_alpha; r.stats = P.hud_stats; r.previous = P.hud_prev;
-        r.hudless = hud_captured ? hud_hudless : nullptr;
-        // the estimate with the game's motion vectors: the newest fresh guides of the back buffer's aspect, their units
-        // in output pixels (low-resolution vectors: by the output's size over the render size) per present
-        if (hud_estimate && guides && guides->f.out_w && guides->f.render_w) {
-            read(guides);
-            const Frame& gf = guides->f;
-            const bool low = (gf.flags & kFlagMvLowRes) != 0;
-            const float sx = low ? float(gf.out_w) / float(gf.render_w) : 1.f, sy = low ? float(gf.out_h) / float(gf.render_h) : 1.f;
-            const float per = 1.0f / float(multiplier);
-            r.motion = guides->motion;
-            r.motion_scale_x = gf.mv_x * sx * per * float(w) / float(gf.out_w);
-            r.motion_scale_y = gf.mv_y * sy * per * float(h) / float(gf.out_h);
-            r.motion_x = gf.motion_rect.x; r.motion_y = gf.motion_rect.y;
-            r.motion_step_x = float(gf.motion_rect.width) / float(w);
-            r.motion_step_y = float(gf.motion_rect.height) / float(h);
-        }
-        if (hud_fg && hud_cap.fg.substitute) {   // NR's answer on it handed to frame generation in its place
+        r.back=old?old->back.image:P.hud_back; r.frame=P.target;
+        r.alpha=source==1?(old?old->alpha.image:P.hud_ui):nullptr;
+        r.stats=old?old->stats.image:P.hud_stats;
+        r.hudless=old?old->clean.image:hud_hudless;
+        if (from_fg && hud_cap.fg.substitute) {   // NR's answer on it handed to frame generation in its place
             transition(l, P.target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            transition(l, hud_cap.fg.game, hud_cap.fg.state, D3D12_RESOURCE_STATE_COPY_DEST);
-            l->CopyResource(hud_cap.fg.game, P.target);
-            transition(l, hud_cap.fg.game, D3D12_RESOURCE_STATE_COPY_DEST, hud_cap.fg.state);
+            transition(l, hud_cap.fg.destination, hud_cap.fg.destination_state, D3D12_RESOURCE_STATE_COPY_DEST);
+            l->CopyResource(hud_cap.fg.destination, P.target);
+            transition(l, hud_cap.fg.destination, D3D12_RESOURCE_STATE_COPY_DEST, hud_cap.fg.destination_state);
             transition(l, P.target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        if (!nr::asi::wilsjo2_hudfix(l, device, r, w, h, hud_source, chain->hud.show_mask, P.hud_fresh, P.hud_parity,
-                                     hud_estimate)) {
-            if (hud_captured) {   // the layers ran on the copy without the HUD: the frame as the game drew it goes back
-                transition(l, P.hud_back, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (!nr::asi::hudfix_d3d12(l, device, r, w, h, source, chain->hud.show_mask)) {
+            if (r.hudless) {   // the layers ran on the copy without the HUD: the frame as the game drew it goes back
+                transition(l, r.back, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 transition(l, P.target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-                l->CopyResource(P.target, P.hud_back);
+                l->CopyResource(P.target, r.back);
                 transition(l, P.target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                transition(l, P.hud_back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                transition(l, r.back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
-            if (hud_fg && hud_cap.fg.substitute && hud_cap.fg.copy) {   // and frame generation gets its own frame back
-                transition(l, hud_cap.fg.copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                transition(l, hud_cap.fg.game, hud_cap.fg.state, D3D12_RESOURCE_STATE_COPY_DEST);
-                l->CopyResource(hud_cap.fg.game, hud_cap.fg.copy);
-                transition(l, hud_cap.fg.game, D3D12_RESOURCE_STATE_COPY_DEST, hud_cap.fg.state);
-                transition(l, hud_cap.fg.copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (from_fg && hud_cap.fg.substitute && r.hudless) {   // and frame generation gets its own frame back
+                transition(l, r.hudless, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(l, hud_cap.fg.destination, hud_cap.fg.destination_state, D3D12_RESOURCE_STATE_COPY_DEST);
+                l->CopyResource(hud_cap.fg.destination, r.hudless);
+                transition(l, hud_cap.fg.destination, D3D12_RESOURCE_STATE_COPY_DEST, hud_cap.fg.destination_state);
+                transition(l, r.hudless, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             }
             nr::pe::control::hud_facts("nothing this frame: its composition could not be recorded", nullptr, nullptr, nullptr);
             return;
         }
-        if (hud_estimate) {
-            P.hud_fresh = false;
-            P.hud_parity ^= 1u;
-            P.hud_estimated_at = P.presents;
+        // the chain capture's check: this frame's HUD count (hudfix.comp's u1.x) read back by this slot's list
+        if ((old ? old->chain_image != 0 : hud_cap.chain && !hud_fg) && !at) {
+            if (!P.hud_rb) {
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC bd{};
+                bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                bd.Width = 512 * kPresentRing; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+                bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                           nullptr, IID_PPV_ARGS(&P.hud_rb))))
+                    P.hud_rb = nullptr;
+            }
+            if (P.hud_rb) {
+                transition(l, r.stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+                to.pResource = P.hud_rb;
+                to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                to.PlacedFootprint.Offset = uint64_t(slot) * 512;
+                to.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_UINT, 4, 1, 1, 256};
+                from.pResource = r.stats;
+                from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                from.SubresourceIndex = 0;
+                const D3D12_BOX box{0, 0, 0, 4, 1, 1};
+                l->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                transition(l, r.stats, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                P.hud_rb_image[slot] = old ? old->chain_image : hud_cap.chain_image;
+                P.hud_rb_total[slot] = w * h;
+            }
         }
-        // this frame's kept frame becomes the next one's previous by swapping the two textures' roles (the next
-        // frame overwrites hud_back first) instead of copying it into hud_prev; both rest in UNORDERED_ACCESS
-        std::swap(P.hud_back, P.hud_prev);
-        std::swap(P.hud_back_state, P.hud_prev_state);
         ran = true;
     };
     for (size_t k = 0; k < runs.size(); ++k) {
+        age.in_group=k>=age.group_first && k<age.group_first+age.group_size;
+        age.group_index=age.in_group?unsigned(k-age.group_first):0;
+        age.before_terminal=k+1<runs.size();
+        age.isolated_layer=age.isolate_chain && (age.in_group || delayed_layer(*runs[k].layer));
+        auto* shown_guides=guides;
+        if (age.frames) {
+            shown_guides=nullptr;
+            const uint64_t wanted=history.guide_history[(tick+3-age.frames)%3];
+            if (wanted) for (auto& gs : history.sets) if (gs.serial==wanted) { shown_guides=&gs; break; }
+        }
         Run run = runs[k];
         const bool holding = long(k) == held && chain->inspect.hold;
         if (long(k) == held) hold_frame(l, device, chain->inspect, g_present.hold, g_present.target, row_number(*run.layer));
@@ -1933,21 +2775,37 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
             return &held_set;
         };
 
-        if (inspect && k == ia) inspect_copy(l, device, g_present.inspect_off, g_present.inspect_off_state, g_present.target);
+        if (!(k == 0 && renodx_layer(*run.layer))) fill_target();
+        if (pair_tools && k == pair_from) {
+            fill_target();
+            auto& history = g_present.tool_history;
+            const int slot = history.begin(w, h, uint32_t(format), inspect);
+            if (slot >= 0) {
+                auto& input = g_present.tool_input[slot];
+                pair_copy_failed = !inspect_copy(l, device, input.image, input.state, g_present.target);
+                history.tags[slot] = pair_copy_failed ? 0 : pair.output;   // (the picture coming into the span)
+            }
+        } else if (inspect && k == ia && !compare_before_hud)
+            inspect_copy(l, device, g_present.inspect_off, g_present.inspect_off_state, g_present.target);
         [&] {
         const Layer& layer = *run.layer;
         PresentLayer& pl = g_present.layers[layer.cfg.number];
+        const bool age_changed=pl.input_age!=age.frames; pl.input_age=uint8_t(age.frames);
         pl.processing = layer.cfg.processing;
         g_present.held = true;
         if (!renodx_layer(layer)) {
-            // wilsjo2's finished picture: the newest capture of this or the previous frame (with frame
-            // generation: of the last game frame's presents), of exactly the back buffer's size, each capture once
+            // wilsjo2's finished picture: the newest capture fresh as RenoDX's guides are (the back buffer's aspect, at
+            // most 8 presents or 250 ms old), each capture once. Its guide regions are scaled to the frame as after the
+            // upscaler (nr_wilsjo2_flow.hpp), so an output of another size than the back buffer (a game that scales its
+            // output into the window) serves as RenoDX's does. It used to take only a capture of this or the previous
+            // frame: one whose list ran on another queue is ordered before a Present only once that list finished, by
+            // then two presents old, so in such a game (3 runs in 11 s) the layer waited and the network was freed as
+            // idle again and again.
             GuideSet* g = nullptr;
-            for (uint32_t k = 0; k < kPresentGuideSets; ++k) {
+            for (uint32_t k = 0; k < kD12GuideSets; ++k) {
                 GuideSet& gs = g_present.sets[k];
-                if (!ordered[k] || gs.serial <= pl.consumed ||
-                    g_present.presents - gs.captured_at > uint64_t(multiplier) ||
-                    gs.out_w != w || gs.out_h != h || (g && gs.serial < g->serial))
+                if (!ordered[k] || gs.serial <= pl.consumed || !fresh(gs) || (g && gs.serial < g->serial) ||
+                    (!gs.depth && !layer.w2.frame_reuse && !age.gathering()))   // (a group's member joins it: below)
                     continue;
                 g = &gs;
             }
@@ -1956,30 +2814,51 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
                 layer_note(layer, 2, 3, "NR is off (toggle key)");
                 return;
             }
+            if (age.frames) g=shown_guides;
             if (!g && holding && hi.inputs_ready) {
                 held_set.f = hi.input; held_set.w2 = hi.w2;
                 held_set.depth = hi.guides[0]; held_set.motion = hi.guides[1];
                 g = &held_set;
             }
+            // A Present of frame generation between two game frames (no new capture since the last run): the last
+            // capture again, its motion 1/multiplier of a game frame, as RenoDX's layers run on every present
+            // (NRPresentFrames = 0). Frame generation interpolates from the game's frame without NR (a HUD-less one the
+            // game hands it, e.g. DLSS-G -> OptiScaler's XeFG): run once a game frame, every generated frame was shown
+            // without NR, so the alternating frames can show different NR strength.
+            bool generated = false;
+            if (!g && multiplier > 1u && pl.consumed && g_present.presents - pl.consumed_present <= multiplier + 1u)
+                for (uint32_t k = 0; k < kD12GuideSets; ++k) {
+                    GuideSet& gs = g_present.sets[k];
+                    if (gs.serial == pl.consumed && ordered[k] && fresh(gs) && (gs.depth || layer.w2.frame_reuse || age.gathering())) { g = &gs; generated = true; }
+                }
             if (!g) {
-                // A Present of frame generation between two game frames: the last one was taken a moment ago (one
-                // capture, one run): nothing to say, the row stays as it is
+                if (layer.w2.frame_reuse) {pl.w2_reset=true;no_reuse_motion(layer);return;}
+                // A Present of frame generation between two game frames whose capture can no longer be read: the last
+                // one was taken a moment ago (one capture, one run): nothing to say, the row stays as it is
                 if (pl.consumed && g_present.presents - pl.consumed_present <= multiplier + 1u)
                     return;
                 pl.w2_reset = true;
-                layer_note(layer, 2, 3, "waits for a game frame of the back buffer's size");
+                layer_note(layer, 2, 3, "waits for a recent game frame of the back buffer's aspect ratio");
                 return;
             }
             if (g != &held_set) read(g);
-            pl.consumed = g->serial;
-            pl.consumed_present = g_present.presents;
+            if (!generated) {
+                pl.consumed = g->serial;
+                pl.consumed_present = g_present.presents;
+            }
             nr::asi::Wilsjo2Frame wf = g->w2;
+            if (generated) {   // (the game's reset rode the first present of its frame)
+                const auto scale = [](float v) { return std::isfinite(v) && v != 0.0f ? v : 1.0f; };   // (as read)
+                wf.mv_x = scale(wf.mv_x) / float(multiplier);
+                wf.mv_y = scale(wf.mv_y) / float(multiplier);
+                wf.reset = false;
+            }
             wf.depth = g->depth; wf.motion = g->motion; wf.exposure = nullptr;
             wf.depth_state = wf.motion_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             wf.hdr = run.encoding != 1;
             wf.pre_exposure = 1.0f;
             if (auto* h = frozen(g, wf); h == &held_set) wf = h->w2;
-            wf.reset = wf.reset || pl.w2_reset || hold_released(row_number(layer));
+            wf.reset = wf.reset || age_changed || pl.w2_reset || hold_released(row_number(layer));
             // HDR: the absolute display encodings' 203-nit white in 80-nit scRGB units, no exposure measurement
             nr::wilsjo2::Settings ws = layer.w2;
             if (wf.hdr) { ws.white_point_scale = 203.0f / 80.0f; ws.white_point_source = 0; }
@@ -1989,18 +2868,34 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
             // the row before the run: what the model says of it during the run (passed through, building) stays
             layer_note(layer, 2, 3, "not recorded yet");
             bool done_run = false;
-            if (run.encoding == 2) {   // PQ: through linear BT.709 scRGB and back
+            // HDR10 with the picture shown late (frame reuse alone - a group converts its own anchors): the frames' PQ
+            // pictures kept, the shown one's alpha and fallback colour with its picture
+            const bool park_pq = run.encoding == 2 && ws.frame_reuse && !age.gathering();
+            const unsigned frames_before = age.frames;
+            if (!park_pq && pl.pq[0]) pl.clear_pq();
+            if (park_pq && !inspect_copy(l, device, pl.pq[pl.pq_index], pl.pq_state[pl.pq_index], g_present.target)) {
+                pl.w2_reset = true;
+                layer_note(layer, 2, 3, "Frame reuse could not save the HDR10 picture");
+                return;
+            }
+            if (run.encoding == 2 && !age.gathering()) {   // grouped wilsjo2 converts its own computed anchor
                 if (ensure_texture(device, g_present.linear, g_present.linear_state, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h) &&
                     ensure_texture(device, g_present.encoded, g_present.encoded_state, format, w, h)) {
                     transition(l, g_present.target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     if (nr::asi::wilsjo2_convert(l, device, g_present.target, nullptr, g_present.linear, w, h, true)) {
                         done_run = nr::asi::wilsjo2_run(l, device, *pl.w2, wf, ws, g_present.linear, w, h, false);
+                        l = nr::pe::present_tail(l);   // (its network in parts: what follows goes into the last list)
                         if (done_run) {
                             transition(l, g_present.linear, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                            if (nr::asi::wilsjo2_convert(l, device, g_present.linear, g_present.target, g_present.encoded, w, h, false)) {
+                            // this layer's own delay this Present (the published one is the previous Present's)
+                            const uint32_t lag = park_pq ? std::min<uint32_t>(age.frames - frames_before, 2u) : 0u;
+                            auto* source = park_pq ? pl.pq[(pl.pq_index + 3 - lag) % 3] : g_present.target;
+                            done_run = false;
+                            if (nr::asi::wilsjo2_convert(l, device, g_present.linear, source, g_present.encoded, w, h, false)) {
                                 transition(l, g_present.encoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
                                 transition(l, g_present.target, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
                                 l->CopyResource(g_present.target, g_present.encoded);
+                                done_run = true;
                                 transition(l, g_present.target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                                 transition(l, g_present.encoded, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                             }
@@ -2011,15 +2906,19 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
                 }
             } else {
                 done_run = nr::asi::wilsjo2_run(l, device, *pl.w2, wf, ws, g_present.target, w, h, false);
+                l = nr::pe::present_tail(l);
             }
+            if (park_pq && done_run) pl.pq_index = (pl.pq_index + 1) % 3;
             pl.w2_reset = !done_run;
+            // a frame reuse group's member without the game's depth (wilsjo2 needs it): its group runs, it passes the anchor
+            if (done_run && age.gathering() && !layer.w2.frame_reuse && !g->depth) layer_note(layer, 2, 3, "waits for the game's depth");
             if (!done_run) layer_note(layer, 2, 3, "its run could not be recorded (see the log)");
             ran |= done_run;
             return;
         }
         const nr::renodx::Settings& rs = layer.cfg.renodx.values;
         // NRPresentGuides: 2 never the game's; 1 required (none: this layer leaves the frame alone); 0 optional
-        GuideSet* g = rs.present_guides == 2u ? nullptr : guides;
+        GuideSet* g = rs.present_guides == 2u ? nullptr : shown_guides;
         if (g) read(g);
         nr::asi::Wilsjo2Frame hw;
         if (g) { hw = g->w2; hw.depth = g->depth; hw.motion = g->motion; }
@@ -2027,6 +2926,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
         hw.depth_state = hw.motion_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         g = frozen(g, hw);
         if (!g && rs.present_guides == 1u) {
+            if (rs.frame_reuse) {pl.real_guides=false;no_reuse_motion(layer);return;}
             layer_note(layer, 2, 3, "waits for the game's depth and motion (NRPresentGuides)");
             return;
         }
@@ -2042,54 +2942,149 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
             pl.w = w; pl.h = h;
         }
         layer_note(layer, 2, 3, "not recorded yet");   // it runs now
-        bool reset = (new_frame && g->f.reset) || hold_released(row_number(layer));   // the game's Reset rides the first Present of its frame only
+        bool reset = age_changed || (new_frame && g->f.reset) || hold_released(row_number(layer));   // the game's Reset rides the first Present of its frame only
         if ((g != nullptr) != pl.real_guides) { pl.real_guides = g != nullptr; reset = true; }
         route::Frame rf;
         rf.present = run.encoding;
         rf.present_white_nits = run.white;
         route::begin_run(rf);
         route::note_encode(run.encoding == 3, w, h);
-        route::set_direct(g_present.target);
+        // the first layer reading the back buffer: colour = the back buffer (its state back_now), output = our
+        // copy, written by the stage's store (or the seed copy when the network does not run)
+        const bool from_back = !filled;
+        route::set_direct(from_back ? nullptr : g_present.target);
+        filled = true;
         {
             route::CallStyle style(true);
             route::CallSettings settings(&rs);
             route::CallNetwork network(layer.network);
             route::CallLayer number(row_number(layer));
             const Rect whole{0, 0, w, h};
-            nr::dlssnr::evaluate_d3d12(l, pl.nr, nullptr, g_present.target, g ? g->depth : nullptr,
+            nr::dlssnr::evaluate_d3d12(l, pl.nr, nullptr, from_back ? back : g_present.target, g ? g->depth : nullptr,
                                        g ? g->motion : nullptr, g_present.target, w, h, g ? g->f.depth_rect : whole,
                                        g ? g->f.motion_rect : whole, g ? ((g->f.flags & kFlagDepthInverted) ? 1 : 0) : 1,
                                        reset ? 1 : 0, nr::dlssnr::Controls6{}, g ? g->f.mv_x * share : 1.f,
                                        g ? g->f.mv_y * share : 1.f);
         }
+        l = nr::pe::present_tail(l);   // (its network in parts: what follows goes into the last list)
         route::end_run();
         if (g) pl.consumed = g->serial;
         ran = true;
             }();
-        if (hud && k + 1 == runs.size()) hud_end();
-        if (inspect && k == ib)
-            inspect_show(l, device, chain->inspect, g_present.inspect_off, g_present.inspect_off_state, g_present.inspect_on,
-                         g_present.inspect_on_state, g_present.target);
+        l = nr::pe::present_tail(l);
+        if (age.gathering() && age.group_index+1==age.group_size)
+            for(unsigned i=0;i<age.group_size;++i) if(delayed_layer(*run_layers[age.group_first+i]) && group_kind(*run_layers[age.group_first+i],age))
+                nr::pe::control::layer_reuse_group(row_number(*run_layers[age.group_first+i]),age.group_written,age.group_share,age.group_reason.c_str());
+        if (k + 1 == runs.size() && (hud || (age.frames && shown_inputs() && shown_inputs()->source))) { fill_target(); hud_end(); }
+        if (inspect && k == ib) {
+            const int slot = g_present.tool_history.find(pair.output);
+            if (pair_tools && slot >= 0) {
+                auto& input = g_present.tool_input[slot];
+                inspect_show(l, device, chain->inspect, input.image, input.state, g_present.inspect_on,
+                             g_present.inspect_on_state, g_present.target);
+            } else if (!pair_tools && compare_before_hud && age.frames) {   // HUD FIX, the picture late: its own frame
+                if (auto* old = shown_inputs(); old && old->back.image)
+                    inspect_show(l, device, chain->inspect, old->back.image, old->back.state, g_present.inspect_on,
+                                 g_present.inspect_on_state, g_present.target);
+            } else if (!pair_tools) {
+                inspect_show(l, device, chain->inspect, g_present.inspect_off, g_present.inspect_off_state, g_present.inspect_on,
+                             g_present.inspect_on_state, g_present.target);
+            }
+        }
     }
     for (GuideSet* gs : readable) {
-        transition(l, gs->depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (gs->depth) transition(l, gs->depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         transition(l, gs->motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     }
+    int hud_given = 0;   // (counted at DLSS-G's evaluate) 1: DLSS-G's own HUD-less frame got NR's change, 2: another
+    auto* fg_clean = hud_cap.fg.copy;
+    if (fg_before && age.frames) {
+        auto* old=shown_inputs();
+        fg_before=old && old->has_fg?old->back.image:nullptr;
+        fg_clean=old && old->has_fg?old->fg.image:nullptr;
+    }
+    if (fg_before && ran) {   // the HUD-less frame + the layers' change, handed to frame generation in its place
+        PresentPath& P = g_present;
+        if (nr::asi::wilsjo2_fg_delta(l, device, fg_clean, fg_before, P.target, P.fg_zero, P.hud_stats, P.fg_out, w,
+                                      h)) {
+            transition(l, P.fg_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(l, hud_cap.fg.destination, hud_cap.fg.destination_state, D3D12_RESOURCE_STATE_COPY_DEST);
+            l->CopyResource(hud_cap.fg.destination, P.fg_out);
+            hud_given = std::strcmp(hud_cap.fg.source, "DLSS frame generation (NGX)") == 0 ? 1 : 2;
+            transition(l, hud_cap.fg.destination, D3D12_RESOURCE_STATE_COPY_DEST, hud_cap.fg.destination_state);
+            transition(l, P.fg_out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            static bool said = false;
+            if (!said) {
+                said = true;
+                log("[nr] Present layers: %s's %s gets NR's change (frame generation interpolates frames with NR)",
+                    hud_cap.fg.source, hud_cap.fg.hudless ? "HUD-less frame" : "frame it is dispatched from");
+            }
+        } else if (!P.fg_said) {
+            P.fg_said = true;
+            log("[nr] Present layers: frame generation's HUD-less frame: the change could not be recorded; it keeps the "
+                "frame without NR");
+        }
+    }
+    if (at) ++(hud_given == 1 ? g_pacing.dlssg_hud_own : hud_given == 2 ? g_pacing.dlssg_hud_other : g_pacing.dlssg_hud_none);
+    if (ran) fill_target();   // (every run fills it; for certainty)
+    if (pair_tools && want_shot && ran) {
+        const int slot = g_present.tool_history.find(pair.output);
+        if (slot >= 0 && shot.prepare(device, g_present.target)) {
+            auto& input = g_present.tool_input[slot];
+            shot.copy(l, input.image, 0, input.state);
+        } else if (slot < 0 && pair_copy_failed) {
+            nr::pe::screenshot::fail("allocation_failed", "the readback buffers could not be allocated");
+        }
+    }
+    if (defer_shot && ran) {   // HUD FIX with a delayed layer: the shown frame as the game drew it, saved at its Present
+        auto* old = age.frames ? shown_inputs() : (history.hud_inputs[tick % 3].tick == tick ? &history.hud_inputs[tick % 3] : nullptr);
+        if (old && old->back.image && shot.prepare(device, g_present.target)) shot.copy(l, old->back.image, 0);
+    }   // (none saved: the request waits for a frame that has it)
     shot.copy(l, g_present.target, 1);   // F5: the final picture
     transition(l, g_present.target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transition(l, back, D3D12_RESOURCE_STATE_COPY_SOURCE, ran ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PRESENT);
+    transition(l, back, back_now, ran ? D3D12_RESOURCE_STATE_COPY_DEST : back_state);
     if (ran) {
         l->CopyResource(back, g_present.target);
-        transition(l, back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        transition(l, back, D3D12_RESOURCE_STATE_COPY_DEST, back_state);
     }
     transition(l, g_present.target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     g_present.target_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    if (FAILED(l->Close())) return;
+    if (at) {   // the evaluate's list: its owner closes and submits it; the guide sets wait for that recording
+        for (GuideSet* gs : readable) { gs->read_order = ++g_present.reads; gs->read_ticket = nr::gpu::current(); }
+        return;
+    }
+    // the slot's list, then the parts' lists in the order they were handed out (each its own ExecuteCommandLists: its
+    // own GPU job - vkd3d-proton submits every call apart)
+    ID3D12GraphicsCommandList* const first = g_present.list;
+    if (FAILED(first->Close())) return;
+    if (!nr::pe::d3d12_close_parts(parts)) {   // (as the slot's own list's: the Present keeps the game's image)
+        static bool said = false;
+        if (!said) { said = true; log("[nr] Present layers: a list of a network run in parts could not be closed; that Present keeps the game's image"); }
+        return;
+    }
     const uint64_t value = ++g_present.submitted;
-    for (GuideSet* gs : readable) gs->read_value = value;
+    for (GuideSet* gs : readable) { gs->read_value = value; gs->read_order = ++g_present.reads; }
+    ID3D12Fence* const pfence = g_present.piece_fence;
+    if (pfence) pfence->AddRef();   // (kept while g_lock is open: the parts may take until the frame's deadline)
+    HANDLE const pevent = g_present.piece_event;
+    uint64_t pval = g_present.piece_value;
     guard.unlock();   // our own ExecuteCommandLists comes through on_execute
-    ID3D12CommandList* lists[] = {l};
-    queue->ExecuteCommandLists(1, lists);
+    if (parts.empty() || !pfence || !pevent) {
+        if (!parts.empty()) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                log("[nr] frame reuse (unsplit): the parts' fence could not be made: the network's parts go to the GPU at "
+                    "once (the held present waits for all of them)");
+            }
+        }
+        ID3D12CommandList* lists[] = {first};
+        queue->ExecuteCommandLists(1, lists);
+        nr::pe::d3d12_execute_parts(queue, parts);
+    } else {
+        execute_d3d12_parts_staged(queue, first, parts, pfence, pevent, pval);
+    }
+    if (pfence) pfence->Release();
     shot.submitted = true;
     const HRESULT signalled = queue->Signal(g_present.fence, value);
     std::lock_guard<std::mutex> relock(g_lock);
@@ -2099,6 +3094,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
         log("[nr] Present layers: the queue's Signal failed (0x%08lX)", (unsigned long)signalled);
     }
     g_present.slot_value[slot] = value;
+    if (pval > g_present.piece_value) g_present.piece_value = pval;
     if (SUCCEEDED(signalled)) {   // F5's pair, once our list is done
         const uint8_t hdr = w2_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? 1 : w2_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 2 : 0;
         shot.deliver(g_present.fence, value, hdr, runs.size());
@@ -2112,7 +3108,7 @@ void present_layers(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool top) {
 // p_NNNNN.raw; a line per Present in dlssnr-amd.log. For comparing what frame generation shows between builds.
 void debug_present_dump(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
     static const std::string folder = [] {
-        char b[MAX_PATH] = {};
+        char b[MAX_PATH * 4] = {};
         return GetEnvironmentVariableA("NR_DEBUG_PRESENT_DUMP", b, MAX_PATH) ? std::string(b) : std::string();
     }();
     if (folder.empty()) return;
@@ -2132,7 +3128,7 @@ void debug_present_dump(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
             FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list))) ||
             FAILED(list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
             return;
-        CreateDirectoryA(folder.c_str(), nullptr);
+        nr::u8::make_dir(folder.c_str(), nullptr);
     }
     IDXGISwapChain3* sc3 = nullptr;
     if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) return;
@@ -2178,9 +3174,9 @@ void debug_present_dump(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
     if (fence->GetCompletedValue() < value) return;   // not done: nothing read (the copy may still be written)
     uint8_t* m = nullptr;
     if (FAILED(readback->Map(0, nullptr, reinterpret_cast<void**>(&m))) || !m) return;
-    char path[MAX_PATH + 32];
+    char path[MAX_PATH * 4 + 32];
     std::snprintf(path, sizeof path, "%s\\p_%05llu.raw", folder.c_str(), static_cast<unsigned long long>(n));
-    if (FILE* f = std::fopen(path, "wb")) {
+    if (FILE* f = nr::u8::fopen(path, "wb")) {
         for (UINT y = 0; y < rows; ++y) std::fwrite(m + fp.Offset + size_t(y) * fp.Footprint.RowPitch, 1, size_t(row_bytes), f);
         std::fclose(f);
     }
@@ -2195,7 +3191,177 @@ void debug_present_dump(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
 // game's frames (its upscaler's evaluates), over a second; and the game's own DLSS-G when it declares one. A
 // measurement, said as one: a game that presents twice a frame for other reasons reads the same.
 std::atomic<uint64_t> g_fg_frames{0};
+std::atomic<ULONGLONG> g_fg_on_ms{0};   // frame generation last seen on (frame_generation_line), GetTickCount64
+std::atomic<ULONGLONG> g_fg_declared_ms{0};   // ... by DLSS-G's own word through NGX (not only measured)
+
+// Every 10 s while Present layers run, one line in the log (user 10-30: with frame generation on, the frame rate stayed
+// low after heavy NR changes until frame generation was switched off and on): the game's frames, the presents, the
+// layers' CPU time in the game's Present and their ring waits, the GPU's shader clock (amdgpu's pp_dpm_sclk) and this
+// process's GPU memory in VRAM and in GTT (its DRM clients' fdinfo) - a GPU idling at a low clock, NR's memory moved
+// out of VRAM, or a Present held up by the layers, told apart. Wine only (the Linux files through Z:); on its own
+// thread: the fdinfo scan reads a file per open descriptor.
+std::atomic<uint64_t> g_pacing_presents{0};
+bool read_small(const std::string& path, std::string* out) {
+    FILE* f = nr::u8::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char buf[4096];
+    out->clear();
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0 && out->size() < 65536;) out->append(buf, n);
+    std::fclose(f);
+    return true;
+}
+std::string take_game_sources();   // below, beside the swap chains' detours
+void pacing_watch() {
+    // the GPU: the card with the most VRAM (a processor's integrated GPU has its own card and a few hundred MB)
+    std::string card;
+    {
+        uint64_t most = 0;
+        for (int c = 0; c < 8; ++c) {
+            const std::string d = "Z:\\sys\\class\\drm\\card" + std::to_string(c) + "\\device\\";
+            std::string t;
+            if (!read_small(d + "mem_info_vram_total", &t)) continue;
+            const uint64_t v = std::strtoull(t.c_str(), nullptr, 10);
+            if (v > most) { most = v; card = d; }
+        }
+    }
+    // its shader clock (pp_dpm_sclk's starred line, MHz) and busy percent, sampled twice a second
+    const auto sample = [&](unsigned* mhz, unsigned* busy) {
+        std::string t;
+        *mhz = *busy = ~0u;
+        if (card.empty()) return;
+        if (read_small(card + "pp_dpm_sclk", &t))
+            for (size_t a = 0; a < t.size();) {
+                size_t e = t.find('\n', a);
+                if (e == std::string::npos) e = t.size();
+                const std::string line = t.substr(a, e - a);
+                if (line.find('*') != std::string::npos && line.find(':') != std::string::npos)
+                    *mhz = unsigned(std::strtoul(line.c_str() + line.find(':') + 1, nullptr, 10));
+                a = e + 1;
+            }
+        if (read_small(card + "gpu_busy_percent", &t)) *busy = unsigned(std::strtoul(t.c_str(), nullptr, 10));
+    };
+    uint64_t frames_at = g_fg_frames.load(), presents_at = g_pacing_presents.load();
+    uint64_t calls_at = 0, us_at = 0, waits_at = 0, wait_us_at = 0;
+    std::string unix_pid;
+    int pid_tries = 0;
+    for (;;) {
+        uint64_t mhz_sum = 0, busy_sum = 0;
+        unsigned mhz_n = 0, busy_n = 0, mhz_min = ~0u, mhz_max = 0;
+        for (int k = 0; k < 20; ++k) {
+            Sleep(500);
+            unsigned mhz = 0, busy = 0;
+            sample(&mhz, &busy);
+            if (mhz != ~0u) { mhz_sum += mhz; ++mhz_n; mhz_min = std::min(mhz_min, mhz); mhz_max = std::max(mhz_max, mhz); }
+            if (busy != ~0u) { busy_sum += busy; ++busy_n; }
+        }
+        const uint64_t frames = g_fg_frames.load(), presents = g_pacing_presents.load();
+        const uint64_t calls = g_pacing.top_calls.load(), us = g_pacing.top_us.load();
+        const uint64_t waits = g_pacing.waits.load(), wait_us = g_pacing.wait_us.load();
+        const uint64_t max_us = g_pacing.top_max_us.exchange(0);
+        const bool active = g_present.wanted.load() || calls != calls_at;
+        if (active) {
+            char clock[96] = "not known";
+            if (mhz_n)
+                std::snprintf(clock, sizeof clock, "%llu MHz (%u..%u), busy %s%%", static_cast<unsigned long long>(mhz_sum / mhz_n),
+                              mhz_min, mhz_max, busy_n ? std::to_string(busy_sum / busy_n).c_str() : "?");
+            std::string t;
+            // this process's GPU memory by placement: every amdgpu DRM client's fdinfo once (by its client id). Under
+            // Wine /proc/self is wineserver's (the server opens the files): this process's Unix pid is found once among
+            // the processes whose command line holds this executable's name, as the one with amdgpu clients
+            uint64_t vram = 0, gtt = 0;
+            const auto memory_of = [&](const std::string& pid, uint64_t* v_kib, uint64_t* g_kib) {
+                std::vector<std::string> clients;
+                bool any = false;
+                const std::string dir = "Z:\\proc\\" + pid + "\\fdinfo\\";
+                nr::u8::list(dir + "*", [&](const std::string& file, DWORD) {
+                    if (file.empty() || file[0] == '.' || !read_small(dir + file, &t)) return;
+                    if (t.find("drm-driver:\tamdgpu") == std::string::npos) return;
+                    const auto value = [&](const char* key) -> std::string {
+                        const size_t k = t.find(key);
+                        if (k == std::string::npos) return {};
+                        const size_t e = t.find('\n', k);
+                        return t.substr(k + std::strlen(key), e == std::string::npos ? std::string::npos : e - k - std::strlen(key));
+                    };
+                    const std::string id = value("drm-client-id:");
+                    if (std::find(clients.begin(), clients.end(), id) != clients.end()) return;
+                    clients.push_back(id);
+                    any = true;
+                    std::string v = value("drm-resident-vram:"), g = value("drm-resident-gtt:");
+                    if (v.empty()) v = value("drm-memory-vram:");
+                    if (g.empty()) g = value("drm-memory-gtt:");
+                    // the kernel prints a size in the largest unit it divides into: bytes, KiB or MiB (drm_file.c print_size)
+                    const auto kib = [](const std::string& s) -> uint64_t {
+                        char* end = nullptr;
+                        const uint64_t n = std::strtoull(s.c_str(), &end, 10);
+                        while (end && *end == ' ') ++end;
+                        if (end && std::strncmp(end, "GiB", 3) == 0) return n << 20;
+                        if (end && std::strncmp(end, "MiB", 3) == 0) return n << 10;
+                        if (end && std::strncmp(end, "KiB", 3) == 0) return n;
+                        return n >> 10;
+                    };
+                    *v_kib += kib(v);
+                    *g_kib += kib(g);
+                });
+                return any;
+            };
+            if (unix_pid.empty() && pid_tries < 3) {   // (a few tries: the device may come later)
+                ++pid_tries;
+                std::string name = nr::u8::module_file(nullptr);
+                if (const size_t cut = name.find_last_of("\\/"); cut != std::string::npos) name = name.substr(cut + 1);
+                for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
+                uint64_t best = 0;
+                nr::u8::list("Z:\\proc\\*", [&](const std::string& pid, DWORD) {
+                    if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos) return;
+                    if (!read_small("Z:\\proc\\" + pid + "\\cmdline", &t)) return;
+                    for (char& c : t) c = c ? char(std::tolower(static_cast<unsigned char>(c))) : ' ';
+                    if (t.find(name) == std::string::npos) return;
+                    uint64_t v = 0, g = 0;
+                    if (memory_of(pid, &v, &g) && v + g >= best) { best = v + g; unix_pid = pid; }
+                });
+            }
+            if (!unix_pid.empty() && !memory_of(unix_pid, &vram, &gtt)) unix_pid.clear();
+            char memory_text[96] = "not known";
+            if (!unix_pid.empty())
+                std::snprintf(memory_text, sizeof memory_text, "VRAM %llu MiB, GTT %llu MiB",
+                              static_cast<unsigned long long>(vram / 1024), static_cast<unsigned long long>(gtt / 1024));
+            const std::string memory = memory_text;
+            const double sec = 10.0;
+            log("[nr] pacing (10 s): %.1f game frames/s, %.1f presents/s; layers in the game's Present %.2f ms a call "
+                "(max %.2f), ring waits %llu (%.0f ms); GPU %s; this process's GPU memory: %s",
+                double(frames - frames_at) / sec, double(presents - presents_at) / sec,
+                calls > calls_at ? double(us - us_at) / 1000.0 / double(calls - calls_at) : 0.0, double(max_us) / 1000.0,
+                static_cast<unsigned long long>(waits - waits_at), double(wait_us - wait_us_at) / 1000.0, clock,
+                memory.c_str());
+        }
+        if (active) {
+            const std::string sources = take_game_sources();
+            if (!sources.empty()) log("[nr] pacing (10 s): the Presents taken as the game's: %s", sources.c_str());
+            const uint64_t ev = g_pacing.dlssg_evals.exchange(0), tk = g_pacing.dlssg_taken.exchange(0),
+                           hd = g_pacing.dlssg_held.exchange(0), ap = g_pacing.dlssg_at_present.exchange(0),
+                           ho = g_pacing.dlssg_hud_own.exchange(0),
+                           hx = g_pacing.dlssg_hud_other.exchange(0), hn = g_pacing.dlssg_hud_none.exchange(0);
+            if (ev || tk || hd || ap)
+                log("[nr] pacing (10 s): DLSS-G: %llu evaluates ran the layers; the game's presents left to them: %llu "
+                    "counted, %llu held by the last evaluate; %llu presents ran the layers themselves while DLSS-G was "
+                    "active",
+                    static_cast<unsigned long long>(ev), static_cast<unsigned long long>(tk), static_cast<unsigned long long>(hd),
+                    static_cast<unsigned long long>(ap));
+            if (ho || hx || hn)
+                log("[nr] pacing (10 s): DLSS-G: its HUD-less frame given NR's change at %llu evaluates, another "
+                    "hand-over's at %llu, none at %llu", static_cast<unsigned long long>(ho),
+                    static_cast<unsigned long long>(hx), static_cast<unsigned long long>(hn));
+        }
+        frames_at = frames; presents_at = presents; calls_at = calls; us_at = us; waits_at = waits; wait_us_at = wait_us;
+    }
+}
+
 void frame_generation_line() {
+    ++g_pacing_presents;
+    static const bool pacing = [] {
+        if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) std::thread(pacing_watch).detach();
+        return true;
+    }();
+    (void)pacing;
     static uint64_t presents = 0, frames_at = 0;
     static ULONGLONG since = 0;
     ++presents;
@@ -2205,19 +3371,144 @@ void frame_generation_line() {
     const uint64_t frames = g_fg_frames.load() - frames_at;
     char line[160];
     const auto& decl = g_present.declaration;
+    // Frame generation seen on: the game's DLSS-G declaration, or more presents than game frames (capped by the display:
+    // under 2x) in two seconds in a row of real play - at least 10 game frames a second. A loading screen or a menu
+    // presents without upscaling (a few evaluates, many presents) and read as frame generation: one 120 ms pacing pause
+    // after an NR change, and "frame generation is likely on" in NR Control.
+    static int ratio_seconds = 0;
+    const bool playing = frames >= 10;
+    ratio_seconds = playing && presents >= frames * 13 / 10 ? ratio_seconds + 1 : 0;
+    if ((decl.multiplier > 1 && now - decl.ms < 2000) || ratio_seconds >= 2) g_fg_on_ms = now;
+    if (decl.multiplier > 1 && now - decl.ms < 2000) g_fg_declared_ms = now;
     if (decl.multiplier > 1 && now - decl.ms < 2000)
-        std::snprintf(line, sizeof line, "Frame generation: the game's DLSS-G, %ux (its own word)", decl.multiplier);
-    else if (!frames)
-        std::snprintf(line, sizeof line, "Frame generation: not known (no game frame in the last second)");
+        std::snprintf(line, sizeof line, NR_N("Frame generation: the game's DLSS-G, %ux (its own word)"), decl.multiplier);
+    else if (!playing)
+        std::snprintf(line, sizeof line, NR_N("Frame generation: not known (no game frame in the last second)"));
     else {
         const double r = double(presents) / double(frames);
-        std::snprintf(line, sizeof line, "Frame generation: %.2f presents per game frame%s", r,
-                      r >= 1.8 ? " - frame generation is likely on" : r <= 1.2 ? " - none seen" : "");
+        std::snprintf(line, sizeof line,
+                      r >= 1.8   ? NR_N("Frame generation: %.2f presents per game frame - frame generation is likely on")
+                      : r <= 1.2 ? NR_N("Frame generation: %.2f presents per game frame - none seen")
+                                 : NR_N("Frame generation: %.2f presents per game frame"), r);
     }
     nr::pe::control::asi_facts(nullptr, line);
     presents = 0;
     since = now;
     frames_at = g_fg_frames.load();
+}
+
+// ---- DLSS-G through NGX: the Present layers at its evaluate ----------------------------------------------------------
+// With OptiScaler's "DLSSG via Nvngx" (and any DLSSG replacement behind NGX) Streamline's sl.dlss_g runs frame
+// generation inside the game's Present to Streamline's proxy: it evaluates the DLSSG feature on the finished frame
+// (DLSSG.Backbuffer, the swap chain's buffer), which makes the generated frame from it and copies it into the real one
+// (OptiScaler's Nvngx_FFX: OutputReal), and then presents both on the swap chain under the proxy - the one adopted here.
+// The layers at those presents ran after frame generation, on every present: the generated frames made without NR and
+// NR paid twice (0.0.8.2's known limitation). So they run at the first evaluate of a game frame instead, on its
+// command list, in place on its back buffer, before frame generation reads it - once a game frame, as at the game's own
+// Present of a frame generator's proxy; the presents of that frame are left alone (dlssg_present_taken).
+// A key of the swap chain the game's last Present came on (never called) and its queue (AddRef), for the layers at the
+// evaluate: the guides' order is told by it. g_lock.
+ID3D12CommandQueue* g_dlssg_queue = nullptr;
+void dlssg_note_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
+    if (g_present.dlssg_sc.load() == sc && g_dlssg_queue == queue) return;
+    g_present.dlssg_sc = sc;
+    if (queue) queue->AddRef();
+    if (g_dlssg_queue) g_dlssg_queue->Release();
+    g_dlssg_queue = queue;
+}
+// Whether this DLSS-G evaluate runs the Present layers: a frame-generation feature's (or one not known yet: it is taken
+// as frame generation by its back buffer), the chain has layers at Present, the evaluate is a game frame's first
+// (DLSSG.MultiFrameIndex 1: multi-frame generation evaluates once per generated frame), a Present of the game's was seen
+// (its queue, its screen). The queue (AddRef) or null.
+ID3D12CommandQueue* dlssg_layers_here(unsigned int id, NVSDK_NGX_Parameter* p) {
+    uint32_t index = 1;
+    if (p->Get("DLSSG.MultiFrameIndex", &index) != NVSDK_NGX_Result_Success) index = 1;
+    if (index > 1) return nullptr;
+    const std::shared_ptr<const Chain> chain = chain_now();
+    if (!chain || std::none_of(chain->layers.begin(), chain->layers.end(), [](const Layer& l) { return present_layer(l); }))
+        return nullptr;
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (const auto it = g_features.find(id); it != g_features.end() && it->second.feature >= 0 &&
+                                             it->second.feature != kFeatureFrameGeneration)
+        return nullptr;
+    if (!g_dlssg_queue || !g_present.screen.known) return nullptr;
+    g_dlssg_queue->AddRef();
+    return g_dlssg_queue;
+}
+void dlssg_layers(ID3D12GraphicsCommandList* cmd, ID3D12Resource* back, ID3D12CommandQueue* queue, uint32_t generated) {
+    nr::pe::stats::dlssg_frame();
+    ++g_pacing.dlssg_evals;
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        // this frame's presents (the generated ones and the real one) are added to those still to come - a frame's
+        // presents may come after the next frame's evaluate (a presenting thread a frame behind) - up to two frames' worth
+        // (a frame whose presents never all came does not keep the next ones from the layers)
+        g_present.dlssg_ms = now;
+        g_present.dlssg_left = std::min(g_present.dlssg_left.load() + generated + 1, 2 * (generated + 1));
+        g_present.dlssg_back = back;
+        g_present.dlssg_menu_frame = true;
+        if (!g_present.dlssg_said) {
+            g_present.dlssg_said = true;
+            log("[nr] Present layers: DLSS-G through NGX (Streamline's frame generation): they run at its evaluate, on its "
+                "back buffer before frame generation reads it - once a game frame; its presents are left alone");
+        }
+    }
+    // OptiScaler's own DLSSG replacements read the back buffer as a compute input (NON_PIXEL_SHADER_RESOURCE there,
+    // Nvngx_FFX / HudCopy_Dx12)
+    const DlssgAt at{cmd, back, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    const uint64_t from = pacing_us();
+    present_layers(nullptr, queue, true, &at);
+    const uint64_t took = pacing_us() - from;
+    ++g_pacing.top_calls;
+    g_pacing.top_us += took;
+    for (uint64_t m = g_pacing.top_max_us.load(); took > m && !g_pacing.top_max_us.compare_exchange_weak(m, took);) {}
+}
+// A Present of the game's swap chain while the layers run at DLSS-G's evaluate: true when it belongs to a game frame
+// they already ran on (left alone): the presents its evaluates declared (DLSSG.MultiFrameCount + 1 each) are counted
+// down; once none is left (frame generation switched off: no evaluate) the presents take the layers again, from the
+// next one on (a time window as well cost the first frame after frame generation went off its NR).
+// A second without such an evaluate ends it whatever is left. Keeps the screen and the capture's back buffers current.
+// With none left but an evaluate within kDlssgHoldMs the Present is still its frame's: the declared presents can run
+// short of those that come (RE Requiem demo under GE-Proton 11-12: the layers then ran at the Present as well -
+// after frame generation, on some frames only - and the picture flickered between NR and none; NR off was steady).
+// g_lock.
+constexpr ULONGLONG kDlssgHoldMs = 200;
+bool dlssg_present_taken(IDXGISwapChain* sc) {
+    const ULONGLONG last = g_present.dlssg_ms.load();
+    if (!last) return false;
+    const ULONGLONG since = GetTickCount64() - last;
+    const uint32_t left = g_present.dlssg_left.load();
+    if (!left) {
+        if (since > kDlssgHoldMs) return false;
+        ++g_pacing.dlssg_held;
+    } else {
+        g_present.dlssg_left = left - 1;
+        if (since > 1000) { g_present.dlssg_left = 0; return false; }
+        ++g_pacing.dlssg_taken;
+    }
+    screen_of(sc);
+    nr::asi::hudcap::d3d12_backs(sc);
+    if (!g_present.dlssg_back_said && g_present.dlssg_back) {   // what the evaluate's back buffer is (once, for the log)
+        g_present.dlssg_back_said = true;
+        int which = -1;
+        DXGI_SWAP_CHAIN_DESC d{};
+        if (SUCCEEDED(sc->GetDesc(&d)))
+            for (UINT i = 0; i < d.BufferCount && i < 8; ++i) {
+                ID3D12Resource* b = nullptr;
+                if (SUCCEEDED(sc->GetBuffer(i, IID_PPV_ARGS(&b))) && b) {
+                    if (b == g_present.dlssg_back) which = int(i);
+                    b->Release();
+                }
+            }
+        if (which >= 0)
+            log("[nr] Present layers: DLSS-G's back buffer is buffer %d of the game's swap chain %p", which,
+                static_cast<void*>(sc));
+        else
+            log("[nr] Present layers: DLSS-G's back buffer is not one of the buffers of the game's swap chain %p "
+                "(a copy): the real frame shown is its OutputReal", static_cast<void*>(sc));
+    }
+    return true;
 }
 
 // Whether this Present goes into present_layers: while the chain has Present layers, every one; else twice a second,
@@ -2231,15 +3522,84 @@ bool present_due() {
     return true;
 }
 
+// A game frame generation's proxy followed (adopt_fg_proxy): the layers run at its Present only. NR Control's Present
+// hook below sees frame generation's own presents of the swap chain under the proxy, on its own thread and queue;
+// running the layers there too (the second-long fallback: a slow first proxy frame, a loading pause) put two queues on
+// the same command list, images and fence ring without any order between them.
+std::atomic<bool> g_fg_proxy_active{false};
+bool fg_inner(IDXGISwapChain* sc);
+// The game's newest swap chain is a frame generator's own (adopt_swapchain: OptiScaler's XeFG or FSR FG output made it
+// inside the game's creation call, so no followed frame-generation call adopted it). Its Present is hooked and runs the
+// layers once a game frame; every other swap chain NR Control's hook sees then is presented by frame generation's own
+// threads. While the game is slow to present (loading at under one frame a second) the second-long fallback below would
+// run the layers there as well, on the presenting thread and its queue, at the same time as the game thread on its own:
+// two queues on one command list, images and fence ring without any order between them (as g_fg_proxy_active above).
+std::atomic<bool> g_fg_proxy_held{false};
+bool game_swapchain(IDXGISwapChain* sc);
+// Frame generation with the game now, for NRFrameReuse's even frames (Session::note_frame_generation): a frame
+// generator's swap chain followed or adopted, or frame generation measured on (frame_generation_line) in the last 2 s.
+// 1: its inputs come through calls followed (nr_asi_hudcap.hpp fg_delay: XeSS frame generation's, FSR frame
+// generation's through the FidelityFX API - the game's own, or OptiScaler's own frame generation's), handed over as
+// many frames later as the frames are shown; 2: another (FSR 3.0 linked into the game, DLSS-G through a library of its
+// own, a game dispatching FSR frame generation itself, measured only). The even frames' state goes to the calls too.
+std::atomic<int> g_fg_kinds{0};   // the adopted proxies' libraries: 1 XeSS frame generation, 2 another, 4 FSR 3.0's swap
+                                  // chain linked into the game (adopt_fg_proxy; its inputs pass through no call of ours)
+namespace dlssg_delay { void collect_unused(); }
+void note_frame_generation() {
+    const ULONGLONG on = g_fg_on_ms.load();
+    const bool fg = g_fg_proxy_active.load() || g_fg_proxy_held.load() || (on && GetTickCount64() - on < 2000);
+    // (the game's own XeSS frame generation's swap chain followed: its calls are, whether it makes any now or not)
+    const char* reason=nullptr;
+    // (FSR 3.0's swap chain linked into the game: its camera, depth and vectors reach it inside the game - never followed)
+    const bool linked = (g_fg_kinds.load() & 4) != 0;
+    const bool followed = !linked && nr::asi::hudcap::fg_followed(g_fg_kinds.load() == 1 && !g_fg_proxy_held.load(),&reason);
+    // (frame generation through a library hooked here - its swap chain adopted or held, or DLSS-G's own word through NGX -
+    // that has made no call yet: none so far, not "another". Frame generation only measured (more presents than game
+    // frames) or FSR 3.0's linked swap chain is frame generation whose inputs pass no call of ours: never "not started")
+    const ULONGLONG declared = g_fg_declared_ms.load();
+    const bool through_hooks = !linked && (g_fg_proxy_active.load() || g_fg_proxy_held.load() ||
+                                           (declared && GetTickCount64() - declared < 2000));
+    nr::pe::Session::note_frame_generation(!fg || (!followed && through_hooks && nr::asi::hudcap::fg_not_started()) ? 0 : followed ? 1 : 2,reason);
+    const auto chain=chain_now();
+    const bool capture=fg && followed && chain && std::any_of(chain->layers.begin(),chain->layers.end(),
+        [](const Layer& l){return present_layer(l) && delayed_layer(l);});
+    if(!capture)dlssg_delay::collect_unused();
+    nr::asi::hudcap::fg_delay(capture ? nr::pe::Session::frames_delay() : 0,capture);
+}
 void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
+    g_present.sys_calls.fetch_add(1u, std::memory_order_relaxed);
     nr::pe::watchdog::beat();
+    nr::pe::stats::shown_present();
     nr::pe::watchdog::Phase phase("the system's Present (NR Control's hook)");
     frame_generation_line();
+    note_frame_generation();
     const bool served_above = GetTickCount64() - g_present.top_ms.load() < 1000;
-    if (!served_above && (present_due() || g_present.held.load()))   // held: features to let go of
-        present_layers(sc, queue, false);
+    const bool fg_active = g_fg_proxy_active.load();
+    const bool fg_in = fg_inner(sc);
+    const bool fg_held_other = g_fg_proxy_held.load() && !game_swapchain(sc);
+    const bool fg_owned = fg_active || fg_in || fg_held_other;
+    if (!served_above && !fg_owned) {
+        bool taken = false;   // a game frame whose layers ran at DLSS-G's evaluate (dlssg_layers)
+        {
+            std::lock_guard<std::mutex> guard(g_lock);
+            dlssg_note_present(sc, queue);
+            taken = dlssg_present_taken(sc);
+        }
+        if (!taken && (present_due() || g_present.held.load())) {   // held: features to let go of
+            present_layers(sc, queue, false);
+        } else if (g_present.wanted.load(std::memory_order_relaxed)) {
+            g_present.skip_mask.fetch_or(taken ? 0x10u : 0x20u, std::memory_order_relaxed);
+        }
+    } else if (g_present.wanted.load(std::memory_order_relaxed)) {
+        const uint32_t bits = (served_above ? 0x01u : 0u) | (fg_active ? 0x02u : 0u) |
+                              (fg_in ? 0x04u : 0u) | (fg_held_other ? 0x08u : 0u);
+        g_present.skip_mask.fetch_or(bits, std::memory_order_relaxed);
+    }
     if (!g_present.wanted.load()) late_present(sc, queue, encoding);
-    debug_present_dump(sc, queue);   // what is shown, after whatever ran here
+}
+// After NR Control at the system's Present (drawn there on every frame shown): what is shown.
+void on_shown(IDXGISwapChain* sc, ID3D12CommandQueue* queue) {
+    debug_present_dump(sc, queue);   // what is shown, after whatever ran here and NR Control
 }
 
 // ---- the Present layers before frame generation: the swap chain the game itself holds ------------------------------
@@ -2251,13 +3611,39 @@ void on_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue, int encoding) {
 // and as RenoDX's pre-FG composition runs NR once a game frame before DLSS-G. Found through the game's dxgi.dll
 // (OptiScaler as dxgi.dll): CreateDXGIFactory*, its factories' CreateSwapChain*, and the swap chains returned to the
 // game (only the outermost creation: the ones frame generation makes inside it are under OptiScaler); every function
-// hooked once. MinHook patches the function itself; each hooked function gets a detour of its own (an instance of the
-// templates below) holding its own original, written by MH_CreateHook before the hook is enabled - so a call that
-// arrives the moment the hook goes live finds it, and so does one through an object whose vtable someone else (an
-// overlay) has since pointed elsewhere.
+// hooked once. Each hooked function gets a detour of its own (an instance of the templates below) holding its own
+// original, written before the hook goes live - so a call that arrives the moment it does finds it. The system's DXGI
+// functions are patched in place by MinHook (hook_slot); any other module's only through the vtable slot.
 std::mutex g_sc_lock;
-std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_game_swapchains;   // the game's, with its queue (AddRef)
-std::unordered_map<IDXGISwapChain*, ID3D11Device*> g_game_swapchains11;       // a D3D11 game's, with its device (AddRef)
+std::unordered_map<IDXGISwapChain*, ID3D12CommandQueue*> g_game_swapchains;   // the game's; nullptr when GetDevice() returns the queue (no COM ref held), else AddRef'd queue
+std::unordered_map<IDXGISwapChain*, ID3D11Device*> g_game_swapchains11;       // a D3D11 game's; nullptr when GetDevice() returns that device (no COM ref held), else AddRef'd device
+// a D3D11 swap chain forgotten (under g_sc_lock): the device held for it let go
+void forget11(IDXGISwapChain* sc) {
+    if (const auto it = g_game_swapchains11.find(sc); it != g_game_swapchains11.end()) {
+        if (it->second) it->second->Release();
+        g_game_swapchains11.erase(it);
+    }
+}
+// An adopted D3D12 swap chain's other names: the swap chain under Streamline's proxy and its COM identity (no reference
+// held; compared only). A Present on a pointer the table does not know finds the adopted one through them.
+struct GameSwapMeta {
+    IDXGISwapChain* sc = nullptr;
+    IDXGISwapChain* base = nullptr;
+    IUnknown* identity = nullptr;
+};
+std::vector<GameSwapMeta> g_game_swap_meta;   // newest last, under g_sc_lock
+void erase_game_swap_meta_locked(IDXGISwapChain* sc) {
+    g_game_swap_meta.erase(std::remove_if(g_game_swap_meta.begin(), g_game_swap_meta.end(),
+                                          [sc](const GameSwapMeta& m) { return m.sc == sc; }),
+                           g_game_swap_meta.end());
+}
+void* slot_function(void* object, int slot);
+bool system_function(void* fn, HMODULE* owner, std::wstring* name);
+void remember_d3d12_swapchain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, bool allow_self_queue);
+bool game_swapchain(IDXGISwapChain* sc) {
+    std::lock_guard<std::mutex> guard(g_sc_lock);
+    return g_game_swapchains.count(sc) != 0;
+}
 void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device);   // the D3D11 section
 bool d11_present_due();
 std::atomic<ULONGLONG> g_d11_top_ms{0};   // the game's own D3D11 swap chain served the layers then
@@ -2268,37 +3654,614 @@ enum DetourKind { kDetourPresent, kDetourPresent1, kDetourCreate, kDetourCreateH
 constexpr int kDetoursPerKind = 8;   // functions of one kind: one per class of swap chain / factory the game makes
 void* g_detour_original[kDetourKinds][kDetoursPerKind] = {};   // never cleared: a hook is never removed
 int g_detours_used[kDetourKinds] = {};                         // g_sc_lock
-std::unordered_map<void*, int> g_hooked_functions;             // hooked (or not hookable) function -> instance, -1 not
-                                                                // hookable, -2 hooked by NR Control (g_sc_lock)
+std::unordered_map<void*, int> g_hooked_functions[kDetourKinds];   // per kind: hooked (or not hookable) function ->
+                                                                   // instance, -1 not hookable, -2 hooked by NR
+                                                                   // Control (g_sc_lock)
+
+// FSR frame generation paces its presents by a moving average of the last frames' times (FidelityFX SDK,
+// FrameInterpolationSwapchainDX12.cpp interpolationThread: half the average less its variance), and starts that average
+// afresh only when frame generation is switched on or after a gap of more than 0.1 s between frames. When NR got
+// heavier and then lighter again (Passes 3 back to 1, a layer removed) it went on presenting at the heavy frame time,
+// the GPU idled between frames and lowered its clock, and the frame rate stayed down until frame generation was
+// toggled (user 10-30, DL:TB, every placement). So once the NR settings, the network or NR's switch have stayed put for
+// half a second after a change, with frame generation seen on, the game's Present waits 120 ms once: the gap restarts
+// the average, as toggling frame generation does.
+void fg_pacing_restart() {
+    static uint64_t seen_version = 0;
+    static uint32_t seen_net = 0;
+    static int seen_on = -1;
+    static ULONGLONG changed_ms = 0;
+    static int told = 0;
+    const std::shared_ptr<const Chain> chain = chain_now();
+    const uint64_t version = chain ? chain->version : 0;
+    const nr::control::Shared* s = nr::pe::control::page();
+    const uint32_t net = s ? s->net_running : nr::control::kNoNet;
+    const int on = nr::dlssnr::nr_on_now() ? 1 : 0;
+    const ULONGLONG now = GetTickCount64();
+    if (seen_on < 0 || version != seen_version || net != seen_net || on != seen_on) {
+        if (seen_on >= 0) changed_ms = now;
+        seen_version = version; seen_net = net; seen_on = on;
+        return;
+    }
+    if (!changed_ms || now - changed_ms < 500) return;
+    changed_ms = 0;
+    if (now - g_fg_on_ms.load() > 3000) return;   // frame generation not seen on
+    if (told++ < 20)
+        log("[nr] frame generation: its frame pacing restarted after an NR change (one 120 ms pause; FSR frame generation "
+            "keeps the old frame time otherwise)");
+    Sleep(120);
+}
+
+// The swap chain's device as interface T, checked: what GetDevice hands back answers QueryInterface for T itself (a
+// wrapper that ignores the asked IID and hands out another interface is not taken for it). AddRef'd; null otherwise.
+template <class T>
+T* swapchain_get_device_checked(IDXGISwapChain* sc) {
+    if (!sc) return nullptr;
+    T* raw = nullptr;
+    if (FAILED(sc->GetDevice(IID_PPV_ARGS(&raw))) || !raw) return nullptr;
+    IUnknown* const unk = static_cast<IUnknown*>(raw);
+    T* verified = nullptr;
+    if (FAILED(unk->QueryInterface(IID_PPV_ARGS(&verified))) || !verified) {
+        if (verified) verified->Release();
+        verified = nullptr;
+    }
+    unk->Release();
+    return verified;
+}
+// Whether a and b are one COM object (the same IUnknown).
+bool same_com_object(IUnknown* a, IUnknown* b) {
+    if (a == b) return a != nullptr;
+    if (!a || !b) return false;
+    IUnknown* ua = nullptr;
+    IUnknown* ub = nullptr;
+    const bool ok = SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ua))) &&
+                    SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ub))) &&
+                    ua && ua == ub;
+    if (ua) ua->Release();
+    if (ub) ub->Release();
+    return ok;
+}
+
+// The object under Streamline's proxies (sl.interposer.dll answers its own IID with the object it wraps; up to 4 levels),
+// else the object itself. Not AddRef'd (the proxy holds it). (windows/: nr_pe_d3d12split.cpp, beside its other unwraps.)
+IUnknown* unwrap_interposer_unknown(IUnknown* obj) {
+    if (!obj) return nullptr;
+    static const GUID kStreamlineUnwrapIID = {
+        0xadec44e2, 0x61f0, 0x45c3, {0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff}};
+    struct CacheEntry {
+        void** vt = nullptr;
+        bool is_proxy = false;
+    };
+    thread_local CacheEntry cache[16]{};
+    thread_local unsigned next_slot = 0;
+
+    IUnknown* cur = obj;
+    for (int depth = 0; depth < 4 && cur; ++depth) {
+        void** vt = *reinterpret_cast<void***>(cur);
+        if (!vt) break;
+        bool known = false;
+        bool known_proxy = false;
+        for (const auto& e : cache) {
+            if (e.vt == vt) {
+                known = true;
+                known_proxy = e.is_proxy;
+                break;
+            }
+        }
+        if (known && !known_proxy) break;
+
+        IUnknown* real = nullptr;
+        if (SUCCEEDED(cur->QueryInterface(kStreamlineUnwrapIID, reinterpret_cast<void**>(&real))) &&
+            real && real != cur) {
+            real->Release();
+            if (!known) cache[next_slot++ & 15u] = {vt, true};
+            cur = real;
+            continue;
+        }
+        if (real) real->Release();
+        if (!known) cache[next_slot++ & 15u] = {vt, false};
+        break;
+    }
+    return cur;
+}
+template <class T>
+T* unwrap_d3d12_object(T* obj) {
+    if (!obj) return nullptr;
+    return static_cast<T*>(unwrap_interposer_unknown(reinterpret_cast<IUnknown*>(obj)));
+}
+
+// AddRef'd; null: none found (said once per swap chain). A D3D11 swap chain, or one inside frame generation, is not one.
+ID3D12CommandQueue* resolve_unknown_swapchain_queue(IDXGISwapChain* sc, bool known_entry, bool d3d12_self) {
+    if (!sc || fg_inner(sc)) return nullptr;
+    if (ID3D11Device* probe11 = swapchain_get_device_checked<ID3D11Device>(sc)) {
+        probe11->Release();
+        return nullptr;
+    }
+    IUnknown* ident = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&ident))) && ident) ident->Release();
+    IDXGISwapChain* const base = unwrap_d3d12_object(sc);
+    ID3D12CommandQueue* queue = nullptr;
+    const char* via = nullptr;
+    auto lookup_stored_locked = [&](IDXGISwapChain* key) -> ID3D12CommandQueue* {
+        const auto it = g_game_swapchains.find(key);
+        if (it != g_game_swapchains.end() && it->second) {
+            it->second->AddRef();
+            return it->second;
+        }
+        return nullptr;
+    };
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        if (base && base != sc) {
+            queue = lookup_stored_locked(base);
+            if (queue) via = "unwrapped-map";
+        }
+        if (!queue) {
+            for (auto it = g_game_swap_meta.rbegin(); it != g_game_swap_meta.rend(); ++it) {
+                if (ident && it->identity == ident) {
+                    queue = lookup_stored_locked(it->sc);
+                    if (queue) { via = "com-identity"; break; }
+                }
+                if (base && it->base == base) {
+                    queue = lookup_stored_locked(it->sc);
+                    if (queue) { via = "unwrapped-base"; break; }
+                }
+            }
+        }
+    }
+    if (!queue && !d3d12_self) {
+        queue = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
+        if (queue) via = "GetDevice";
+    }
+    if (!queue && base && base != sc) {
+        queue = swapchain_get_device_checked<ID3D12CommandQueue>(base);
+        if (queue) via = "unwrapped-GetDevice";
+    }
+    DXGI_SWAP_CHAIN_DESC sd{};
+    const bool have_desc = SUCCEEDED(sc->GetDesc(&sd));
+    if (queue) {
+        HMODULE owner = nullptr;
+        std::wstring name;
+        const bool allow_self = !d3d12_self && system_function(slot_function(sc, 8), &owner, &name);
+        remember_d3d12_swapchain(sc, queue, allow_self);
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            log("[nr] Present layers: resolved swap chain %p (hwnd %p, %ux%u) -> queue %p via %s",
+                static_cast<void*>(sc), static_cast<void*>(have_desc ? sd.OutputWindow : nullptr),
+                have_desc ? sd.BufferDesc.Width : 0u, have_desc ? sd.BufferDesc.Height : 0u,
+                static_cast<void*>(queue), via ? via : "?");
+        }
+        return queue;
+    }
+    static std::atomic<void*> last_failed{nullptr};
+    if (last_failed.exchange(sc, std::memory_order_relaxed) != sc) {
+        log("[nr] Present layers: could not resolve D3D12 queue for swap chain %p (known=%d, self=%d, hwnd=%p, %ux%u)",
+            static_cast<void*>(sc), known_entry ? 1 : 0, d3d12_self ? 1 : 0,
+            static_cast<void*>(have_desc ? sd.OutputWindow : nullptr),
+            have_desc ? sd.BufferDesc.Width : 0u, have_desc ? sd.BufferDesc.Height : 0u);
+    }
+    return nullptr;
+}
 
 void game_present_before(IDXGISwapChain* sc) {
+    g_present.top_seen.fetch_add(1u, std::memory_order_relaxed);
+    nr::pe::watchdog::game_beat();
+    nr::pe::stats::game_present();
+    fg_pacing_restart();
     ID3D12CommandQueue* queue = nullptr;
     ID3D11Device* d11 = nullptr;
+    bool known_entry = false, d3d12_self = false, d3d11_seen = false;
     {
         std::lock_guard<std::mutex> guard(g_sc_lock);
         const auto it = g_game_swapchains.find(sc);
-        if (it != g_game_swapchains.end()) queue = it->second;
-        const auto it11 = g_game_swapchains11.find(sc);
-        if (it11 != g_game_swapchains11.end()) { d11 = it11->second; d11->AddRef(); }
+        if (it != g_game_swapchains.end()) {
+            known_entry = true;
+            if (it->second) { queue = it->second; queue->AddRef(); }   // (fg_forget may let it go)
+            else d3d12_self = true;
+        }
+        if (const auto it11 = g_game_swapchains11.find(sc); it11 != g_game_swapchains11.end()) {
+            if (it11->second) { d11 = it11->second; d11->AddRef(); }
+            else d3d11_seen = true;
+        }
     }
+    if (!queue && d3d12_self) queue = swapchain_get_device_checked<ID3D12CommandQueue>(sc);
+    if (!queue && d3d11_seen) d11 = swapchain_get_device_checked<ID3D11Device>(sc);
+    if (!queue && !d11 && !d3d11_seen) queue = resolve_unknown_swapchain_queue(sc, known_entry, d3d12_self);
+    struct Pin { ID3D12CommandQueue* q; ~Pin() { if (q) q->Release(); } } pin{queue};
     // NR_PRESENT_UNDER=1 (measurement only): leave the layers to NR Control's Present hook, under OptiScaler (and after
     // its frame generation), for comparing the two places
     static const bool under = [] { char b[8] = {}; return GetEnvironmentVariableA("NR_PRESENT_UNDER", b, 8) && b[0] == '1'; }();
+    // NR Control (nr_pe_menu.hpp draw_game): a game frame for its bookkeeping - the menu itself is drawn at the system's
+    // Present, on every frame shown (frame generation's too), as OptiScaler draws its own; here only while that has not
+    // drawn it for a second
     if (d11) {
         if (!under && d11_present_due()) {
             d11_present_layers(sc, d11);
             g_d11_top_ms = GetTickCount64();
         }
+        if (!under) nr::pe::menu::draw_game(sc, d11);
         d11->Release();
         return;
     }
-    if (!queue || under || !present_due()) return;
-    present_layers(sc, queue, true);
-    g_present.top_ms = GetTickCount64();
+    if (!queue || under) return;
+    const uint64_t from = pacing_us();
+    bool taken = false;   // a game frame whose layers ran at DLSS-G's evaluate (dlssg_layers)
+    bool new_frame = true;   // for NR Control: the first present of that game frame
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        dlssg_note_present(sc, queue);
+        taken = dlssg_present_taken(sc);
+        if (taken) new_frame = std::exchange(g_present.dlssg_menu_frame, false);
+    }
+    if (taken) {
+        g_present.top_ms = GetTickCount64();
+    } else if (present_due()) {
+        if (g_present.dlssg_ms.load() && GetTickCount64() - g_present.dlssg_ms.load() <= 1000) ++g_pacing.dlssg_at_present;
+        present_layers(sc, queue, true);
+        g_present.top_ms = GetTickCount64();
+    }
+    nr::pe::menu::draw_game(sc, queue, new_frame);
+    const uint64_t took = pacing_us() - from;
+    ++g_pacing.top_calls;
+    g_pacing.top_us += took;
+    for (uint64_t m = g_pacing.top_max_us.load(); took > m && !g_pacing.top_max_us.compare_exchange_weak(m, took);) {}
 }
 
 void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc);
 
+// A frame-generation library: its own thread presents the game's frames and the generated ones to the swap chain under
+// its proxy. Present calls made from inside one are frame generation's, not the game's.
+bool fg_library_name(std::wstring name) {
+    for (wchar_t& c : name) c = wchar_t(std::towlower(c));
+    return name.rfind(L"libxess_fg", 0) == 0 || name.find(L"framegeneration") != std::wstring::npos ||
+           name.rfind(L"amd_fidelityfx", 0) == 0 || name == L"sl.dlss_g.dll" || name == L"nvngx_dlssg.dll" ||
+           name.rfind(L"dlssg_to_fsr3", 0) == 0 || name.rfind(L"dlss-enabler", 0) == 0 ||
+           // FSR 3.0 / 3.1.0 as DLLs: the frame-generation swap chain lives in the DX12 backend
+           name.rfind(L"ffx_backend_dx12", 0) == 0 || name.rfind(L"ffx_frameinterpolation", 0) == 0 ||
+           name.rfind(L"ffx_fsr3", 0) == 0;
+}
+// The swap chains a frame-generation swap chain made under its proxy while the game's call creating it was followed
+// (FSR 3.0 below): their Presents are frame generation's, whichever module makes them - with FSR 3.0 linked into the
+// game's executable its presenting thread runs in the executable. g_sc_lock.
+std::unordered_set<IDXGISwapChain*> g_fg_inner;
+std::atomic<bool> g_fg_inner_any{false};
+thread_local std::vector<IDXGISwapChain*>* t_fg_inners = nullptr;   // set while a followed creation call runs
+bool fg_inner(IDXGISwapChain* sc) {
+    if (!g_fg_inner_any.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::mutex> guard(g_sc_lock);
+    return g_fg_inner.count(sc) != 0;
+}
+// Every D3D12 swap chain a hooked factory made, the game's or one frame generation made under its proxy: the queue it was
+// made with, for NR Control at the system's Present (nr_pe_menu.hpp note_swapchain_queue).
+void note_queue(IUnknown* device, IDXGISwapChain* sc) {
+    if (!device || !sc) return;
+    ID3D12CommandQueue* queue = nullptr;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
+        nr::pe::menu::note_swapchain_queue(sc, queue);
+        queue->Release();
+    }
+}
+// A swap chain the factory made: under a followed frame-generation call one of its inner ones; otherwise a new one of the
+// game's, never an inner one (an address freed and taken again).
+void note_created(IDXGISwapChain* sc) {
+    if (t_fg_inners) { t_fg_inners->push_back(sc); return; }
+    if (!g_fg_inner_any.load()) return;
+    std::lock_guard<std::mutex> guard(g_sc_lock);
+    g_fg_inner.erase(sc);
+}
+// Which module a caller is in, by address ranges kept from when the modules were loaded: never through the loader
+// (GetModuleHandleExW / GetModuleFileNameW take the loader lock). These questions are asked on every Present and in
+// frame generation's calls, also on its own threads: a thread loading a DLL that waits for one of them would wait for
+// ever.
+size_t image_size(HMODULE m) {
+    if (!m) return 0;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(m) + dos->e_lfanew);
+    return nt->Signature == IMAGE_NT_SIGNATURE ? nt->OptionalHeader.SizeOfImage : 0;
+}
+struct ModuleRange { uintptr_t lo = 0, hi = 0; };
+ModuleRange range_of(HMODULE m) {
+    ModuleRange r;
+    if (const size_t n = image_size(m)) { r.lo = reinterpret_cast<uintptr_t>(m); r.hi = r.lo + n; }
+    return r;
+}
+bool in_range(const ModuleRange& r, const void* a) {
+    const auto v = reinterpret_cast<uintptr_t>(a);
+    return v >= r.lo && v < r.hi;
+}
+ModuleRange g_opti_range, g_self_range;   // InitializeASI
+// The frame-generation libraries' ranges (fg_library_name): added at their load, cleared at their unload.
+constexpr int kFgRanges = 64;
+std::atomic<uintptr_t> g_fg_lo[kFgRanges], g_fg_hi[kFgRanges];
+std::atomic<int> g_fg_ranges{0};
+std::mutex g_fg_range_lock;
+void fg_range_set(uintptr_t lo, uintptr_t hi) {   // hi 0: the module at lo went
+    if (!lo) return;
+    std::lock_guard<std::mutex> guard(g_fg_range_lock);
+    const int n = g_fg_ranges.load();
+    for (int i = 0; i < n; ++i)
+        if (g_fg_lo[i].load() == lo) { g_fg_hi[i].store(hi); return; }
+    if (!hi || n >= kFgRanges) return;
+    g_fg_lo[n].store(lo);
+    g_fg_hi[n].store(hi);
+    g_fg_ranges.store(n + 1, std::memory_order_release);
+}
+bool in_fg_library(const void* a) {
+    const auto v = reinterpret_cast<uintptr_t>(a);
+    const int n = g_fg_ranges.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i)
+        if (v >= g_fg_lo[i].load(std::memory_order_relaxed) && v < g_fg_hi[i].load(std::memory_order_relaxed)) return true;
+    return false;
+}
+
+// The layers run at the game's own Present call only: the outermost hooked Present on its thread (a proxy whose Present
+// calls its own Present1 or the swap chain under it - XeSS frame generation's - runs them once), and not one a
+// frame-generation library makes from its own thread (the game's frames and the generated ones under its proxy: there
+// the layers ran on every present, generated ones too, at twice the cost - with NR's 12 ms at 4K frame generation then
+// gave no frame more). The proxy itself is adopted where the game gets it (adopt_fg_proxy below); a frame generator not
+// followed there leaves the layers to NR Control's Present hook, after frame generation, as before.
+thread_local int t_present_depth = 0;
+struct PresentDepth {
+    bool game;
+    PresentDepth(void* caller, IDXGISwapChain* sc)
+        : game(t_present_depth++ == 0 && !in_fg_library(caller) && !fg_inner(sc)) {}
+    ~PresentDepth() { --t_present_depth; }
+};
+
+// Which swap chain and which call site the Presents taken as the game's came from, for the pacing line: under a frame
+// generator they must be one a game frame; more means a generator's own presents are taken as the game's. Call sites
+// are kept as return addresses (no loader call on a Present) and named on the pacing thread.
+struct GamePresentSource { IDXGISwapChain* sc; void* caller; uint64_t n; };
+std::mutex g_game_sources_lock;
+GamePresentSource g_game_sources[16];
+int g_game_sources_n = 0;
+void note_game_present(IDXGISwapChain* sc, void* caller) {
+    std::lock_guard<std::mutex> guard(g_game_sources_lock);
+    for (int i = 0; i < g_game_sources_n; ++i)
+        if (g_game_sources[i].sc == sc && g_game_sources[i].caller == caller) { ++g_game_sources[i].n; return; }
+    if (g_game_sources_n < 16) g_game_sources[g_game_sources_n++] = {sc, caller, 1};
+}
+std::string take_game_sources() {   // the pacing thread: the last ten seconds' sources, named, and a fresh count
+    GamePresentSource copy[16];
+    int n = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_game_sources_lock);
+        n = g_game_sources_n;
+        std::copy(g_game_sources, g_game_sources + n, copy);
+        g_game_sources_n = 0;
+    }
+    std::string text;
+    for (int i = 0; i < n; ++i) {
+        HMODULE m = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(copy[i].caller), &m);
+        std::string name = m ? nr::u8::module_file(m) : std::string("?");
+        if (const size_t cut = name.find_last_of("\\/"); cut != std::string::npos) name = name.substr(cut + 1);
+        char one[160];
+        std::snprintf(one, sizeof one, "%s%p from %s+0x%llx: %llu", text.empty() ? "" : "; ", static_cast<void*>(copy[i].sc),
+                      name.c_str(), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(copy[i].caller) -
+                                                                    reinterpret_cast<uintptr_t>(m)),
+                      static_cast<unsigned long long>(copy[i].n));
+        text += one;
+    }
+    return text;
+}
+
+// ---- Anti-Latency and even frame pacing (Linux) --------------------------------------------------------------------------
+// Anti-Latency ([AntiLatency] Enabled): the game's next frame starts no sooner than T after this one's (a wait after its DXGI
+// Present returns / at a Vulkan game's own present), T = the GPU's time a game frame x 1.015 + 0.03 ms: the GPU just short of
+// saturation, so no finished frame waits in a queue (AMD Anti-Lag's principle). The GPU's time a frame: a fence of ours
+// signalled on a D3D12 game's queue after its Present (the whole frame, frame generation's in-Present work too) against the
+// game thread's first ExecuteCommandLists of the frame; Vulkan / D3D11 games: the presents' completions.
+// Even frame pacing (a unidirectional unsplit layer's NRFrameReusePacing / FrameReusePacing): every present of the game's swap
+// chain (the newest made) is taken at winevulkan's vkQueuePresentKHR - vkd3d-proton's (on its "vkd3d_queue" thread, which
+// also submits the next frame: never held there), DXVK's and the game's own - and presented by a thread of ours at its time:
+// the game frame's start + D (the largest start -> done of the recent frames), k presents a game frame (frame generation) on an
+// even grid of the game frame's period / k, a present held at most one game frame. The device's queue calls then take our
+// queue lock (the D3D12 route does not hook them otherwise). Either switch: the presents go through the pacer (with pacing off
+// each is shown when done - the latency measured).
+namespace pace {
+std::atomic<bool> al{false}, hold{false};   // the switches as the chain has them (configure)
+bool on() { return al.load(std::memory_order_relaxed) || hold.load(std::memory_order_relaxed); }
+bool hold_on() { return hold.load(std::memory_order_relaxed); }
+bool limit_on() { return al.load(std::memory_order_relaxed); }
+std::mutex m;
+std::deque<double> starts;   // the game frames' starts whose present has not reached vkQueuePresentKHR yet
+std::deque<double> taken;    // the starts taken lately, newest last (under m): put back when k was counted wrong
+std::atomic<uint64_t> switch_epoch{0};   // bumped when a switch changes
+void configure(bool anti_latency, bool pacing) {
+    const bool a0 = al.exchange(anti_latency), h0 = hold.exchange(pacing);
+    if (a0 != anti_latency || h0 != pacing) {
+        // (the starts recorded before: their presents went straight while both were off - a later present must not take one:
+        // a present shown 3 s late was such a start)
+        { std::lock_guard<std::mutex> g(m); starts.clear(); taken.clear(); }
+        ++switch_epoch;   // (the presents-a-game-frame window starts again: frames passed straight are not in it)
+        log("[nr] Anti-Latency %s, even frame pacing %s", anti_latency ? "on" : "off", pacing ? "on (a layer with unsplit frame reuse)" : "off");
+    }
+}
+double now_ms() {
+    static const double inv = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0 / double(f.QuadPart); }();
+    LARGE_INTEGER c; QueryPerformanceCounter(&c); return double(c.QuadPart) * inv;
+}
+// Even frame pacing holding the game's presents now - its switch on and a present taken by the hold (take) in the last second:
+// FidelityFX frame generation's own pacing is set aside only then (nr_ffx_pacing.hpp; without the hold nothing evens its presents)
+std::atomic<double> held_at{0.0};
+bool holding() {
+    const double at = held_at.load(std::memory_order_relaxed);
+    return hold_on() && at > 0.0 && now_ms() - at < 1000.0;
+}
+void sleep_until(double t) {
+    for (;;) {
+        const double left = t - now_ms();
+        if (left <= 0.0) return;
+        if (left > 2.0) Sleep(DWORD(left - 1.5)); else if (left > 0.15) Sleep(0); else YieldProcessor();
+    }
+}
+double s_cur = 0.0;          // the current game frame's start (the limiter let the game's thread go)
+double T = 0.0;              // the limiter's period, ms (0: none yet)
+// a queue standing on the GPU: each of the last 16 frames' first GPU work waited behind the frame before (the least wait over
+// 1 ms) - the next frame starts later by an eighth of the least wait until it is gone (the period alone drains it by its 1.5 %
+// margin a frame: seconds after a switch that raised the cost). q_drain_at: when it was measured (older than 0.5 s: none)
+double q_drain = 0.0, q_drain_at = 0.0;
+double lim_ms = 0.0; uint64_t lim_n = 0;   // the limiter's waits (the status's window)
+std::atomic<int> api{0};     // 1: the game's frames end at a DXGI Present (D3D games), 2: at its own vkQueuePresentKHR
+std::atomic<uint64_t> frames_total{0};   // the game's frames ended, counted always (presents a game frame = takes / frames)
+std::atomic<DWORD> game_tid{0};   // the thread of the game's DXGI Present
+double first_ecl = 0.0;      // the game thread's first ExecuteCommandLists on its swap chain's queue since the frame began (under m)
+// the game's frame ends (its Present is called): its start goes to the queue the present takes it from
+void frame_end(int from) {
+    if (from == 2 && api.load() == 1) return;
+    ++frames_total;   // (always: presents still held are taken after both switches went off - a trace read them as 4 a frame)
+    if (!on()) return;
+    api = from;
+    if (from == 1) game_tid = GetCurrentThreadId();
+    std::lock_guard<std::mutex> g(m);
+    // (the limiter sets s_cur; with both switches off it returns at once - a start older than a second is from before: now)
+    if (const double t = now_ms(); s_cur == 0.0 || t - s_cur > 1000.0) s_cur = t;
+    starts.push_back(s_cur);
+    while (starts.size() > 8) starts.pop_front();
+}
+// the frame's first GPU work, Vulkan / D3D11 games: the first submit on the paced queue at or after the frame's start
+std::atomic<VkQueue> paced_q{VK_NULL_HANDLE};
+std::mutex sub_m;
+std::deque<double> sub_times;   // the paced queue's submits
+void submitted(VkQueue q) {
+    if (!q || q != paced_q.load(std::memory_order_relaxed)) return;
+    const double t = now_ms();
+    std::lock_guard<std::mutex> g(sub_m);
+    sub_times.push_back(t);
+    while (sub_times.size() > 1024) sub_times.pop_front();
+}
+double take_start() {   // (under m)
+    if (starts.empty()) return now_ms();
+    const double v = starts.front(); starts.pop_front();
+    taken.push_back(v);
+    while (taken.size() > 8) taken.pop_front();
+    return v;
+}
+// A D3D12 game's frame done on the GPU: our fence on its swap chain's queue after its Present
+// q / d: identities only (no reference); f is ours and holds its device, so d's address is not reused while f lives
+struct GameFence { ID3D12CommandQueue* q{}; ID3D12Device* d{}; ID3D12Fence* f{}; uint64_t v = 0; };
+GameFence gfence;   // (under m)
+struct GfWait { ID3D12Fence* f; uint64_t v; double s, a; double q = 0.0; };   // f: a reference of the wait's own
+// (q: the frame's first GPU work where seen - a D3D12 game's first ExecuteCommandLists - else its present returned: the
+// queue drain's wait behind the frame before, never read over)
+std::deque<GfWait> gf_waits;   // (under m)
+std::condition_variable gf_cv;
+std::atomic<double> gf_seen{0.0};   // the last game fence completion (ms)
+std::atomic<double> late_gf{0.0}, late_pacer{0.0};   // the longest start -> done of the recent frames: game fence / pacer (ms)
+std::atomic<int> t_calm{0};   // the limiter's period settled: updates in a row with its target within 3 %
+void game_fence_thread() {
+    std::deque<double> h, hq; nr::pe::frame_latency::Lateness hl; double prev = 0.0;
+    const HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (;;) {
+        GfWait w;
+        { std::unique_lock<std::mutex> g(m); gf_cv.wait(g, [] { return !gf_waits.empty(); }); w = gf_waits.front(); gf_waits.pop_front(); }
+        if (ev && w.f->GetCompletedValue() < w.v && SUCCEEDED(w.f->SetEventOnCompletion(w.v, ev))) WaitForSingleObject(ev, 2000);
+        const bool reached = w.f->GetCompletedValue() >= w.v;
+        w.f->Release();
+        if (!reached) continue;   // (not reached in 2 s: not a frame's cost)
+        const double c = now_ms();
+        const double b = c - std::max(prev, w.a);
+        hq.push_back(prev > 0.0 && w.q > 0.0 ? prev - w.q : -1.0); while (hq.size() > 16) hq.pop_front();   // (its wait behind the frame before)
+        prev = c;
+        // a stall (a network build, a hitch: > 100 ms and > 4 x the window's median) is not the GPU's frame cost; the heavy
+        // frames of the reuse cycle are
+        double med = 0.0;
+        if (h.size() >= 8) { std::vector<double> x(h.begin(), h.end()); std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end()); med = x[x.size() / 2]; }
+        if (b > 0.0 && !(b > 100.0 && (med <= 0.0 || b > 4.0 * med))) {
+            h.push_back(b); while (h.size() > 16) h.pop_front();
+            late_gf = hl.add(c - w.s);
+        }
+        gf_seen = c;
+        if (h.size() >= 16) {
+            double A = 0.0; for (double v : h) A += v; A /= double(h.size());
+            const double Tt = A * 1.015 + 0.03;
+            std::lock_guard<std::mutex> g(m);
+            T = T <= 0.0 || Tt > T ? Tt : T + std::max(-0.01 * T, Tt - T);   // (a rise at once: the frames never start faster than the GPU ends them)
+            t_calm = std::abs(Tt - T) <= 0.03 * T ? std::min(t_calm.load() + 1, 1 << 20) : 0;
+            double wmin = 1e300; for (double v : hq) wmin = std::min(wmin, v);
+            q_drain = hq.size() >= 16 && wmin > 1.0 ? wmin / 8.0 : 0.0; q_drain_at = now_ms();
+        }
+    }
+}
+void game_signal(IDXGISwapChain* sc) {   // (after the game's original Present; frame_end gave s_cur)
+    if (!limit_on()) return;
+    ID3D12CommandQueue* q = nullptr;
+    {
+        std::lock_guard<std::mutex> g(g_sc_lock);
+        const auto it = g_game_swapchains.find(sc);
+        if (it == g_game_swapchains.end()) return;
+        q = it->second; if (q) q->AddRef();
+    }
+    if (!q && FAILED(sc->GetDevice(IID_PPV_ARGS(&q)))) return;   // (a D3D12 swap chain's device: its queue)
+    static std::once_flag once;
+    std::call_once(once, [] { std::thread(game_fence_thread).detach(); });
+    ID3D12Device* d = nullptr;
+    if (FAILED(q->GetDevice(IID_PPV_ARGS(&d)))) { q->Release(); return; }
+    std::lock_guard<std::mutex> g(m);
+    if (gfence.q != q || gfence.d != d) {   // (a new queue or device - a remade device's queue may sit at the old address: a new fence)
+        if (gfence.f) gfence.f->Release();   // (waits still out hold their own reference)
+        gfence = GameFence{};
+        ID3D12Fence* f = nullptr;
+        if (SUCCEEDED(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&f)))) {
+            gfence.q = q; gfence.d = d; gfence.f = f;
+            log("[nr] Anti-Latency: the game's frames timed on its D3D12 queue %p", static_cast<void*>(q));
+        }
+    }
+    if (gfence.q == q && gfence.f && SUCCEEDED(q->Signal(gfence.f, ++gfence.v))) {
+        gfence.f->AddRef();
+        GfWait w{gfence.f, gfence.v, s_cur, first_ecl > 0.0 ? first_ecl : s_cur};
+        w.q = first_ecl > 0.0 ? first_ecl : now_ms();
+        gf_waits.push_back(w); gf_cv.notify_all();
+    }
+    d->Release();
+    q->Release();
+}
+// after every ExecuteCommandLists (on_execute): the game thread's first on its swap chain's queue since the frame began
+void executed(ID3D12CommandQueue* q) {
+    if (!limit_on() || GetCurrentThreadId() != game_tid.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> g(m);
+    if (first_ecl == 0.0 && q == gfence.q) first_ecl = now_ms();
+}
+// the game's frame latency object (nr_frame_latency.hpp): after the limiter, at every game Present
+nr::pe::frame_latency::State lat_state;
+void latency(IDXGISwapChain* sc) {
+    double Tv; { std::lock_guard<std::mutex> g(m); Tv = T; }
+    // (the lateness only while the period is settled: a transient's - NR starting, a switch - let the raise grow the queue)
+    const double late = t_calm.load() >= 16 ? std::max(late_gf.load(), late_pacer.load()) : 0.0;
+    nr::pe::frame_latency::at_present(lat_state, sc, limit_on(), hold_on(), late, Tv);
+}
+void latency_forget(const void* sc) { nr::pe::frame_latency::forget(lat_state, sc); }
+// after the game's Present: the next frame starts no sooner than T after this one's start
+void limiter(int from) {
+    if (!on() || (from == 2 && api.load() == 1)) return;
+    double target = 0.0, step = 0.0, at = 0.0;
+    { std::lock_guard<std::mutex> g(m); if (limit_on() && T > 0.0) { target = s_cur + T; step = q_drain; at = q_drain_at; } }
+    const double t0 = now_ms();
+    if (step > 0.0 && t0 - at < 500.0) target = std::max(target, t0) + step;
+    if (target > t0) sleep_until(target);
+    const double t1 = now_ms();
+    std::lock_guard<std::mutex> g(m);
+    lim_ms += t1 - t0; ++lim_n;
+    s_cur = t1;
+    first_ecl = 0.0;
+}
+}  // namespace pace
+
+// The chain's switches (Anti-Latency, even frame pacing) read again twice a second at the game's Present, when nothing else
+// holds the chain's lock (chain_now polls the file)
+void pace_chain_refresh() {
+    static std::atomic<ULONGLONG> last{0};
+    const ULONGLONG now = GetTickCount64();
+    if (now - last.load(std::memory_order_relaxed) < 500) return;
+    last = now;
+    std::unique_lock<std::mutex> g(g_lock, std::try_to_lock);
+    if (g.owns_lock()) chain_now();
+}
+void flush_xe_present(IDXGISwapChain*);
+std::atomic<bool> xe_proxies_seen{false};
 template <int K>
 struct ScDetours {
     template <class Fn>
@@ -2306,18 +4269,36 @@ struct ScDetours {
 
     static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain* sc, UINT sync, UINT flags) {
         nr::pe::watchdog::beat();
-        if (!(flags & DXGI_PRESENT_TEST)) game_present_before(sc);
+        const PresentDepth depth(__builtin_return_address(0), sc);
+        const bool game = !(flags & DXGI_PRESENT_TEST) && depth.game;
+        if (nr::asi::hudcap::xefg_any_pending() && xe_proxies_seen.load(std::memory_order_relaxed) && !(flags & DXGI_PRESENT_TEST)) flush_xe_present(sc);
+        if (game) {
+            note_game_present(sc, __builtin_return_address(0));
+            game_present_before(sc);
+        }
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
-        const nr::asi::hudcap::PresentCall call;   // frame generation's hand-overs now: OptiScaler's own
-        return original<Fn>(kDetourPresent)(sc, sync, flags);
+        const nr::asi::hudcap::PresentCall hand;   // frame generation's hand-overs now: OptiScaler's own
+        if (game) { pace_chain_refresh(); pace::frame_end(1); nr::pe::ffx_pacing::update(nr::frame_reuse::ran_lately() && pace::holding()); }
+        const HRESULT hr = original<Fn>(kDetourPresent)(sc, sync, flags);
+        if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
+        return hr;
     }
     static HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                               const DXGI_PRESENT_PARAMETERS* params) {
         nr::pe::watchdog::beat();
-        if (!(flags & DXGI_PRESENT_TEST)) game_present_before(sc);
+        const PresentDepth depth(__builtin_return_address(0), sc);
+        const bool game = !(flags & DXGI_PRESENT_TEST) && depth.game;
+        if (nr::asi::hudcap::xefg_any_pending() && xe_proxies_seen.load(std::memory_order_relaxed) && !(flags & DXGI_PRESENT_TEST)) flush_xe_present(sc);
+        if (game) {
+            note_game_present(sc, __builtin_return_address(0));
+            game_present_before(sc);
+        }
         using Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
-        const nr::asi::hudcap::PresentCall call;   // frame generation's hand-overs now: OptiScaler's own
-        return original<Fn>(kDetourPresent1)(sc, sync, flags, params);
+        const nr::asi::hudcap::PresentCall hand;   // frame generation's hand-overs now: OptiScaler's own
+        if (game) { pace_chain_refresh(); pace::frame_end(1); nr::pe::ffx_pacing::update(nr::frame_reuse::ran_lately() && pace::holding()); }
+        const HRESULT hr = original<Fn>(kDetourPresent1)(sc, sync, flags, params);
+        if (game) { pace::game_signal(sc); pace::limiter(1); pace::latency(sc); }
+        return hr;
     }
     static HRESULT STDMETHODCALLTYPE create(IDXGIFactory* f, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
                                             IDXGISwapChain** out) {
@@ -2325,7 +4306,8 @@ struct ScDetours {
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreate)(f, device, desc, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out && !t_creating) adopt_swapchain(device, *out);
+        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
+        if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_hwnd(IDXGIFactory2* f, IUnknown* device, HWND hwnd,
@@ -2336,7 +4318,8 @@ struct ScDetours {
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateHwnd)(f, device, hwnd, desc, fs, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out && !t_creating) adopt_swapchain(device, *out);
+        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
+        if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_core(IDXGIFactory2* f, IUnknown* device, IUnknown* window,
@@ -2347,7 +4330,8 @@ struct ScDetours {
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateCore)(f, device, window, desc, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out && !t_creating) adopt_swapchain(device, *out);
+        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
+        if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
     static HRESULT STDMETHODCALLTYPE create_comp(IDXGIFactory2* f, IUnknown* device, const DXGI_SWAP_CHAIN_DESC1* desc,
@@ -2357,7 +4341,8 @@ struct ScDetours {
         ++t_creating;
         const HRESULT hr = original<Fn>(kDetourCreateComp)(f, device, desc, output, out);
         --t_creating;
-        if (SUCCEEDED(hr) && out && !t_creating) adopt_swapchain(device, *out);
+        if (SUCCEEDED(hr) && out) { note_queue(device, *out); pace::latency_forget(*out); }
+        if (SUCCEEDED(hr) && out && !t_creating) { note_created(*out); adopt_swapchain(device, *out); }
         return hr;
     }
     static void* of(DetourKind kind) {
@@ -2388,35 +4373,112 @@ void* detour_of(DetourKind kind, int k) {
 }
 static_assert(kDetoursPerKind == 8, "detour_of lists eight instances");
 
-// The function in `object`'s vtable `slot`, hooked with the next free detour of `kind` (once per function). False when
-// it runs unhooked.
+// What `object`'s vtable `slot` calls: the slot's function, or - when hook_slot pointed the slot at one of the detours
+// above - that detour's original (the class's own function).
+void* slot_function(void* object, int slot) {
+    void* const fn = (*reinterpret_cast<void***>(object))[slot];
+    for (int kind = 0; kind < kDetourKinds; ++kind)
+        for (int k = 0; k < kDetoursPerKind; ++k)
+            if (fn == detour_of(DetourKind(kind), k) && g_detour_original[kind][k]) return g_detour_original[kind][k];
+    return fn;
+}
+
+// The module of `fn` (`name`: its file name in lower case): true for the system's DXGI / Direct3D (or DXVK's /
+// vkd3d-proton's in their place) and for code in no module; never OptiScaler, also when it is installed as dxgi.dll.
+bool system_function(void* fn, HMODULE* owner, std::wstring* name) {
+    *owner = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCWSTR>(fn), owner);
+    wchar_t path[MAX_PATH] = {};
+    if (*owner) GetModuleFileNameW(*owner, path, MAX_PATH);
+    *name = path;
+    if (const size_t cut = name->find_last_of(L"\\/"); cut != std::wstring::npos) *name = name->substr(cut + 1);
+    for (wchar_t& c : *name) c = wchar_t(std::towlower(c));
+    if (*owner == g_opti) return false;
+    return !*owner || *name == L"dxgi.dll" || *name == L"d3d11.dll" || *name == L"d3d12.dll" || *name == L"d3d12core.dll" ||
+           *name == L"d3d10core.dll" || *name == L"d3d10_1.dll" || *name == L"d3d10.dll" || name->rfind(L"dxvk", 0) == 0 ||
+           name->rfind(L"vkd3d", 0) == 0;
+}
+
+// One vtable entry pointed at `value`. A class's table is read-only data: made writable for the store, then put back.
+bool write_slot(void** entry, void* value) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(entry, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return false;
+    const DWORD prot = mbi.Protect & 0xff;
+    const bool writable = prot == PAGE_READWRITE || prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READWRITE ||
+                          prot == PAGE_EXECUTE_WRITECOPY;
+    const bool exec = prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ;
+    DWORD was = 0;
+    if (!writable && !VirtualProtect(entry, sizeof(void*), exec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &was))
+        return false;
+    InterlockedExchangePointer(entry, value);
+    if (!writable) VirtualProtect(entry, sizeof(void*), was, &was);
+    return true;
+}
+
+// `object`'s vtable `slot` hooked with the next free detour of `kind` (each function once). False when it runs
+// unhooked. The system's functions are patched in place by MinHook, so every call of one reaches its detour. Any other
+// module's (the game's executable, a frame generator, OptiScaler, another wrapper) only through the slot: its code may be
+// one body shared with unrelated functions (MSVC's /OPT:ICF folds identical ones), and patched in place every caller of
+// that body ran the detour with its arguments taken as the method's - in Black Myth Wukong an audio thread's call through
+// a body its FSR 3 proxy's Present1 shared, its pointers cut to the UINTs of Present1 (0xC0000005).
 bool hook_slot(void* object, int slot, DetourKind kind) {
-    void* fn = (*reinterpret_cast<void***>(object))[slot];
+    void** const entry = *reinterpret_cast<void***>(object) + slot;
     std::lock_guard<std::mutex> guard(g_sc_lock);
-    if (const auto it = g_hooked_functions.find(fn); it != g_hooked_functions.end()) return it->second != -1;
+    void* const fn = *entry;
+    std::unordered_map<void*, int>& hooked = g_hooked_functions[kind];   // (a body folded into two kinds: one detour each)
+    for (int k = 0; k < g_detours_used[kind]; ++k)
+        if (fn == detour_of(kind, k)) return true;   // the slot leads to our detour already (another object of the class)
+    HMODULE owner = nullptr;
+    std::wstring name;
+    const bool in_place = system_function(fn, &owner, &name);
+    if (const auto it = hooked.find(fn); it != hooked.end()) {
+        if (in_place || it->second < 0) return it->second != -1;
+        // the same function in another table (another class's, or an object's own copy): this slot to its detour too
+        if (write_slot(entry, detour_of(kind, it->second))) return true;
+        log("[nr] Present layers: a DXGI function could not be hooked (slot %d, its vtable not writable); they run under "
+            "OptiScaler's Present", slot);
+        return false;
+    }
     if (kind == kDetourPresent || kind == kDetourPresent1) {
-        // A Present outside OptiScaler (no wrapper of its between the game and the system's DXGI) is NR Control's to
-        // hook (nr_pe_menu.cpp, from its own thread: hooking it here too would race it); its hook calls on_present /
-        // on_present11, the same place.
-        HMODULE owner = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           static_cast<LPCWSTR>(fn), &owner);
-        if (owner != g_opti) {
-            g_hooked_functions[fn] = -2;
+        // The system's DXGI's Present (no wrapper between the game and it) is NR Control's to hook (nr_pe_menu.cpp, from
+        // its own thread: hooking it here too would race it); its hook calls on_present / on_present11, the same place.
+        // Any other module's is hooked here: OptiScaler's wrapper, or the swap chain of a frame generator the game was
+        // handed - with OptiScaler's FSR frame generation on, amd_fidelityfx_framegeneration_dx12.dll's, whose Present
+        // takes the game's frames and presents them and the generated ones from a thread of its own. Left to the
+        // system's Present, the layers ran there on every present, generated ones too, at twice the cost.
+        if (in_place) {
+            hooked[fn] = -2;
             return true;
         }
+        if (owner != g_opti)
+            log("[nr] Present layers: the game's swap chain is %s's (frame generation's, or another wrapper's): its "
+                "Present (slot %d) hooked", nr::u8::narrow(name).c_str(), slot);
     }
     if (g_detours_used[kind] >= kDetoursPerKind) {
-        g_hooked_functions[fn] = -1;
+        hooked[fn] = -1;
         log("[nr] Present layers: more than %d DXGI functions of one kind (slot %d); this one runs unhooked",
             kDetoursPerKind, slot);
         return false;
     }
     const int k = g_detours_used[kind];
+    if (!in_place) {
+        g_detour_original[kind][k] = fn;   // before the slot leads to the detour
+        if (!write_slot(entry, detour_of(kind, k))) {
+            g_detour_original[kind][k] = nullptr;
+            hooked[fn] = -1;
+            log("[nr] Present layers: a DXGI function could not be hooked (slot %d, its vtable not writable); they run "
+                "under OptiScaler's Present", slot);
+            return false;
+        }
+        ++g_detours_used[kind];
+        hooked[fn] = k;
+        return true;
+    }
     const MH_STATUS created = MH_CreateHook(fn, detour_of(kind, k), &g_detour_original[kind][k]);
-    g_hooked_functions[fn] = -1;
+    hooked[fn] = -1;
     if (created == MH_ERROR_ALREADY_CREATED) {   // the system's Present, hooked by NR Control: the same place
-        g_hooked_functions[fn] = -2;
+        hooked[fn] = -2;
         return true;
     }
     if (created != MH_OK) {
@@ -2431,7 +4493,7 @@ bool hook_slot(void* object, int slot, DetourKind kind) {
             slot, MH_StatusToString(e));
         return false;
     }
-    g_hooked_functions[fn] = k;
+    hooked[fn] = k;
     return true;
 }
 
@@ -2443,6 +4505,7 @@ void menu_once(ID3D12Device* device) {
     std::call_once(menu, [device] {
         nr::pe::menu::watch_queues(device);
         nr::pe::menu::on_d3d12_present(&on_present);
+        nr::pe::menu::on_d3d12_shown(&on_shown);
         nr::pe::menu::on_execute(&on_execute);
         nr::pe::menu::install();
     });
@@ -2460,7 +4523,9 @@ void menu_once11() {
 }
 void on_present11(IDXGISwapChain* sc, ID3D11Device* device) {
     nr::pe::watchdog::beat();
+    nr::pe::stats::shown_present();
     frame_generation_line();
+    note_frame_generation();
     if (GetTickCount64() - g_d11_top_ms.load() < 1000) return;   // served at the game's own call
     {   // a swap chain of the game's (adopt_swapchain), not one OptiScaler or an overlay made; while none was seen
         // being made (a creation path not hooked), every one
@@ -2470,29 +4535,85 @@ void on_present11(IDXGISwapChain* sc, ID3D11Device* device) {
     if (d11_present_due()) d11_present_layers(sc, device);
 }
 
+// The game's D3D12 swap chain `chain` presenting on `queue`: in the table (the queue held, or null when
+// `allow_self_queue` and the swap chain answers that very queue at the Present - no reference held then) with its
+// other names (GameSwapMeta).
+void remember_d3d12_swapchain(IDXGISwapChain* chain, ID3D12CommandQueue* queue, bool allow_self_queue) {
+    if (!chain || !queue) return;
+    bool self_queue = false;
+    if (allow_self_queue) {
+        ID3D12CommandQueue* own = swapchain_get_device_checked<ID3D12CommandQueue>(chain);
+        self_queue = own && same_com_object(own, queue);
+        if (own) own->Release();
+    }
+    IUnknown* ident = nullptr;
+    if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&ident))) && ident) ident->Release();
+    IDXGISwapChain* const base = unwrap_d3d12_object(chain);
+    ID3D12CommandQueue* drop_q = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        forget11(chain);
+        ID3D12CommandQueue*& slot = g_game_swapchains[chain];
+        drop_q = slot;
+        if (!self_queue) queue->AddRef();
+        slot = self_queue ? nullptr : queue;
+        erase_game_swap_meta_locked(chain);
+        if (g_game_swap_meta.size() >= 16) g_game_swap_meta.erase(g_game_swap_meta.begin());
+        g_game_swap_meta.push_back(GameSwapMeta{chain, base, ident});
+    }
+    if (drop_q) drop_q->Release();
+}
+
 void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
     ID3D12CommandQueue* queue = nullptr;
     if (!device || !sc) return;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) {   // a D3D11 (D3D10) game's: its menu now
         ID3D11Device* d11 = nullptr;
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&d11))) || !d11) { nr::pe::menu::install(); return; }
+        // not held when the swap chain answers this very device at the Present (a wrapper's swap chain may not: the
+        // game's device is held then, as before)
+        ID3D11Device* own11 = swapchain_get_device_checked<ID3D11Device>(sc);
+        const bool self11 = own11 && same_com_object(own11, d11);
+        if (own11) own11->Release();
         menu_once11();
+        ID3D12CommandQueue* drop_q = nullptr;
+        ID3D11Device* drop11 = nullptr;
         {
             std::lock_guard<std::mutex> guard(g_sc_lock);
+            if (const auto it = g_game_swapchains.find(sc); it != g_game_swapchains.end()) {
+                drop_q = it->second;
+                g_game_swapchains.erase(it);
+                erase_game_swap_meta_locked(sc);
+            }
             ID3D11Device*& slot = g_game_swapchains11[sc];
-            if (slot) slot->Release();
-            slot = d11;
+            drop11 = slot;
+            slot = self11 ? nullptr : d11;
         }
+        if (drop_q) drop_q->Release();
+        if (drop11) drop11->Release();
         bool hooked = hook_slot(sc, 8, kDetourPresent);
         IDXGISwapChain1* sc1 = nullptr;
         if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+            if (static_cast<IDXGISwapChain*>(sc1) != sc) {   // (Present1 is called on that object: the game's too)
+                ID3D11Device* drop1 = nullptr;
+                {
+                    std::lock_guard<std::mutex> guard(g_sc_lock);
+                    ID3D11Device*& slot1 = g_game_swapchains11[sc1];
+                    drop1 = slot1;
+                    slot1 = self11 ? nullptr : d11;
+                    if (slot1) slot1->AddRef();
+                }
+                if (drop1) drop1->Release();
+            }
             hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
             sc1->Release();
         }
+        if (self11) d11->Release();
         log("[nr] Present layers: the game's D3D11 swap chain %p found%s", static_cast<void*>(sc),
             hooked ? "; they run at its Present, before OptiScaler's" : ", but its Present is not hooked (above)");
         return;
     }
+    struct QueuePin { ID3D12CommandQueue* q; ~QueuePin() { if (q) q->Release(); } } qpin{queue};
     {
         ID3D12Device* d = nullptr;
         if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&d))) && d) {
@@ -2503,21 +4624,37 @@ void adopt_swapchain(IUnknown* device, IDXGISwapChain* sc) {
             d->Release();
         }
     }
-    {
-        std::lock_guard<std::mutex> guard(g_sc_lock);
-        ID3D12CommandQueue*& slot = g_game_swapchains[sc];
-        if (slot) slot->Release();
-        slot = queue;
+    void* const queue_ptr = static_cast<void*>(queue);
+    // not held when the swap chain answers this very queue at the Present (a frame generator's swap chain may answer
+    // a queue of its own: the game's is held then, as before)
+    remember_d3d12_swapchain(sc, queue, true);
+    {   // whose Present this is: a frame generator's (fg_library_name) or not; the game's newest chain decides
+        void* fn = slot_function(sc, 8);   // (the class's own: the slot may lead to our detour)
+        HMODULE owner = nullptr;
+        wchar_t path[MAX_PATH] = {};
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCWSTR>(fn), &owner) && owner)
+            GetModuleFileNameW(owner, path, MAX_PATH);
+        std::wstring name = path;
+        if (const size_t cut = name.find_last_of(L"\\/"); cut != std::wstring::npos) name = name.substr(cut + 1);
+        const bool fg = owner && owner != g_opti && fg_library_name(name);
+        if (fg != g_fg_proxy_held.exchange(fg))
+            log("[nr] Present layers: the game's swap chain %p %s", static_cast<void*>(sc),
+                fg ? "is frame generation's own: the layers run at its Present only, not at the presents of the swap chain "
+                     "under it"
+                   : "is not frame generation's: the layers may also run at the system's Present again");
     }
     bool hooked = hook_slot(sc, 8, kDetourPresent);
     IDXGISwapChain1* sc1 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+        if (static_cast<IDXGISwapChain*>(sc1) != sc)   // (Present1 is called on that object: the game's too)
+            remember_d3d12_swapchain(sc1, queue, true);
         hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
         sc1->Release();
     }
     if (hooked)
-        log("[nr] Present layers: the game's swap chain %p (presenting on queue %p) found; they run at its Present, "
-            "before OptiScaler's", static_cast<void*>(sc), static_cast<void*>(queue));
+        log("[nr] Present layers: Present hooks installed for the game's swap chain %p (queue %p)",
+            static_cast<void*>(sc), queue_ptr);
     else
         log("[nr] Present layers: the game's swap chain %p found, but its Present is not hooked (above)",
             static_cast<void*>(sc));
@@ -2578,10 +4715,529 @@ void hook_game_dxgi() {
     log("[nr] Present layers: %d of 3 DXGI factory entry points hooked in the game's dxgi.dll", hooked);
 }
 
+// ---- a game's own frame generation: the swap chain the game presents to is the frame-generation library's proxy ----
+// XeSS frame generation (libxess_fg, Intel's xefg_swapchain_d3d12.h) hands the proxy out through
+// xefgSwapChainD3D12GetSwapChainPtr, FSR frame generation through ffxCreateContext with a frame-generation swap chain
+// description (AMD's ffx_api_framegeneration_dx12.h); the proxy presents the game's frame and the generated ones from a
+// thread of its own to the swap chain under it, which the factory hooks above adopted. The proxy is adopted with the
+// queue the game gave the library, so the layers run at the game's Present to it: once a game frame, before frame
+// generation. Only the game's own calls: OptiScaler calls the same libraries for its own frame generation, whose swap
+// chain is OptiScaler's (adopted at its creation).
+// The proxy is kept by pointer only, never called here (the game holds it; present_layers works on it inside the game's
+// own Present call), and let go of when the library's context is destroyed.
+std::unordered_map<void*, ID3D12CommandQueue*> g_fg_queue;   // library context -> the game's queue (AddRef; g_sc_lock)
+std::unordered_map<void*, IDXGISwapChain*> g_fg_proxy;       // library context -> its proxy, adopted (g_sc_lock)
+std::unordered_map<void*, int> g_fg_proxy_kind;              // library context -> 1 XeSS frame generation, 2 another
+void fg_kinds_update() {   // (g_sc_lock held)
+    int k = 0;
+    for (const auto& [ctx, kind] : g_fg_proxy_kind) if (g_fg_proxy.count(ctx)) k |= kind;
+    g_fg_kinds = k;
+}
+
+bool game_fg_call(void* caller) {
+    return caller && !in_range(g_opti_range, caller) && !in_range(g_self_range, caller) && !in_fg_library(caller);
+}
+void fg_note_queue(void* context, ID3D12CommandQueue* queue) {
+    if (!context || !queue) return;
+    queue->AddRef();
+    std::lock_guard<std::mutex> guard(g_sc_lock);
+    ID3D12CommandQueue*& slot = g_fg_queue[context];
+    if (slot) slot->Release();
+    slot = queue;
+}
+void fg_forget(void* context) {
+    std::lock_guard<std::mutex> guard(g_sc_lock);
+    if (const auto it = g_fg_proxy.find(context); it != g_fg_proxy.end()) {
+        if (const auto sc = g_game_swapchains.find(it->second); sc != g_game_swapchains.end()) {
+            if (sc->second) sc->second->Release();
+            g_game_swapchains.erase(sc);
+            erase_game_swap_meta_locked(it->second);
+        }
+        g_fg_proxy.erase(it);
+    }
+    g_fg_proxy_kind.erase(context);
+    fg_kinds_update();
+    g_fg_proxy_active = !g_fg_proxy.empty();
+    if (const auto it = g_fg_queue.find(context); it != g_fg_queue.end()) {
+        if (it->second) it->second->Release();
+        g_fg_queue.erase(it);
+    }
+}
+bool adopt_fg_proxy(void* context, IUnknown* proxy, ID3D12CommandQueue* queue, const char* who) {
+    if (!context || !proxy) return false;
+    IDXGISwapChain* sc = nullptr;
+    if (FAILED(proxy->QueryInterface(IID_PPV_ARGS(&sc))) || !sc) return false;
+    sc->Release();   // the game holds it
+    bool fresh = false, new_proxy = false;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        if (!queue)
+            if (const auto it = g_fg_queue.find(context); it != g_fg_queue.end()) queue = it->second;
+        if (!queue) {
+            static int told = 0;
+            if (told++ < 4) log("[nr] Present layers: %s's swap chain %p came without the game's queue: not followed", who,
+                                static_cast<void*>(sc));
+            return false;
+        }
+        IDXGISwapChain*& was = g_fg_proxy[context];
+        new_proxy = was != sc;
+        if (was && was != sc)
+            if (const auto it = g_game_swapchains.find(was); it != g_game_swapchains.end()) {
+                if (it->second) it->second->Release();
+                g_game_swapchains.erase(it);
+                erase_game_swap_meta_locked(was);
+            }
+        was = sc;
+        g_fg_proxy_kind[context] = std::strcmp(who, "XeSS frame generation") == 0 ? 1 : std::strcmp(who, "FSR 3 frame generation") == 0 ? 4 : 2;
+        fg_kinds_update();
+        forget11(sc);
+        ID3D12CommandQueue*& slot = g_game_swapchains[sc];
+        fresh = slot != queue;
+        queue->AddRef();
+        if (slot) slot->Release();
+        slot = queue;
+    }
+    if (new_proxy) pace::latency_forget(sc);   // (a new proxy, maybe at an old one's address)
+    if (!fresh) return true;
+    ID3D12Device* d = nullptr;
+    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&d))) && d) {
+        menu_once(d);
+        d->Release();
+    }
+    bool hooked = hook_slot(sc, 8, kDetourPresent);
+    IDXGISwapChain1* sc1 = nullptr;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+        hooked = hook_slot(sc1, 22, kDetourPresent1) && hooked;
+        sc1->Release();
+    }
+    log("[nr] Present layers: the game's own frame generation (%s) presents through swap chain %p (queue %p)%s", who,
+        static_cast<void*>(sc), static_cast<void*>(queue),
+        hooked ? "; the layers run at its Present, once a game frame, before frame generation"
+               : ", but its Present is not hooked (above): not followed");
+    if (!hooked) {   // left as before: the swap chain under it serves the layers
+        ID3D12CommandQueue* drop = nullptr;
+        {
+            std::lock_guard<std::mutex> guard(g_sc_lock);
+            if (const auto it = g_game_swapchains.find(sc); it != g_game_swapchains.end()) {
+                drop = it->second;
+                g_game_swapchains.erase(it);
+                erase_game_swap_meta_locked(sc);
+            }
+            g_fg_proxy.erase(context);
+            g_fg_proxy_kind.erase(context);
+            fg_kinds_update();
+            g_fg_proxy_active = !g_fg_proxy.empty();
+        }
+        if (drop) drop->Release();
+        return false;
+    }
+    g_fg_proxy_active = true;
+    return true;
+}
+
+using PFN_XefgInit = int32_t (*)(void*, ID3D12CommandQueue*, const void*);
+using PFN_XefgInitDesc = int32_t (*)(void*, HWND, const void*, const void*, ID3D12CommandQueue*, void*, const void*);
+using PFN_XefgGetPtr = int32_t (*)(void*, REFIID, void**);
+using PFN_XefgDestroy = int32_t (*)(void*);
+using PFN_FfxCreate = uint32_t (*)(void**, struct FfxHeader*, const void*);
+using PFN_FfxDestroy = uint32_t (*)(void**, const void*);
+// FSR 3.0 / 3.1.0 outside the FidelityFX API (ffx_frameinterpolation_dx12.h, AMD, MIT): FfxSwapchain& = IDXGISwapChain4*&,
+// FfxErrorCode 0 = FFX_OK
+using PFN_Fsr3Replace = int32_t (*)(ID3D12CommandQueue*, IDXGISwapChain4**);
+using PFN_Fsr3Create = int32_t (*)(DXGI_SWAP_CHAIN_DESC*, ID3D12CommandQueue*, IDXGIFactory*, IDXGISwapChain4**);
+using PFN_Fsr3CreateHwnd = int32_t (*)(HWND, DXGI_SWAP_CHAIN_DESC1*, DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, ID3D12CommandQueue*,
+                                       IDXGIFactory*, IDXGISwapChain4**);
+// Every loaded copy of these libraries gets detours of its own (a slot): a game that loads one by name after OptiScaler
+// loaded its copy from its own folder is handed OptiScaler's (the loader matches loaded modules by name), so the copy
+// does not tell the game's calls from OptiScaler's - the caller does (game_fg_call).
+constexpr int kFgSlots = 8;
+struct FgSlot {
+    PFN_XefgInit xefg_init; PFN_XefgInitDesc xefg_init_desc; PFN_XefgGetPtr xefg_get_ptr; PFN_XefgDestroy xefg_destroy;
+    PFN_FfxCreate ffx_create; PFN_FfxDestroy ffx_destroy;
+    PFN_FfxCreate ffx_create_own; PFN_FfxDestroy ffx_destroy_own;   // OptiScaler's own calls past its hook of the exports
+    void* ffx_configure_own;   // its way past its hook of ffxConfigure (null: not hooked that way)
+    HMODULE module;   // the library (its ffxConfigure: nr_ffx_pacing.hpp)
+    PFN_Fsr3Replace fsr3_replace; PFN_Fsr3Create fsr3_create; PFN_Fsr3CreateHwnd fsr3_create_hwnd;
+};
+FgSlot g_fg_slot[kFgSlots];
+// The swap chains made through the factory while a followed creation call of the game's runs (t_fg_inners): the real
+// ones under frame generation's proxy. A call inside a followed one (FSR 3.0's Replace making its swap chain through
+// Create, a loader calling the frame-generation DLL) adds to the outer's list.
+struct Fsr3Call {
+    std::vector<IDXGISwapChain*> own;
+    const bool nested = t_fg_inners != nullptr;
+    std::vector<IDXGISwapChain*>& inners = nested ? *t_fg_inners : own;
+    Fsr3Call() { t_fg_inners = &inners; }
+    ~Fsr3Call() { if (!nested) t_fg_inners = nullptr; }
+};
+// Frame generation's inner swap chains (not its proxy): their Presents never run the layers, NR Control's fallback
+// included.
+void fg_inners_add(const std::vector<IDXGISwapChain*>& inners, const void* proxy) {
+    std::lock_guard<std::mutex> guard(g_sc_lock);
+    for (IDXGISwapChain* sc : inners)
+        if (sc && static_cast<const void*>(sc) != proxy) g_fg_inner.insert(sc);
+    g_fg_inner_any = !g_fg_inner.empty();
+}
+// Observe the provider's own proxy separately from the game's top-level
+// chain. An until-Present tag received inside the game's Present can still
+// be copied on this proxy's queue before the library starts its Present.
+struct XeProxy { ID3D12CommandQueue* queue=nullptr; IDXGISwapChain* sc=nullptr; IDXGISwapChain1* sc1=nullptr; };
+std::unordered_map<void*,XeProxy> xe_proxies;
+void xe_queue(void* context,ID3D12CommandQueue* queue) {
+    if(!context || !queue)return;
+    std::lock_guard<std::mutex> guard(g_sc_lock);
+    auto& p=xe_proxies[context];
+    if(p.queue==queue)return;
+    queue->AddRef();if(p.queue)p.queue->Release();p.queue=queue;
+}
+void xe_proxy(void* context,IUnknown* object) {
+    IDXGISwapChain* sc=nullptr;
+    if(!object || FAILED(object->QueryInterface(IID_PPV_ARGS(&sc))))return;
+    IDXGISwapChain1* sc1=nullptr;sc->QueryInterface(IID_PPV_ARGS(&sc1));
+    bool hooked=hook_slot(sc,8,kDetourPresent);
+    if(sc1)hooked=hook_slot(sc1,22,kDetourPresent1) && hooked;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        auto it=xe_proxies.find(context);
+        hooked=hooked && it!=xe_proxies.end() && it->second.queue;
+        if(hooked){it->second.sc=sc;it->second.sc1=sc1;xe_proxies_seen.store(true,std::memory_order_relaxed);}
+    }
+    nr::asi::hudcap::xefg_proxy_observed(context,hooked);
+    if(sc1)sc1->Release();sc->Release();
+}
+template <int S>
+int32_t hk_xefg_init(void* context, ID3D12CommandQueue* queue, const void* params) {
+    xe_queue(context,queue);
+    if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].xefg_init(context, queue, params);
+    fg_note_queue(context, queue);
+    // xefg_swapchain_d3d12_init_params_t starts with pApplicationSwapChain: the game's swap chain goes under the proxy
+    IDXGISwapChain* app = params ? *static_cast<IDXGISwapChain* const*>(params) : nullptr;
+    const int32_t rc = g_fg_slot[S].xefg_init(context, queue, params);
+    if (rc == 0 && app) fg_inners_add({app}, nullptr);
+    return rc;
+}
+template <int S>
+int32_t hk_xefg_init_desc(void* context, HWND hwnd, const void* desc, const void* fs, ID3D12CommandQueue* queue, void* factory,
+                          const void* params) {
+    xe_queue(context,queue);
+    if (!game_fg_call(__builtin_return_address(0)))
+        return g_fg_slot[S].xefg_init_desc(context, hwnd, desc, fs, queue, factory, params);
+    fg_note_queue(context, queue);
+    Fsr3Call call;
+    const int32_t rc = g_fg_slot[S].xefg_init_desc(context, hwnd, desc, fs, queue, factory, params);
+    if (rc == 0 && !call.nested) fg_inners_add(call.inners, nullptr);
+    return rc;
+}
+template <int S>
+int32_t hk_xefg_get_ptr(void* context, REFIID riid, void** out) {
+    const int32_t rc = g_fg_slot[S].xefg_get_ptr(context, riid, out);
+    if(rc==0 && out && *out) {
+        xe_proxy(context,static_cast<IUnknown*>(*out));
+        if(game_fg_call(__builtin_return_address(0))) adopt_fg_proxy(context,static_cast<IUnknown*>(*out),nullptr,"XeSS frame generation");
+    }
+    return rc;
+}
+template <int S>
+int32_t hk_xefg_destroy(void* context) {
+    if (game_fg_call(__builtin_return_address(0))) fg_forget(context);
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        auto it=xe_proxies.find(context);
+        if(it!=xe_proxies.end()){if(it->second.queue)it->second.queue->Release();xe_proxies.erase(it);}
+        xe_proxies_seen.store(!xe_proxies.empty(),std::memory_order_relaxed);
+    }
+    nr::asi::hudcap::xefg_delay_forget(context);   // (anyone's: OptiScaler's own frame generation's inputs are followed too)
+    return g_fg_slot[S].xefg_destroy(context);
+}
+
+struct FfxHeader { uint64_t type; FfxHeader* next; };
+struct FfxSwapChainWrap { FfxHeader header; IDXGISwapChain4** swapchain; ID3D12CommandQueue* queue; };
+struct FfxSwapChainNew { FfxHeader header; IDXGISwapChain4** swapchain; void* desc; void* factory; ID3D12CommandQueue* queue; };
+struct FfxSwapChainHwnd { FfxHeader header; IDXGISwapChain4** swapchain; HWND hwnd; void* desc; void* fs; void* factory;
+                          ID3D12CommandQueue* queue; };
+// A frame generation swap chain context made (anyone's: OptiScaler's own FSR frame generation too) - its frame pacing while
+// frame reuse runs (nr_ffx_pacing.hpp)
+bool ffx_swapchain_desc(const FfxHeader* desc) {
+    for (const FfxHeader* h = desc; h; h = h->next) if (nr::pe::ffx_pacing::swapchain_desc(h->type)) return true;
+    return false;
+}
+template <int S>
+void ffx_pacing_note(void** context, FfxHeader* desc, bool own = false) {
+    if (!context || !*context || !g_fg_slot[S].module) return;
+    for (FfxHeader* h = desc; h; h = h->next)
+        if (nr::pe::ffx_pacing::swapchain_desc(h->type)) {
+            void* const configure = own && g_fg_slot[S].ffx_configure_own ? g_fg_slot[S].ffx_configure_own
+                                  : reinterpret_cast<void*>(GetProcAddress(g_fg_slot[S].module, "ffxConfigure"));
+            nr::pe::ffx_pacing::note_swapchain(*context, reinterpret_cast<nr::pe::ffx_pacing::Configure>(configure));
+            return;
+        }
+}
+template <int S>
+uint32_t hk_ffx_create(void** context, FfxHeader* desc, const void* alloc) {
+    if (ffx_swapchain_desc(desc)) nr::asi::hudcap::fg_hook_libraries_now();
+    if (!game_fg_call(__builtin_return_address(0))) {
+        const uint32_t rc = g_fg_slot[S].ffx_create(context, desc, alloc);
+        if (rc == 0) ffx_pacing_note<S>(context, desc);
+        return rc;
+    }
+    IDXGISwapChain* wrapped = nullptr;   // WRAP: the game's swap chain goes under the proxy
+    for (FfxHeader* h = desc; h; h = h->next)
+        if (h->type == 0x30001u && reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain)
+            wrapped = *reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain;
+    Fsr3Call call;
+    const uint32_t rc = g_fg_slot[S].ffx_create(context, desc, alloc);
+    if (rc != 0 || !context || !*context) return rc;
+    ffx_pacing_note<S>(context, desc);
+    for (FfxHeader* h = desc; h; h = h->next) {
+        IDXGISwapChain4** out = nullptr;
+        ID3D12CommandQueue* queue = nullptr;
+        if (h->type == 0x30001u) {   // FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WRAP_DX12
+            out = reinterpret_cast<FfxSwapChainWrap*>(h)->swapchain;
+            queue = reinterpret_cast<FfxSwapChainWrap*>(h)->queue;
+        } else if (h->type == 0x30005u) {   // ..._NEW_DX12
+            out = reinterpret_cast<FfxSwapChainNew*>(h)->swapchain;
+            queue = reinterpret_cast<FfxSwapChainNew*>(h)->queue;
+        } else if (h->type == 0x30006u) {   // ..._FOR_HWND_DX12
+            out = reinterpret_cast<FfxSwapChainHwnd*>(h)->swapchain;
+            queue = reinterpret_cast<FfxSwapChainHwnd*>(h)->queue;
+        } else {
+            continue;
+        }
+        if (out && *out && queue && adopt_fg_proxy(*context, *out, queue, "FSR frame generation") && !call.nested) {
+            if (wrapped) call.inners.push_back(wrapped);
+            fg_inners_add(call.inners, *out);
+        }
+        break;
+    }
+    return rc;
+}
+template <int S>
+uint32_t hk_ffx_destroy(void** context, const void* alloc) {
+    if (context && *context) {
+        if (game_fg_call(__builtin_return_address(0))) fg_forget(*context);
+        nr::pe::ffx_pacing::forget(*context);   // (anyone's, before the library's: no call of ours on it after)
+        nr::asi::hudcap::ffx_delay_forget(*context);   // (anyone's: OptiScaler's own frame generation's inputs are followed too)
+    }
+    return g_fg_slot[S].ffx_destroy(context, alloc);
+}
+// OptiScaler's own calls past its hook of the exports (its frame generation's swap chain and contexts)
+template <int S>
+uint32_t hk_ffx_create_own(void** context, FfxHeader* desc, const void* alloc) {
+    if (ffx_swapchain_desc(desc)) nr::asi::hudcap::fg_hook_libraries_now();
+    const uint32_t rc = g_fg_slot[S].ffx_create_own(context, desc, alloc);
+    if (rc == 0) ffx_pacing_note<S>(context, desc, true);
+    return rc;
+}
+template <int S>
+uint32_t hk_ffx_destroy_own(void** context, const void* alloc) {
+    if (context && *context) {
+        nr::pe::ffx_pacing::forget(*context);
+        nr::asi::hudcap::ffx_delay_forget(*context);
+    }
+    return g_fg_slot[S].ffx_destroy_own(context, alloc);
+}
+// FSR 3.0's frame-generation swap chain, made by the game's call: the swap chains its factory calls made are inner ones
+// (their Presents frame generation's, also from a presenting thread inside the game's executable), the proxy the game's.
+// Only one at a time (the last made; a game has one). OptiScaler's own frame generation answering these calls (its
+// fsrfg30 input) hands out its own swap chain, already followed: left alone.
+void fsr3_adopt(Fsr3Call& call, int32_t rc, IDXGISwapChain4** out, ID3D12CommandQueue* queue) {
+    if (call.nested || rc != 0 || !out || !*out || !queue) return;
+    void* present = slot_function(*out, 8);
+    if (in_range(g_opti_range, present)) return;
+    static int key;   // one FSR 3.0 swap chain at a time
+    if (!adopt_fg_proxy(&key, *out, queue, "FSR 3 frame generation")) return;
+    std::lock_guard<std::mutex> guard(g_sc_lock);
+    g_fg_inner.clear();
+    for (IDXGISwapChain* sc : call.inners)
+        if (sc != static_cast<IDXGISwapChain*>(static_cast<void*>(*out))) g_fg_inner.insert(sc);
+    g_fg_inner_any = !g_fg_inner.empty();
+    static int told = 0;
+    if (told++ < 8) log("[nr] Present layers: FSR 3 frame generation presents to %zu swap chain(s) under its proxy; their "
+                        "Presents are frame generation's", g_fg_inner.size());
+}
+template <int S>
+int32_t hk_fsr3_replace(ID3D12CommandQueue* queue, IDXGISwapChain4** swapchain) {
+    if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].fsr3_replace(queue, swapchain);
+    Fsr3Call call;
+    const int32_t rc = g_fg_slot[S].fsr3_replace(queue, swapchain);
+    fsr3_adopt(call, rc, swapchain, queue);
+    return rc;
+}
+template <int S>
+int32_t hk_fsr3_create(DXGI_SWAP_CHAIN_DESC* desc, ID3D12CommandQueue* queue, IDXGIFactory* factory, IDXGISwapChain4** out) {
+    if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].fsr3_create(desc, queue, factory, out);
+    Fsr3Call call;
+    const int32_t rc = g_fg_slot[S].fsr3_create(desc, queue, factory, out);
+    fsr3_adopt(call, rc, out, queue);
+    return rc;
+}
+template <int S>
+int32_t hk_fsr3_create_hwnd(HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, ID3D12CommandQueue* queue,
+                            IDXGIFactory* factory, IDXGISwapChain4** out) {
+    if (!game_fg_call(__builtin_return_address(0))) return g_fg_slot[S].fsr3_create_hwnd(hwnd, desc, fs, queue, factory, out);
+    Fsr3Call call;
+    const int32_t rc = g_fg_slot[S].fsr3_create_hwnd(hwnd, desc, fs, queue, factory, out);
+    fsr3_adopt(call, rc, out, queue);
+    return rc;
+}
+template <int S>
+void* fg_detour(int which) {
+    switch (which) {
+        case 0: return reinterpret_cast<void*>(&hk_xefg_init<S>);
+        case 1: return reinterpret_cast<void*>(&hk_xefg_init_desc<S>);
+        case 2: return reinterpret_cast<void*>(&hk_xefg_get_ptr<S>);
+        case 3: return reinterpret_cast<void*>(&hk_xefg_destroy<S>);
+        case 4: return reinterpret_cast<void*>(&hk_ffx_create<S>);
+        case 5: return reinterpret_cast<void*>(&hk_ffx_destroy<S>);
+        case 6: return reinterpret_cast<void*>(&hk_fsr3_replace<S>);
+        case 7: return reinterpret_cast<void*>(&hk_fsr3_create<S>);
+        case 8: return reinterpret_cast<void*>(&hk_fsr3_create_hwnd<S>);
+        case 9: return reinterpret_cast<void*>(&hk_ffx_create_own<S>);
+        default: return reinterpret_cast<void*>(&hk_ffx_destroy_own<S>);
+    }
+}
+void* fg_detour_of(int slot, int which) {
+    switch (slot) {
+        case 0: return fg_detour<0>(which);
+        case 1: return fg_detour<1>(which);
+        case 2: return fg_detour<2>(which);
+        case 3: return fg_detour<3>(which);
+        case 4: return fg_detour<4>(which);
+        case 5: return fg_detour<5>(which);
+        case 6: return fg_detour<6>(which);
+        default: return fg_detour<7>(which);
+    }
+}
+static_assert(kFgSlots == 8, "fg_detour_of lists eight slots");
+
+// The frame-generation libraries in the process, each copy hooked once: those loaded now and, through the loader's
+// notification, those loaded later - before the game's first call into them.
+void hook_fg_library(HMODULE m) {
+    if (!m || m == g_self || m == g_opti) return;
+    wchar_t path[MAX_PATH] = {};
+    if (!GetModuleFileNameW(m, path, MAX_PATH)) return;
+    std::wstring name = path;
+    if (const size_t cut = name.find_last_of(L"\\/"); cut != std::wstring::npos) name = name.substr(cut + 1);
+    for (wchar_t& c : name) c = wchar_t(std::towlower(c));
+    const bool xefg = name == L"libxess_fg.dll";
+    const bool ffx = name == L"amd_fidelityfx_dx12.dll" || name == L"amd_fidelityfx_loader_dx12.dll" ||
+                     name == L"amd_fidelityfx_framegeneration_dx12.dll";
+    // FSR 3.0's swap chain functions: in its DX12 backend DLL, or exported by the game's executable
+    const bool fsr3 = GetProcAddress(m, "ffxCreateFrameinterpolationSwapchainForHwndDX12") ||
+                      GetProcAddress(m, "ffxReplaceSwapchainForFrameinterpolationDX12");
+    if (!ffx && !xefg && !fsr3) return;
+    static std::mutex lock;
+    static std::set<HMODULE> done;
+    static int used = 0;
+    std::lock_guard<std::mutex> guard(lock);
+    if (!done.insert(m).second) return;
+    if (used >= kFgSlots) {
+        log("[nr] Present layers: more than %d frame-generation libraries; %s is not followed", kFgSlots, nr::u8::narrow(path).c_str());
+        return;
+    }
+    const int slot = used++;
+    FgSlot& f = g_fg_slot[slot];
+    f.module = m;
+    const auto hook_one = [&](const char* fn, int which, void** real) {
+        void* target = reinterpret_cast<void*>(GetProcAddress(m, fn));
+        if (!target) return false;
+        MH_STATUS st = MH_CreateHook(target, fg_detour_of(slot, which), real);
+        if (st == MH_OK) st = MH_EnableHook(target);
+        if (st != MH_OK) log("[nr] Present layers: %s could not be hooked (%s)", fn, MH_StatusToString(st));
+        return st == MH_OK;
+    };
+    bool ok = false;
+    if (xefg) {
+        // the proxy is followed only when its context's creation and end are too
+        ok = hook_one("xefgSwapChainD3D12InitFromSwapChain", 0, reinterpret_cast<void**>(&f.xefg_init)) &&
+             hook_one("xefgSwapChainD3D12InitFromSwapChainDesc", 1, reinterpret_cast<void**>(&f.xefg_init_desc)) &&
+             hook_one("xefgSwapChainDestroy", 3, reinterpret_cast<void**>(&f.xefg_destroy)) &&
+             hook_one("xefgSwapChainD3D12GetSwapChainPtr", 2, reinterpret_cast<void**>(&f.xefg_get_ptr));
+    } else if (ffx) {
+        void* const own_create = nr::asi::hudcap::ffx_own_entry(reinterpret_cast<void*>(GetProcAddress(m, "ffxCreateContext")));
+        void* const own_destroy = nr::asi::hudcap::ffx_own_entry(reinterpret_cast<void*>(GetProcAddress(m, "ffxDestroyContext")));
+        f.ffx_configure_own = nr::asi::hudcap::ffx_own_entry(reinterpret_cast<void*>(GetProcAddress(m, "ffxConfigure")));
+        ok = hook_one("ffxDestroyContext", 5, reinterpret_cast<void**>(&f.ffx_destroy)) &&
+             hook_one("ffxCreateContext", 4, reinterpret_cast<void**>(&f.ffx_create));
+        // OptiScaler's own frame generation: both or neither (a creation seen whose destruction is not would leave a
+        // context we configure after it is gone)
+        if (ok && own_create && own_destroy) {
+            const bool d = nr::asi::hudcap::hook_own_entry(own_destroy, fg_detour_of(slot, 10), reinterpret_cast<void**>(&f.ffx_destroy_own));
+            const bool c = d && nr::asi::hudcap::hook_own_entry(own_create, fg_detour_of(slot, 9), reinterpret_cast<void**>(&f.ffx_create_own));
+            log("[nr] Present layers: %s's ffxCreateContext and ffxDestroyContext hooked by OptiScaler before: its own calls %s",
+                nr::u8::narrow(path).c_str(), c ? "followed past its hook too" : "not followed (its hook's trampoline could not be hooked)");
+        }
+    } else {   // each that is there
+        const bool a = hook_one("ffxReplaceSwapchainForFrameinterpolationDX12", 6, reinterpret_cast<void**>(&f.fsr3_replace));
+        const bool b = hook_one("ffxCreateFrameinterpolationSwapchainDX12", 7, reinterpret_cast<void**>(&f.fsr3_create));
+        const bool c = hook_one("ffxCreateFrameinterpolationSwapchainForHwndDX12", 8, reinterpret_cast<void**>(&f.fsr3_create_hwnd));
+        ok = a || b || c;
+    }
+    log("[nr] Present layers: %s (%s frame generation) %s", nr::u8::narrow(path).c_str(), xefg ? "XeSS" : fsr3 && !ffx ? "FSR 3" : "FSR",
+        ok ? "followed: the game's calls adopt the swap chain it presents to" : "not followed");
+}
+struct LdrUnicode { USHORT length, maximum; PWSTR buffer; };
+struct LdrLoaded { ULONG flags; const LdrUnicode* full_name; const LdrUnicode* base_name; PVOID base; ULONG size; };
+VOID NTAPI fg_library_loaded(ULONG reason, const LdrLoaded* data, PVOID) {
+    ++g_module_changes;   // renodx_mod_white's module walk
+    if (!data || !data->base_name || !data->base_name->buffer) return;
+    const std::wstring loaded_name(data->base_name->buffer,data->base_name->length/sizeof(wchar_t));
+    if (reason==1 && _wcsicmp(loaded_name.c_str(),L"d3d12.dll")==0)
+        nr::asi::hudcap::d3d12_module(static_cast<HMODULE>(data->base));
+    if (!fg_library_name(std::wstring(data->base_name->buffer, data->base_name->length / sizeof(wchar_t)))) return;
+    const auto lo = reinterpret_cast<uintptr_t>(data->base);
+    if (reason == 2) { fg_range_set(lo, 0); return; }   // LDR_DLL_NOTIFICATION_REASON_UNLOADED
+    if (reason != 1) return;                            // ..._LOADED
+    fg_range_set(lo, lo + data->size);
+    hook_fg_library(static_cast<HMODULE>(data->base));
+}
+// From InitializeASI.
+void hook_fg_libraries() {
+    using PFN_LdrRegister = LONG(NTAPI*)(ULONG, VOID(NTAPI*)(ULONG, const LdrLoaded*, PVOID), PVOID, PVOID*);
+    const auto reg = reinterpret_cast<PFN_LdrRegister>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification")));
+    static PVOID cookie = nullptr;
+    if (!reg || reg(0, &fg_library_loaded, nullptr, &cookie) != 0)
+        log("[nr] Present layers: no loader notification; frame-generation libraries loaded later are not followed");
+    else
+        g_module_notified = true;
+    {   // the frame-generation libraries already loaded: their ranges
+        HMODULE mods[1024];
+        DWORD bytes = 0;
+        if (K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &bytes))
+            for (DWORD i = 0; i < bytes / sizeof(HMODULE) && i < 1024; ++i) {
+                wchar_t path[MAX_PATH] = {};
+                if (!GetModuleFileNameW(mods[i], path, MAX_PATH)) continue;
+                std::wstring base = path;
+                if (const size_t cut = base.find_last_of(L"\\/"); cut != std::wstring::npos) base = base.substr(cut + 1);
+                if (!fg_library_name(base)) continue;
+                const ModuleRange r = range_of(mods[i]);
+                fg_range_set(r.lo, r.hi);
+            }
+    }
+    hook_fg_library(GetModuleHandleW(nullptr));   // FSR 3.0 linked into the game's executable, its functions exported
+    for (const wchar_t* name : {L"libxess_fg.dll", L"amd_fidelityfx_dx12.dll", L"amd_fidelityfx_loader_dx12.dll",
+                                L"amd_fidelityfx_framegeneration_dx12.dll", L"ffx_backend_dx12_x64.dll",
+                                L"ffx_backend_dx12_x86.dll"}) {
+        // every loaded module of that name (the game's and OptiScaler's copies share it)
+        HMODULE mods[1024];
+        DWORD bytes = 0;
+        if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &bytes)) break;
+        for (DWORD i = 0; i < bytes / sizeof(HMODULE) && i < 1024; ++i) {
+            wchar_t path[MAX_PATH] = {};
+            if (!GetModuleFileNameW(mods[i], path, MAX_PATH)) continue;
+            std::wstring base = path;
+            if (const size_t cut = base.find_last_of(L"\\/"); cut != std::wstring::npos) base = base.substr(cut + 1);
+            if (_wcsicmp(base.c_str(), name) == 0) hook_fg_library(mods[i]);
+        }
+    }
+}
+
 // ---- the wilsjo2 style (nr_asi_wilsjo2.hpp) ------------------------------------------------------------------------
 
 // Spec 4.5: `wanted` of an allocation from an origin, clipped to what the allocation has (0: all of it).
 Rect guide_subrect(ID3D12Resource* r, uint32_t want_w, uint32_t want_h, uint32_t x, uint32_t y) {
+    if (!r) return {};
     const D3D12_RESOURCE_DESC d = r->GetDesc();
     const uint32_t aw = uint32_t(d.Width), ah = d.Height;
     Rect out;
@@ -2601,6 +5257,9 @@ nr::asi::Wilsjo2Frame wilsjo2_frame(const NVSDK_NGX_Parameter* p, const Frame& f
     // 4.4: IsHDR (or AutoExposure, OptiScaler fix 5) and the authority - the output, else the colour - a float format
     const DXGI_FORMAT authority = (f.output ? f.output : f.color)->GetDesc().Format;
     w.hdr = f.flags_known && (f.flags & (kFlagIsHdr | kFlagAutoExposure)) != 0 && float_colour(authority);
+    // before the upscaler the colour is the image processed (a linear HDR colour with a display-coded output: HDR there)
+    w.hdr_before = f.flags_known && (f.flags & (kFlagIsHdr | kFlagAutoExposure)) != 0 &&
+                   float_colour((f.color ? f.color : f.output)->GetDesc().Format);
     w.reset = f.reset;
     w.pre_exposure = f.pre_exposure;
     w.mv_x = std::isfinite(f.mv_x) && f.mv_x != 0.0f ? f.mv_x : 1.0f;
@@ -2612,7 +5271,7 @@ nr::asi::Wilsjo2Frame wilsjo2_frame(const NVSDK_NGX_Parameter* p, const Frame& f
     w.depth_rect = guide_subrect(f.depth, f.subrect_w, f.subrect_h, get_uint(p, "DLSS.Input.Depth.Subrect.Base.X"),
                                  get_uint(p, "DLSS.Input.Depth.Subrect.Base.Y"));
     w.motion_rect = guide_subrect(f.motion, low_res_mv ? f.subrect_w : f.out_w, low_res_mv ? f.subrect_h : f.out_h,
-                                  get_uint(p, "DLSS.Input.MV.SubrectBase.X"), get_uint(p, "DLSS.Input.MV.SubrectBase.Y"));
+                                  get_uint(p, "DLSS.Input.MV.Subrect.Base.X"), get_uint(p, "DLSS.Input.MV.Subrect.Base.Y"));
     return w;
 }
 
@@ -2630,6 +5289,366 @@ bool wilsjo2_before_ok(const Frame& f, uint32_t* aw, uint32_t* ah) {
     return !f.color_x && !f.color_y && cd.MipLevels == 1 && active_ok;
 }
 
+// NGX providers receive the same shown-frame inputs in every subframe. Combo's FFX
+// middle and Artur's outer subframes share this block. A standalone FFX replacement
+// can instead be aligned at its public FidelityFX calls. The NGX evaluate is
+// handed that frame's inputs for the call - its depth / motion vector / HUD-less copies (dlssg_input) and numbers - and its
+// own given back after it (the block is Streamline's, set anew each frame). The numbers: what Nukem's and OptiScaler's
+// replacements read of a frame (camera, jitter, vector scale, subrects, flags, reset) and Streamline's other camera numbers.
+// Two steps around the Present layers at the evaluate: prepare() before them copies this frame's inputs (the HUD-less one
+// before the layers put the shown frame's NR change into a HUD-less frame - fg_note_dlssg is then given the shown frame's
+// copy, as FSR frame generation's configure is), apply() after them writes the block. A frame whose frame `lag` before is not
+// in the ring (the even frames just began, a frame without inputs) is handed over as given, reset. Multi-frame generation
+// evaluates once per generated frame (DLSSG.MultiFrameIndex 1, 2, ...): the game frame's hand-over repeated at the others.
+// Nothing at all unless a layer has frame reuse on (delayed_layer).
+namespace dlssg_delay {
+const char* const kFloats[] = {"DLSSG.JitterOffsetX", "DLSSG.JitterOffsetY", "DLSSG.MvecScaleX", "DLSSG.MvecScaleY",
+                               "DLSSG.CameraNear", "DLSSG.CameraFar", "DLSSG.CameraFOV", "DLSSG.CameraAspectRatio",
+                               "DLSSG.CameraPinholeOffsetX", "DLSSG.CameraPinholeOffsetY", "DLSSG.CameraPosX",
+                               "DLSSG.CameraPosY", "DLSSG.CameraPosZ", "DLSSG.CameraUpX", "DLSSG.CameraUpY", "DLSSG.CameraUpZ",
+                               "DLSSG.CameraRightX", "DLSSG.CameraRightY", "DLSSG.CameraRightZ", "DLSSG.CameraFwdX",
+                               "DLSSG.CameraFwdY", "DLSSG.CameraFwdZ"};
+const char* const kUints[] = {"DLSSG.Reset", "DLSSG.DepthInverted", "DLSSG.ColorBuffersHDR", "DLSSG.MvecDilated",
+                              "DLSSG.MvecJittered", "DLSSG.OrthoProjection", "DLSSG.CameraMotionIncluded",
+                              "DLSSG.DepthSubrectBaseX", "DLSSG.DepthSubrectBaseY", "DLSSG.DepthSubrectWidth",
+                              "DLSSG.DepthSubrectHeight", "DLSSG.MVecsSubrectBaseX", "DLSSG.MVecsSubrectBaseY",
+                              "DLSSG.MVecsSubrectWidth", "DLSSG.MVecsSubrectHeight", "DLSSG.HUDLessSubrectBaseX",
+                              "DLSSG.HUDLessSubrectBaseY", "DLSSG.HUDLessSubrectWidth", "DLSSG.HUDLessSubrectHeight"};
+const char* const kMatrices[] = {"DLSSG.CameraViewToClip", "DLSSG.ClipToCameraView", "DLSSG.ClipToLensClip",
+                                 "DLSSG.ClipToPrevClip", "DLSSG.PrevClipToClip"};
+const char* const kResources[nr::asi::hudcap::kDlssgInputs] = {"DLSSG.Depth", "DLSSG.MVecs", "DLSSG.HUDLess", "DLSSG.BidirectionalDistortionField"};
+constexpr size_t kF = sizeof kFloats / sizeof *kFloats, kU = sizeof kUints / sizeof *kUints,
+                 kM = sizeof kMatrices / sizeof *kMatrices, kR = nr::asi::hudcap::kDlssgInputs;
+constexpr uint32_t kRing = 4, kReset = 0;   // (kUints[0])
+// A value of the block as it was read: absent, or of the type it is written back in (doubles and unsigned first: the
+// block converts on reading - a float read of a double would round it)
+enum Kind : uint8_t { kNone, kFloat, kDouble, kUint, kInt, kPtr };
+struct Num { Kind kind = kNone; double v = 0; };
+struct Frame {
+    uint64_t id = 0;
+    bool valid = false;
+    Num f[kF], u[kU];
+    bool m[kM] = {};
+    float mat[kM][16] = {};
+};
+std::mutex mu;
+Frame ring[kRing];
+uint64_t frame = 0;          // the evaluates' game frames (their first evaluate each) while the even frames run
+uint32_t feature = 0;        // whose they are (another feature: the ring starts again)
+// The game frame's hand-over at its first evaluate, repeated at its others (multi-frame generation)
+bool last_valid = false, last_reset = false, last_owned = false;
+uint64_t last_from = 0;
+ID3D12Resource* last_res[kR] = {};
+// A game frame not taken into the ring (the even frames paused, no inputs, not followed here): the frames before it are
+// not this run's - the ring starts again at the next one taken (frame ids only advance while frames are taken)
+bool gap = true;
+void restart() {   // (mu held)
+    for (Frame& f : ring) f = Frame{};
+    nr::asi::hudcap::dlssg_reset_ring();
+    gap = false;
+}
+
+Num read_float(const NVSDK_NGX_Parameter* p, const char* n) {
+    double d = 0.0;
+    if (p->Get(n, &d) == NVSDK_NGX_Result_Success) return {kDouble, d};
+    float f = 0.f;
+    if (p->Get(n, &f) == NVSDK_NGX_Result_Success) return {kFloat, double(f)};
+    return {};
+}
+Num read_uint(const NVSDK_NGX_Parameter* p, const char* n) {
+    unsigned u = 0;
+    if (p->Get(n, &u) == NVSDK_NGX_Result_Success) return {kUint, double(u)};
+    int i = 0;
+    if (p->Get(n, &i) == NVSDK_NGX_Result_Success) return {kInt, double(i)};
+    return {};
+}
+void write(NVSDK_NGX_Parameter* p, const char* n, const Num& v) {
+    switch (v.kind) {
+        case kFloat: p->Set(n, float(v.v)); break;
+        case kDouble: p->Set(n, v.v); break;
+        case kUint: p->Set(n, unsigned(v.v)); break;
+        case kInt: p->Set(n, int(v.v)); break;
+        default: break;
+    }
+}
+
+// One evaluate's hand-over: what prepare() decided, written by apply() and given back when the call returns
+struct Swap {
+    NVSDK_NGX_Parameter* p = nullptr;
+    struct Entry { const char* name; Num was, now; void* ptr_was; void* ptr_now; bool as_res; bool ptr; };
+    std::vector<Entry> entries;
+    bool applied = false;
+    bool owns_inputs=false;
+    bool handed = false;   // the shown frame's inputs (not only a reset)
+    void put(const char* n, const Num& was, const Num& now) {
+        if (now.kind == kNone) return;
+        entries.push_back({n, was, now, nullptr, nullptr, false, false});
+    }
+    void put_ptr(const char* n, void* was, bool as_res, void* now) {
+        entries.push_back({n, {}, {}, was, now, as_res, true});
+    }
+    static void set_ptr(NVSDK_NGX_Parameter* p, const char* n, void* v, bool as_res) {
+        if (as_res) p->Set(n, static_cast<ID3D12Resource*>(v));
+        else p->Set(n, v);
+    }
+    void apply() {
+        if (!p || entries.empty()) return;
+        for (const Entry& e : entries) {
+            if (e.ptr) set_ptr(p, e.name, e.ptr_now, e.as_res);
+            else write(p, e.name, e.now);
+        }
+        applied = true;
+    }
+    ~Swap() {
+        if (!applied) return;
+        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+            if (it->ptr) set_ptr(p, it->name, it->ptr_was, it->as_res);
+            else if (it->was.kind != kNone) write(p, it->name, it->was);
+            else write(p, it->name, Num{it->now.kind, 0.0});   // (absent before: back to its default, 0)
+        }
+    }
+};
+
+// Whether a layer of the chain has frame reuse on (else nothing here runs)
+bool wanted() {
+    const std::shared_ptr<const Chain> chain = chain_now();
+    if (!chain) return false;
+    for (const Layer& l : chain->layers)
+        if (present_layer(l) && delayed_layer(l)) return true;
+    return false;
+}
+
+
+// IsRecording=0 gives the provider a closed list that it may Reset. Submit
+// the input copies and Present layers separately before the provider on its
+// declared queue. Cross-queue Wait/Signal orders a compute provider with NR.
+struct PreEvaluation {
+    ID3D12Device* device{};
+    ID3D12CommandQueue *provider{}, *direct{};
+    ID3D12CommandAllocator* alloc{};
+    ID3D12GraphicsCommandList* list{};
+    ID3D12Fence* fence{};
+    uint64_t value=0;
+    bool booked=false, unusable=false;
+    ~PreEvaluation() {
+        if (list) list->Release();
+        if (alloc) alloc->Release();
+        if (fence) fence->Release();
+        if (direct) direct->Release();
+        if (provider) provider->Release();
+        if (device) device->Release();
+    }
+};
+std::mutex pre_mutex;
+std::vector<std::unique_ptr<PreEvaluation>> pre_lists;
+std::atomic<bool> pre_used{false};
+struct PreBatch {
+    PreEvaluation* slot=nullptr;
+    ~PreBatch() {
+        if (!slot) return;
+        std::lock_guard<std::mutex> guard(pre_mutex);
+        slot->booked=false;
+    }
+    bool begin(NVSDK_NGX_Parameter* p,ID3D12Resource* back) {
+        void* raw=nullptr;
+        if (p->Get("DLSSG.CmdQueue",&raw)!=NVSDK_NGX_Result_Success || !raw) return false;
+        auto* q=static_cast<ID3D12CommandQueue*>(raw);
+        ID3D12Device *device=nullptr,*target=nullptr;
+        if (FAILED(q->GetDevice(IID_PPV_ARGS(&device)))) return false;
+        const bool same=SUCCEEDED(back->GetDevice(IID_PPV_ARGS(&target))) && target==device;
+        if (target) target->Release();
+        if (!same) { device->Release(); return false; }
+        return begin(q,device);
+    }
+    // Consumes the caller's device reference.
+    bool begin(ID3D12CommandQueue* q,ID3D12Device* device) {
+        std::lock_guard<std::mutex> guard(pre_mutex);
+        for (auto it=pre_lists.begin();it!=pre_lists.end();) {
+            auto& old=**it;
+            const uint64_t done=old.fence->GetCompletedValue();
+            if (!old.booked && (done==UINT64_MAX || (done>=old.value && (old.provider!=q || old.unusable)))) {
+                it=pre_lists.erase(it); continue;
+            }
+            if (!slot && old.provider==q && !old.booked && !old.unusable && done>=old.value) slot=&old;
+            ++it;
+        }
+        if (!slot) {
+            auto fresh=std::make_unique<PreEvaluation>();
+            fresh->device=device; fresh->provider=q; q->AddRef();
+            if (q->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT) { fresh->direct=q; q->AddRef(); }
+            else {
+                D3D12_COMMAND_QUEUE_DESC desc{}; desc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+                if (FAILED(device->CreateCommandQueue(&desc,IID_PPV_ARGS(&fresh->direct)))) return false;
+            }
+            if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&fresh->alloc))) ||
+                FAILED(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,fresh->alloc,nullptr,IID_PPV_ARGS(&fresh->list))) ||
+                FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fresh->fence)))) return false;
+            slot=fresh.get(); pre_lists.push_back(std::move(fresh)); pre_used.store(true,std::memory_order_relaxed);
+        } else {
+            device->Release();
+            if (FAILED(slot->alloc->Reset()) || FAILED(slot->list->Reset(slot->alloc,nullptr))) {
+                slot->unusable=true; slot=nullptr; return false;
+            }
+        }
+        slot->booked=true;
+        nr::gpu::reset(slot->list);
+        return true;
+    }
+    bool submit() {
+        if (!slot) return true;
+        auto& r=*slot;
+        if (FAILED(r.list->Close())) { r.unusable=true; return false; }
+        if (r.provider!=r.direct) {
+            const uint64_t ready=++r.value;
+            if (FAILED(r.provider->Signal(r.fence,ready)) || FAILED(r.direct->Wait(r.fence,ready))) {r.unusable=true;return false;}
+        }
+        ID3D12CommandList* lists[]={r.list};
+        r.direct->ExecuteCommandLists(1,lists);
+        const uint64_t completed=++r.value;
+        if (FAILED(r.direct->Signal(r.fence,completed)) ||
+            (r.provider!=r.direct && FAILED(r.provider->Wait(r.fence,completed)))) {r.unusable=true;return false;}
+        return true;
+    }
+};
+// The evaluate of a DLSS-G frame (`layers_here`: the Present layers run at it, on `cmd`, after this): this frame's inputs
+// copied, the hand-over decided into `swap`; returns the HUD-less frame the layers are to put the shown frame's NR change
+// into (the shown frame's copy, or the block's own)
+ID3D12Resource* prepare(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* p, uint32_t feature_id, bool layers_here,
+                        ID3D12Resource* hudless, Swap& swap) {
+    namespace hc = nr::asi::hudcap;
+    swap.p = p;
+    if (!wanted()) return hudless;
+    const unsigned index = get_uint(p, "DLSSG.MultiFrameIndex", 1u);
+    std::lock_guard<std::mutex> guard(mu);
+    if (feature_id != feature) {
+        feature = feature_id;
+        last_valid = false;
+        gap = true;
+    }
+    if (index > 1) {   // a later generated frame of the same game frame: as its first was
+        swap.owns_inputs=last_owned;
+        if (last_reset) swap.put(kUints[kReset], read_uint(p, kUints[kReset]), Num{kUint, 1.0});
+        if (!last_valid) return hudless;
+        const Frame& old = ring[last_from % kRing];
+        for (size_t k = 0; k < kF; ++k) swap.put(kFloats[k], read_float(p, kFloats[k]), old.f[k]);
+        for (size_t k = 0; k < kU; ++k) swap.put(kUints[k], read_uint(p, kUints[k]), old.u[k]);
+        for (size_t k = 0; k < kM; ++k) {
+            void* was = nullptr;
+            if (old.m[k] && p->Get(kMatrices[k], &was) == NVSDK_NGX_Result_Success && was)
+                swap.put_ptr(kMatrices[k], was, false, const_cast<float*>(old.mat[k]));
+        }
+        for (size_t k = 0; k < kR; ++k) {
+            bool as_res = false;
+            if (ID3D12Resource* was = get_resource(p, kResources[k], &as_res); was && last_res[k])
+                swap.put_ptr(kResources[k], was, as_res, last_res[k]);
+        }
+        swap.handed = true;
+        return last_res[hc::kDlssgHudless] ? last_res[hc::kDlssgHudless] : hudless;
+    }
+    last_valid = last_reset = last_owned = false;
+    const auto skip = [&] { gap = true; return hudless; };   // (this game frame not taken: the ring starts again after it)
+    if (!layers_here) return skip();
+    // Select the boundary that supplies the provider with its inputs.
+    // Combo selects its FFX or DLSS Enabler provider anew on each
+    // MultiFrameIndex. Both receive this evaluate's parameter block.
+    // DlssgHanded suppresses a second delay in nested provider calls.
+    if (get_uint(p,"DLSSG.MultiFrameCount",1u)<=1 && !hc::dlssg_delay_here() &&
+        !GetModuleHandleW(L"dlss-enabler-headless.dll")) return skip();
+    const uint32_t lag = hc::fg_lag();
+    bool as_res[kR] = {};
+    ID3D12Resource* game[kR] = {};
+    for (size_t k = 0; k < kR; ++k) game[k] = get_resource(p, kResources[k], &as_res[k]);
+    if (!game[hc::kDlssgDepth] || !game[hc::kDlssgMotion]) return skip();   // (nothing of a frame to follow)
+    swap.owns_inputs=last_owned=true;
+    hc::dlssg_seen();
+    // this game frame into the ring: its numbers, its inputs copied on the evaluate's list
+    if (gap) restart();
+    const uint64_t id = ++frame;
+    Frame& now = ring[id % kRing];
+    now = Frame{};
+    now.id = id;
+    for (size_t k = 0; k < kF; ++k) now.f[k] = read_float(p, kFloats[k]);
+    for (size_t k = 0; k < kU; ++k) now.u[k] = read_uint(p, kUints[k]);
+    for (size_t k = 0; k < kM; ++k) {
+        void* m = nullptr;
+        if (p->Get(kMatrices[k], &m) == NVSDK_NGX_Result_Success && m) {
+            std::memcpy(now.mat[k], m, sizeof now.mat[k]);
+            now.m[k] = true;
+        }
+    }
+    ID3D12Resource* from[kR] = {};
+    bool copied[kR] = {};
+    for (size_t k = 0; k < kR; ++k)
+        if (game[k]) from[k] = hc::dlssg_input(uint32_t(k), id, lag, game[k], cmd, &copied[k]);
+    now.valid = (!game[hc::kDlssgDistortion] || copied[hc::kDlssgDistortion]) && copied[hc::kDlssgDepth] && copied[hc::kDlssgMotion] && (!game[hc::kDlssgHudless] || copied[hc::kDlssgHudless]);
+    gap = !now.valid;
+    if (!lag) return hudless; // Keep the exact frame numbers/copies ready before any delayed output.
+
+    if (!now.valid) {
+        static std::atomic<int> told{0};
+        if (!told.fetch_add(1)) log("[nr] even frames with DLSS-G through NGX: its inputs could not be copied this frame");
+    }
+    const Frame& old = ring[(id + kRing - lag) % kRing];
+    const bool ready = old.valid && old.id + lag == id && from[hc::kDlssgDepth] && from[hc::kDlssgMotion] &&
+                       (!game[hc::kDlssgHudless] || from[hc::kDlssgHudless]);
+    if (!ready) {   // the even frames just began (or a frame's inputs were missing): as given, frame generation reset
+        swap.put(kUints[kReset], read_uint(p, kUints[kReset]), Num{kUint, 1.0});
+        last_reset = true;
+        return hudless;
+    }
+    for (size_t k = 0; k < kF; ++k) swap.put(kFloats[k], now.f[k], old.f[k]);
+    for (size_t k = 0; k < kU; ++k) swap.put(kUints[k], now.u[k], old.u[k]);
+    for (size_t k = 0; k < kM; ++k) {
+        void* was = nullptr;
+        if (old.m[k] && now.m[k] && p->Get(kMatrices[k], &was) == NVSDK_NGX_Result_Success && was)
+            swap.put_ptr(kMatrices[k], was, false, const_cast<float*>(old.mat[k]));
+    }
+    for (size_t k = 0; k < kR; ++k) {
+        last_res[k] = from[k];
+        if (game[k] && from[k]) swap.put_ptr(kResources[k], game[k], as_res[k], from[k]);
+    }
+    swap.handed = true;
+    last_valid = true;
+    last_from = old.id;
+    static std::atomic<int> told{0};
+    if (!told.fetch_add(1))
+        log("[nr] even frames with DLSS-G through NGX: its evaluate is handed frame %llu's inputs and numbers at frame %llu "
+            "(%u frame(s) later, supplied at the NGX evaluate)", (unsigned long long)old.id,
+            (unsigned long long)id, lag);
+    return from[hc::kDlssgHudless] ? from[hc::kDlssgHudless] : hudless;
+}
+void collect_unused() {
+    if(!pre_used.load(std::memory_order_relaxed))return;
+    std::lock_guard<std::mutex> guard(pre_mutex);
+    for(auto it=pre_lists.begin();it!=pre_lists.end();) {
+        auto& slot=**it;
+        if(!slot.booked && slot.fence->GetCompletedValue()>=slot.value)it=pre_lists.erase(it);
+        else ++it;
+    }
+    pre_used.store(!pre_lists.empty(),std::memory_order_relaxed);
+}
+}  // namespace dlssg_delay
+
+void flush_xe_present(IDXGISwapChain* sc) {
+    ID3D12CommandQueue* q=nullptr;void* context=nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_sc_lock);
+        for(const auto& [id,p]:xe_proxies) if(p.sc==sc || p.sc1==sc) {
+            q=p.queue;context=id;if(q)q->AddRef();break;
+        }
+    }
+    if(!q)return;
+    if(nr::asi::hudcap::xefg_pending(context)) {
+        ID3D12Device* device=nullptr;
+        dlssg_delay::PreBatch batch;
+        bool ok=SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&device))) && batch.begin(q,device);
+        if(ok){nr::asi::hudcap::xefg_flush_proxy(context,batch.slot->list);ok=batch.submit();}
+        if(!ok)nr::asi::hudcap::dlssg_unfollowed(nr::frame_reuse::xe_list);
+    }
+    q->Release();
+}
+
+
 thread_local int t_inside = 0;   // OptiScaler's own nested calls of the export pass straight through
 
 NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Handle* h,
@@ -2638,10 +5657,30 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     struct Inside { Inside() { ++t_inside; } ~Inside() { --t_inside; } } inside;
     nr::gpu::Scope recording(nr::asi::hudcap::d3d12_recording(cmd));
     nr::pe::watchdog::Phase phase("OptiScaler's D3D12 evaluate (NR)");
-    {   // HUD FIX: DLSS-G's HUD-less frame (its evaluate through NGX), for the frame-generation method
+    ID3D12Resource* const dlssg_back = get_resource(p, "DLSSG.Backbuffer");
+    ID3D12CommandQueue* const dlssg_queue = dlssg_back ? dlssg_layers_here(h->Id, p) : nullptr;   // (AddRef)
+    struct Queue { ID3D12CommandQueue* q; ~Queue() { if (q) q->Release(); } } dlssg_pin{dlssg_queue};
+    dlssg_delay::PreBatch pre;
+    auto* capture_list=cmd;
+    // IsRecording=0: the list handed in is CLOSED (the provider Resets it with DLSSG.CmdAlloc) - nothing of ours may be
+    // recorded into it, delayed layers or not (0.0.9 to 11-26 recorded the Present layers at this evaluate into it: an access
+    // violation in the D3D12 runtime at the second frame). Our own list on the provider's queue, or nothing here.
+    if (get_uint(p,"DLSSG.IsRecording",1u)==0) {
+        if (dlssg_back && pre.begin(p,dlssg_back)) capture_list=pre.slot->list;
+        else {
+            capture_list=nullptr;
+            if (dlssg_delay::wanted()) nr::asi::hudcap::dlssg_unfollowed(nr::frame_reuse::ngx_queue);
+        }
+    }
+    // NRFrameReuse's even frames: this frame's DLSS-G inputs copied, the shown frame's decided (applied after the layers)
+    dlssg_delay::Swap swap;   // (the block given back after the call)
+    {   // HUD FIX: DLSS-G's HUD-less frame (its evaluate through NGX), for the frame-generation method - while the even
+        // frames run, the shown frame's copy (the layers put that frame's NR change into it)
         ID3D12Resource* hudless = nullptr;
-        if (p->Get("DLSSG.HUDLess", &hudless) == NVSDK_NGX_Result_Success && hudless)
-            nr::asi::hudcap::fg_note_dlssg(cmd, hudless);
+        if (p->Get("DLSSG.HUDLess", &hudless) != NVSDK_NGX_Result_Success) hudless = nullptr;
+        auto* destination = hudless;
+        if (dlssg_back && capture_list) destination = dlssg_delay::prepare(capture_list, p, h->Id, dlssg_queue != nullptr, hudless, swap);
+        if (hudless && capture_list) nr::asi::hudcap::fg_note_dlssg(capture_list, hudless, dlssg_queue != nullptr, destination);
     }
 
     std::unique_lock<std::mutex> guard(g_lock);
@@ -2663,14 +5702,22 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     if (t.feature == kFeatureFrameGeneration) {
         // DLSS-G's declared rate for the Present layers (present_path.hpp ObservePresentFrameGeneration): NGX counts the
         // generated frames (1 = 2x); an absent key or paused rendering declares nothing
-        if (ID3D12Resource* back = get_resource(p, "DLSSG.Backbuffer")) {
-            const uint32_t generated = get_uint(p, "DLSSG.MultiFrameCount");
+        const uint32_t generated = get_uint(p, "DLSSG.MultiFrameCount");
+        if (dlssg_back) {
             if (generated >= 1 && generated < 8 && get_uint(p, "DLSSG.NotRenderingGameFrames") == 0) {
-                const D3D12_RESOURCE_DESC d = back->GetDesc();
+                const D3D12_RESOURCE_DESC d = dlssg_back->GetDesc();
                 g_present.declaration = {uint32_t(d.Width), d.Height, generated + 1, GetTickCount64(), g_present.presents};
             }
         }
         guard.unlock();
+        if (dlssg_queue && capture_list) dlssg_layers(capture_list,dlssg_back,pre.slot?pre.slot->provider:dlssg_queue,
+                                                     generated>=1 && generated<8?generated:1u);
+        if (!pre.submit()) {
+            nr::asi::hudcap::dlssg_unfollowed(nr::frame_reuse::ngx_submit);
+            return real_evaluate(cmd,h,p,callback);
+        }
+        swap.apply();
+        const nr::asi::hudcap::DlssgHanded handed(swap.owns_inputs);
         return real_evaluate(cmd, h, p, callback);
     }
     if (t.feature != kFeatureSuperSampling && t.feature != kFeatureRayReconstruction) {
@@ -2678,7 +5725,9 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
         return real_evaluate(cmd, h, p, callback);
     }
     Frame f;
-    if (!read_frame(p, t, f)) {
+    const bool inputs_ready = read_frame(p, t, f);
+    if (!inputs_ready) {
+        cut_reuse_guides(g_present.sets,h->Id);
         if (!t.said) {
             t.said = true;
             log("[nr] OptiScaler feature %u: no colour, output, depth or motion vectors in its evaluate; NR does not run",
@@ -2702,7 +5751,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     const bool renodx_only = std::all_of(chain->layers.begin(), chain->layers.end(), [](const Layer& l) {
         return l.cfg.processing == nr::pe::Processing::kRenoDX;
     });
-    if (renodx_only && nr::pe::screenshot::wants_final() && !g_present.wanted.load()) {
+    if (f.depth && renodx_only && nr::pe::screenshot::wants_final() && !g_present.wanted.load()) {
         // NR moves to the final picture until the screenshot has its pair (late_present); layers at Present take
         // the pair there (PresentShot)
         late_capture(cmd, device, f, st);
@@ -2730,9 +5779,26 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     const uint64_t served = g_present.served_ms.load();
     const bool alive = !any_present || now_ms - g_present.wanted_since_ms < 1000 ||
                        (served >= g_present.wanted_since_ms && now_ms - served < 1000);
+    static bool said_no_present = false;
+    if (!alive && !said_no_present) {
+        const nr::control::Shared* ctrl = nr::pe::control::page();
+        log("[nr] Present layers: no Present reached the layers for a second "
+            "(top_seen=%llu, top_q=%llu, sys=%llu, entered=%llu, skip=0x%x, fg_active=%d, fg_held=%d, menu_seq=%u); "
+            "they are skipped without changing placement",
+            static_cast<unsigned long long>(g_present.top_seen.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_pacing.top_calls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_present.sys_calls.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_present.presents),
+            g_present.skip_mask.load(std::memory_order_relaxed),
+            g_fg_proxy_active.load(std::memory_order_relaxed) ? 1 : 0,
+            g_fg_proxy_held.load(std::memory_order_relaxed) ? 1 : 0,
+            ctrl ? ctrl->menu_seq : 0u);
+    }
+    said_no_present = !alive;
     const bool at_present = alive && !g_present.unusable.load(), at_present_w2 = alive && !g_present.unusable_w2.load();
     bool present_wanted = false, present_takes = false;   // Present layers at all; some run at Present now
     for (const Layer& l : chain->layers) {
+        if (refuse_reuse_placement(l)) continue;
         const bool wilsjo2 = l.cfg.processing == nr::pe::Processing::kWilsjo2;
         if (present_layer(l)) {
             present_wanted = true;
@@ -2741,6 +5807,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
             else layer_note(l, 2, 3, "Present cannot serve this swap chain's colour format");
             continue;
         }
+        if (!f.depth) { layer_note(l, l.cfg.placement == nr::pe::Placement::kBefore ? 1 : 0, 3, "the game did not supply depth"); continue; }
         if (wilsjo2 && (f.out_x || f.out_y)) {
             layer_note(l, 0, 3, "the output is a region away from the corner");
             continue;
@@ -2754,7 +5821,18 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
     }
     const nr::asi::Wilsjo2Frame wf = wilsjo2_frame(p, f, st);
     g_present.wanted = present_wanted;
-    if (present_wanted) capture_guides(cmd, device, f, st, wf, h->Id);
+    if (present_wanted) {
+        bool depth_wanted = nr::pe::g_motion_without_depth_now.load() != 1 || chain->inspect.hold;
+        for (const Layer& l : chain->layers)
+            // (Passes (fast) Interleaved reads the depth itself - its anti-ghost's disocclusion test and vector
+            // dilation - whatever the network does: without the copy those tests never ran at Present)
+            // (NRFrameReuse needs it too: its rebuilt frames' surface tests and the uncovered places)
+            depth_wanted |= present_layer(l) && (l.cfg.processing == nr::pe::Processing::kWilsjo2 ||
+                                                 (renodx_layer(l) && l.cfg.renodx.values.passes_mode == 1u &&
+                                                  l.cfg.renodx.values.fast_method == 0u) ||
+                                                 (renodx_layer(l) && l.cfg.renodx.values.frame_reuse));
+        capture_guides(cmd, device, f, st, wf, h->Id, depth_wanted);
+    }
 
     NVSDK_NGX_Result r;
     if (!before.empty()) {
@@ -2764,10 +5842,84 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
         // extent at origin 0.
         const uint32_t rx = before_renodx ? f.color_x : 0u, ry = before_renodx ? f.color_y : 0u;
         const uint32_t rw = before_renodx ? f.render_w : w2_aw, rh = before_renodx ? f.render_h : w2_ah;
-        const DXGI_FORMAT format = f.color->GetDesc().Format;
-        if (!ensure_texture(device, t.copy, t.copy_state, format, rw, rh)) {
+        const D3D12_RESOURCE_DESC cdesc = f.color->GetDesc();
+        const DXGI_FORMAT format = cdesc.Format;
+        if (!rect_fits(rx, ry, rw, rh, cdesc.Width, cdesc.Height)) {
+            skip_before_layers(before, nr_on, "the game's colour region lies outside its texture");
+            guard.unlock();
+            r = real_evaluate(cmd, h, p, callback);
+            goto after_layers;
+        }
+        // The first layer, a RenoDX one, reads the game's colour where it is and stores its answer into the mirror
+        // handed to the upscaler - no copy of the colour's region, no copy of the colour into the mirror, no copy of the
+        // region back (three render-size copies; t.copy not needed). Where the region is the whole colour and nothing
+        // reads the frame before that layer (no comparison, no held frame). NR_BEFORE_DIRECT=0: as before.
+        static const bool before_direct_off = [] { const char* e = std::getenv("NR_BEFORE_DIRECT"); return e && e[0] == '0'; }();
+        size_t ia0 = 0, ib0 = 0;
+        const bool before_direct = !before_direct_off && before.front()->cfg.processing == nr::pe::Processing::kRenoDX &&
+            rx == 0 && ry == 0 && uint64_t(rw) == cdesc.Width && rh == cdesc.Height &&
+            !inspect_span(chain->inspect, before, after.empty() && !present_takes, &ia0, &ib0) &&
+            chosen_index(chain->inspect, before) < 0 && ensure_mirror(device, t.mirror, t.mirror_state, f.color);
+        if (before_direct) {
+            if (t.copy) release_resource(t.copy);   // (made for frames that went the other way)
+            transition(cmd, f.color, st.color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transition(cmd, t.mirror, t.mirror_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            bool filled = false;
+            const Frame live_frame = f; const States live_states = st; const auto live_wf = wf;
+            for (size_t k = 0; k < before.size(); ++k) {
+                Frame f = live_frame; States st = live_states; auto wf = live_wf;
+                const Layer* l = before[k];
+                if (k > 0 && !filled) {   // the first could not run: the colour copied in for the rest
+                    transition(cmd, f.color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    transition(cmd, t.mirror, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                    cmd->CopyResource(t.mirror, f.color);
+                    transition(cmd, t.mirror, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    transition(cmd, f.color, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    filled = true;
+                }
+                LayerState& ls = layer_state(t, *l);
+                if (l->cfg.processing == nr::pe::Processing::kRenoDX) {
+                    const bool ran = run_renodx(cmd, ls, *l, 1, f, t.mirror, rw, rh, st, k == 0 ? f.color : nullptr);
+                    if (k == 0) filled = ran;
+                } else if (nr_on) {
+                    if (!ls.w2[1]) ls.w2[1] = nr::asi::wilsjo2_owner();
+                    nr::pe::renodx_route::CallNetwork network(l->network);
+                    nr::pe::renodx_route::CallLayer number(row_number(*l));
+                    nr::asi::Wilsjo2Frame wr = wf;
+                    wr.reset = wr.reset || hold_released(row_number(*l));
+                    wr.out_w = f.out_w; wr.out_h = f.out_h;
+                    nr::asi::wilsjo2_run(cmd, device, *ls.w2[1], wr, l->w2, t.mirror, rw, rh, true);
+                }
+            }
+            transition(cmd, f.color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, st.color);
+            ID3D12Resource* handed = filled ? t.mirror : f.color;   // nothing ran: the game's own colour
+            if (filled) {
+                transition(cmd, t.mirror, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, st.color);
+                t.mirror_state = st.color;
+            } else {
+                t.mirror_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            }
+            guard.unlock();
+            if (handed != f.color) { if (f.color_as_resource) p->Set(f.color_key, handed); else p->Set(f.color_key, static_cast<void*>(handed)); }
+            r = real_evaluate(cmd, h, p, callback);
+            if (handed != f.color) { if (f.color_as_resource) p->Set(f.color_key, f.color); else p->Set(f.color_key, static_cast<void*>(f.color)); }
+            goto after_layers;
+        }
+        const DXGI_FORMAT copy_fmt = writable(format);
+        // (a dynamic resolution) at the region's size until that size moves, then at the colour's allocation: one copy for
+        // every region size (each one remade per size was kept 64 evaluates + 2 s); the layers are told the region's extent
+        if (t.copy_w && (t.copy_w != rw || t.copy_h != rh) && !t.copy_drs) {
+            t.copy_drs = true;
+            log("[nr] the render size moves (a dynamic resolution): the colour's copy before the upscaler made for sizes up to "
+                "%llux%u", (unsigned long long)std::max<uint64_t>(rw, cdesc.Width), std::max(rh, cdesc.Height));
+        }
+        t.copy_w = rw; t.copy_h = rh;
+        const uint32_t copy_aw = t.copy_drs ? uint32_t(std::max<uint64_t>(rw, cdesc.Width)) : rw;
+        const uint32_t copy_ah = t.copy_drs ? std::max(rh, cdesc.Height) : rh;
+        if (!ensure_texture(device, t.copy, t.copy_state, copy_fmt, copy_aw, copy_ah)) {
             // the layers before the upscaler cannot run this frame: the upscaler and the layers after it still do
             // (0.0.7 ran its after-SR NR on its own)
+            skip_before_layers(before, nr_on, "the colour could not be copied (see the log)");
             static bool said = false;
             if (!said) { said = true; log("[nr] the colour's copy could not be made; the layers before the upscaler skip such frames, the layers after it run"); }
             guard.unlock();
@@ -2783,7 +5935,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
         // comparison then goes through the upscaler); a chosen layer's wherever it runs
         size_t ia = 0, ib = 0;
         const bool inspect = inspect_span(chain->inspect, before, after.empty() && !present_takes, &ia, &ib) &&
-                             inspect_format(format);
+                             inspect_format(copy_fmt);
         const long held = chosen_index(chain->inspect, before);
         const Frame live_frame = f; const States live_states = st; const auto live_wf = wf;
         for (size_t k = 0; k < before.size(); ++k) {
@@ -2801,18 +5953,44 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_evaluate(ID3D12GraphicsCommandList* cmd, const 
                 nr::pe::renodx_route::CallLayer number(row_number(*l));
                 nr::asi::Wilsjo2Frame wr = wf;
                 wr.reset = wr.reset || hold_released(row_number(*l));
+                wr.out_w = f.out_w; wr.out_h = f.out_h;
                 nr::asi::wilsjo2_run(cmd, device, *ls.w2[1], wr, l->w2, t.copy, rw, rh, true);
             }
             if (inspect && k == ib)
                 inspect_show(cmd, device, chain->inspect, t.inspect_off, t.inspect_off_state, t.inspect_on,
-                             t.inspect_on_state, t.copy);
+                             t.inspect_on_state, t.copy, rw, rh);
         }
-        transition(cmd, t.copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, st.color);
-        t.copy_state = st.color;
+        // Handed to the upscaler: the colour's mirror (its own size, format and flags), NR's answer copied into the
+        // region at its own place, the subrect as the game gave it; without one, the region itself at base 0
+        // (an sRGB colour: our copy is its UNORM twin - the same bytes read as other values - so only the mirror in the
+        // colour's own format may go; without one the game's colour goes, this frame's layers before the upscaler lost)
         ID3D12Resource* copy = t.copy;
+        bool moved = false;
+        const bool srgb_colour = copy_fmt != format;
+        if (ensure_mirror(device, t.mirror, t.mirror_state, f.color, !srgb_colour)) {
+            const D3D12_RESOURCE_DESC cd = f.color->GetDesc();
+            transition(cmd, f.color, st.color, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(cmd, t.mirror, t.mirror_state, D3D12_RESOURCE_STATE_COPY_DEST);
+            copy_region(cmd, t.mirror, 0, 0, f.color, 0, 0, uint32_t(cd.Width), cd.Height);
+            transition(cmd, f.color, D3D12_RESOURCE_STATE_COPY_SOURCE, st.color);
+            transition(cmd, t.copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy_region(cmd, t.mirror, rx, ry, t.copy, 0, 0, rw, rh);
+            transition(cmd, t.copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            t.copy_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            transition(cmd, t.mirror, D3D12_RESOURCE_STATE_COPY_DEST, st.color);
+            t.mirror_state = st.color;
+            copy = t.mirror;
+        } else if (srgb_colour) {
+            copy = f.color;
+            static bool said = false;
+            if (!said) { said = true; log("[nr] the sRGB colour's mirror could not be made; the layers before the upscaler skip such frames, the layers after it run"); }
+        } else {
+            transition(cmd, t.copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, st.color);
+            t.copy_state = st.color;
+            moved = rx || ry;
+        }
         guard.unlock();
         if (f.color_as_resource) p->Set(f.color_key, copy); else p->Set(f.color_key, static_cast<void*>(copy));
-        const bool moved = rx || ry;
         if (moved) {
             p->Set("DLSS.Input.Color.Subrect.Base.X", 0u);
             p->Set("DLSS.Input.Color.Subrect.Base.Y", 0u);
@@ -2839,6 +6017,13 @@ after_layers:
     match_layers(t2, *chain);
     const D3D12_RESOURCE_DESC od = f.output->GetDesc();
     const bool whole = !f.out_x && !f.out_y && od.Width == f.out_w && od.Height == f.out_h;
+    // the processing reads and writes the output where it is; an output it cannot (an sRGB format, no unordered access,
+    // or denied as a shader resource) goes through a writable copy of our own and back, as 0.0.7's fork did with its
+    // own intermediate
+    const DXGI_FORMAT out_fmt = writable(od.Format);
+    const bool in_place = out_fmt == od.Format &&
+                          (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+                          !(od.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
     transition(cmd, f.output, st.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // [Inspect]: the layers compared here, the output taken before the first of them and shown after the last
     size_t ia = 0, ib = 0;
@@ -2862,14 +6047,9 @@ after_layers:
             nr::pe::renodx_route::CallLayer number(row_number(*l));
             nr::asi::Wilsjo2Frame wr = wf;
             wr.reset = wr.reset || hold_released(row_number(*l));
-            // the processing reads and writes the output where it is; an output it cannot (no unordered access, or
-            // denied as a shader resource) goes through a copy of our own and back, as 0.0.7's fork did with its own
-            // intermediate
-            const bool in_place = (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
-                                  !(od.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
             if (in_place) {
                 nr::asi::wilsjo2_run(cmd, device, *ls.w2[0], wr, l->w2, f.output, uint32_t(od.Width), od.Height, false);
-            } else if (ensure_texture(device, t2.out_copy, t2.out_copy_state, od.Format, uint32_t(od.Width), od.Height)) {
+            } else if (ensure_texture(device, t2.out_copy, t2.out_copy_state, out_fmt, uint32_t(od.Width), od.Height)) {
                 static bool said = false;
                 if (!said) { said = true; log("[nr] wilsjo2 after the upscaler: the output cannot be read and written in place (flags 0x%X); through a copy", unsigned(od.Flags)); }
                 transition(cmd, f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -2882,11 +6062,13 @@ after_layers:
                 copy_region(cmd, f.output, 0, 0, t2.out_copy, 0, 0, uint32_t(od.Width), od.Height);
                 transition(cmd, f.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 transition(cmd, t2.out_copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            } else {
+                copy_refused(*l, od.Format, uint32_t(od.Width), od.Height);
             }
-        } else if (whole) {
+        } else if (whole && in_place) {
             run_renodx(cmd, ls, *l, 0, f, f.output, f.out_w, f.out_h, st);
-        } else if (ensure_texture(device, t2.out_copy, t2.out_copy_state, od.Format, f.out_w, f.out_h)) {
-            // An output subrect: its region out, NR, and back
+        } else if (ensure_texture(device, t2.out_copy, t2.out_copy_state, out_fmt, f.out_w, f.out_h)) {
+            // An output subrect, or an output it cannot write in place: its region out, NR, and back
             transition(cmd, f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             transition(cmd, t2.out_copy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             copy_region(cmd, t2.out_copy, 0, 0, f.output, f.out_x, f.out_y, f.out_w, f.out_h);
@@ -2897,6 +6079,8 @@ after_layers:
             copy_region(cmd, f.output, f.out_x, f.out_y, t2.out_copy, 0, 0, f.out_w, f.out_h);
             transition(cmd, f.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             transition(cmd, t2.out_copy, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        } else {
+            copy_refused(*l, od.Format, f.out_w, f.out_h);
         }
         }();
         if (inspect && k == ib)
@@ -2920,18 +6104,105 @@ struct SeenDevice {
     bool present_fences = false;
     bool translator = false;   // made by vkd3d-proton or DXVK (a D3D device's, e.g. OptiScaler's own D3D12 one)
 };
-// Whether `address` (a vkCreateDevice caller) is in vkd3d-proton's or DXVK's modules.
+// Module whose NVSDK_NGX_VULKAN_Init* call we saw directly (fallback for older RTX Remix without remixapi exports).
+std::atomic<HMODULE> g_ngx_vk_client{nullptr};
+// Fast export check so RTX Remix's Vulkan-backed d3d9.dll (which exposes remixapi_*) is recognized at device creation
+// and frame 0 without ever relaxing ordinary DXVK d3d9.dll / translator blocking.
+bool is_rtx_remix_module(HMODULE m) {
+    if (!m) return false;
+    return GetProcAddress(m, "remixapi_InitializeLibrary") != nullptr ||
+           GetProcAddress(m, "writeRemixCategoriesSchemaUsda") != nullptr ||
+           GetProcAddress(m, "remixinternal_GetNrcStatus") != nullptr ||
+           GetProcAddress(m, "RtxSentryShutdown") != nullptr;
+}
+bool is_vulkan_ngx_engine(HMODULE m) {
+    if (!m) return false;
+    const HMODULE client = g_ngx_vk_client.load(std::memory_order_acquire);
+    return (client && m == client) || is_rtx_remix_module(m);
+}
+bool is_translator_module(HMODULE m) {
+    // (never OptiScaler - also when it is installed as dxgi.dll - nor this module: their hooks pass others' calls on)
+    if (!m || m == g_opti || m == g_self || is_vulkan_ngx_engine(m)) return false;
+    // by its own file name (GetModuleHandleW of a name finds the first module of that name: OptiScaler's, as dxgi.dll)
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(m, path, DWORD(std::size(path)));
+    if (len == 0 || len >= std::size(path)) return false;
+    const wchar_t* base = path;
+    for (const wchar_t* c = path; *c; ++c)
+        if (*c == L'\\' || *c == L'/') base = c + 1;
+    for (const wchar_t* name : {L"d3d12core.dll", L"d3d12.dll", L"d3d11.dll", L"dxgi.dll", L"d3d10core.dll", L"d3d9.dll"})
+        if (_wcsicmp(base, name) == 0) return true;
+    return false;
+}
+// A module whose hooks may sit between a translator and us: this one, OptiScaler, OpenRR.
+bool is_peer_or_wrapper_module(HMODULE m) {
+    if (!m) return false;
+    if (m == g_self || m == g_opti) return true;
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(m, path, DWORD(std::size(path)));
+    if (len == 0 || len >= std::size(path)) return false;
+    const wchar_t* base = path;
+    for (const wchar_t* c = path; *c; ++c)
+        if (*c == L'\\' || *c == L'/') base = c + 1;
+    return _wcsnicmp(base, L"openrr-amd", 10) == 0;
+}
+// The Vulkan loader's modules a call passes on its way (vulkan-1.dll, winevulkan.dll; by their own file names): skipped
+// in in_translator's walk.
+bool is_vulkan_loader_module(HMODULE m) {
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = m ? GetModuleFileNameW(m, path, DWORD(std::size(path))) : 0;
+    if (len == 0 || len >= std::size(path)) return false;
+    const wchar_t* base = path;
+    for (const wchar_t* c = path; *c; ++c)
+        if (*c == L'\\' || *c == L'/') base = c + 1;
+    return _wcsicmp(base, L"vulkan-1.dll") == 0 || _wcsicmp(base, L"winevulkan.dll") == 0;
+}
+// Whether `address` (a vkCreateDevice caller) is in vkd3d-proton's or DXVK's modules. A call can come through OptiScaler's
+// hook (it hands out its vkCreateDevice through vkGetInstanceProcAddr and passes the game's call on - it makes no device
+// of its own), OpenRR's or ours: then the first caller up the stack that is none of those, nor the Vulkan loader, decides.
 bool in_translator(void* address) {
     HMODULE m = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(address), &m) || !m)
         return false;
-    for (const wchar_t* name : {L"d3d12core.dll", L"d3d12.dll", L"d3d11.dll", L"dxgi.dll", L"d3d10core.dll", L"d3d9.dll"})
-        if (HMODULE t = GetModuleHandleW(name); t && t == m) return true;
+    if (is_translator_module(m)) return true;
+    if (!is_peer_or_wrapper_module(m) && !is_vulkan_loader_module(m)) return false;
+    void* frames[16]{};
+    const USHORT count = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
+    for (USHORT i = 0; i < count; ++i) {
+        HMODULE fm = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(frames[i]), &fm) || !fm)
+            continue;
+        if (is_peer_or_wrapper_module(fm) || is_vulkan_loader_module(fm)) continue;
+        return is_translator_module(fm);
+    }
     return false;
 }
 std::mutex g_devices_lock;
 std::vector<SeenDevice> g_devices;                       // the devices made, oldest first
+// OpenRR's own Vulkan instances (application name "openrr...", as OpenRR itself tells its own from the game's), their
+// physical devices and devices: not the game's - no extensions added, not recorded, their queues not either, nothing
+// of NR's on them (g_devices_lock; g_internal_any: one was ever made).
+std::unordered_set<VkInstance> g_internal_instances;
+std::unordered_map<VkPhysicalDevice, VkInstance> g_internal_physical_instance;
+std::unordered_map<VkInstance, PFN_vkCreateDevice> g_internal_create_device_procs;
+std::unordered_set<VkDevice> g_internal_devices;
+std::atomic<bool> g_internal_any{false};
+bool is_internal_vk_app(const VkInstanceCreateInfo* ci) {
+    return ci && ci->pApplicationInfo && ci->pApplicationInfo->pApplicationName &&
+           _strnicmp(ci->pApplicationInfo->pApplicationName, "openrr", 6) == 0;
+}
+bool is_internal_vk_instance(VkInstance instance) {
+    if (!instance || !g_internal_any.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> guard(g_devices_lock);
+    return g_internal_instances.count(instance) != 0;
+}
+bool is_internal_vk_device(VkDevice device) {
+    if (!device || !g_internal_any.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> guard(g_devices_lock);
+    return g_internal_devices.count(device) != 0;
+}
 // The device NGX's Vulkan init was given (OptiScaler's NVSDK_NGX_VULKAN_Init forms): the device of a game
 // whose vkCreateDevice ran before this module was loaded (0.0.7 took its device from there) - g_devices_lock
 SeenDevice g_ngx_vk;
@@ -2952,15 +6223,39 @@ using PFN_VkInitProject = NVSDK_NGX_Result(NR_NGX_MSABI*)(const char*, int, cons
 // the chaos / fallback gate NR_TEST_DEVICE_UNSEEN found NR not running.)
 PFN_VkInit real_vk_init[3] = {};
 PFN_VkInitProject real_vk_init_project[2] = {};
-void note_ngx_vk(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
+// A module that is not the game when it calls NGX's Vulkan Init: a peer or wrapper, the loader, Streamline / NGX /
+// XeSS / FidelityFX middleware, a translation layer or the system's D3D modules (sl.common.dll calls it in BG3).
+bool is_ngx_vk_middleware(HMODULE m) {
+    if (!m || is_peer_or_wrapper_module(m) || is_vulkan_loader_module(m)) return true;
+    wchar_t path[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(m, path, DWORD(std::size(path)));
+    if (len == 0 || len >= std::size(path)) return false;
+    std::wstring name(path, len);
+    if (const size_t slash = name.find_last_of(L"\\/"); slash != std::wstring::npos) name = name.substr(slash + 1);
+    for (wchar_t& c : name) c = wchar_t(std::towlower(c));
+    for (const wchar_t* prefix : {L"sl.", L"nvngx", L"_nvngx", L"libxess", L"ffx_", L"amd_fidelityfx", L"dxvk", L"vkd3d"})
+        if (name.rfind(prefix, 0) == 0) return true;
+    if (name.find(L"fidelityfx") != std::wstring::npos) return true;
+    for (const wchar_t* exact : {L"dxgi.dll", L"d3d10.dll", L"d3d10_1.dll", L"d3d10core.dll", L"d3d11.dll", L"d3d12.dll", L"d3d12core.dll"})
+        if (name == exact) return true;
+    return false;
+}
+void note_ngx_vk(VkInstance instance, VkPhysicalDevice physical, VkDevice device, void* caller = nullptr) {
     if (!instance || !physical || !device) return;
+    if (caller) {
+        HMODULE cm = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(caller), &cm) &&
+            cm && !is_ngx_vk_middleware(cm))
+            g_ngx_vk_client.store(cm, std::memory_order_release);
+    }
     std::lock_guard<std::mutex> guard(g_devices_lock);
     g_ngx_vk.instance = instance; g_ngx_vk.physical = physical; g_ngx_vk.device = device;
 }
 template <int K>
 NVSDK_NGX_Result NR_NGX_MSABI hk_vk_init(unsigned long long app, const wchar_t* path, VkInstance instance, VkPhysicalDevice physical,
                                         VkDevice device, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
-    note_ngx_vk(instance, physical, device);
+    note_ngx_vk(instance, physical, device, __builtin_return_address(0));
     return real_vk_init[K](app, path, instance, physical, device, a, b, c, d);
 }
 template <int K>
@@ -2968,7 +6263,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_init_project(const char* project, int engine
                                                 VkInstance instance, VkPhysicalDevice physical, VkDevice device, uintptr_t a,
                                                 uintptr_t b, uintptr_t c, uintptr_t d) {
     g_ngx_engine.store(engine);
-    note_ngx_vk(instance, physical, device);
+    note_ngx_vk(instance, physical, device, __builtin_return_address(0));
     return real_vk_init_project[K](project, engine, version, path, instance, physical, device, a, b, c, d);
 }
 
@@ -2996,6 +6291,24 @@ VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysica
                        const VkAllocationCallbacks* a, VkDevice* out, void* caller) {
     nr::pe::watchdog::Phase phase("the game's vkCreateDevice (int4 extensions)");
     struct Inside { Inside() { ++t_in_create; } ~Inside() { --t_in_create; } } inside;
+    if (g_internal_any.load(std::memory_order_acquire)) {   // OpenRR's own device: passed straight through, kept apart
+        bool internal = false;
+        {
+            std::lock_guard<std::mutex> guard(g_devices_lock);
+            internal = (instance && g_internal_instances.count(instance) != 0) ||
+                       (phys && g_internal_physical_instance.count(phys) != 0);
+        }
+        if (internal) {
+            const VkResult r = create(phys, ci, a, out);
+            if (r == VK_SUCCESS && out && *out) {
+                std::lock_guard<std::mutex> guard(g_devices_lock);
+                g_internal_devices.insert(*out);
+            }
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) log("[nr] OpenRR's own vkCreateDevice: passed through as it is (not the game's device)");
+            return r;
+        }
+    }
     VkDeviceCreateInfo patched = *ci;
     std::unique_ptr<nr::DeviceFeatures> features;
     std::vector<const char*> ext;
@@ -3053,6 +6366,8 @@ VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysica
         d.physical = phys;
         d.device = *out;
         d.translator = in_translator(caller);
+        log("[nr] the game's vkCreateDevice: %s", d.translator ? "a D3D translator's device (vkd3d-proton / DXVK)"
+                                                               : "a device of the game's own");
         bool maintenance = false;
         for (uint32_t i = 0; i < patched.enabledExtensionCount; ++i)
             maintenance |= !std::strcmp(patched.ppEnabledExtensionNames[i], VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) ||
@@ -3067,6 +6382,7 @@ VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysica
         }
         nr::asi::hudcap::vk_device(*out, d.translator);   // HUD FIX's capture: its creations followed (not a translator's)
         std::lock_guard<std::mutex> guard(g_devices_lock);
+        g_internal_devices.erase(*out);   // (a handle one of OpenRR's devices had)
         // the instance that listed this physical device (vkEnumeratePhysicalDevices), else the one the wrapped
         // vkGetInstanceProcAddr was last asked of
         const auto it = g_physical_instance.find(phys);
@@ -3078,12 +6394,76 @@ VkResult create_device(PFN_vkCreateDevice create, VkInstance instance, VkPhysica
 
 VKAPI_ATTR VkResult VKAPI_CALL hk_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
                                                 const VkAllocationCallbacks* a, VkDevice* out) {
-    return create_device(g_next_create_device.load(), g_create_instance.load(), phys, ci, a, out, __builtin_return_address(0));
+    PFN_vkCreateDevice next = g_next_create_device.load();
+    if (t_in_create) return next ? next(phys, ci, a, out) : VK_ERROR_INITIALIZATION_FAILED;
+    return create_device(next, g_create_instance.load(), phys, ci, a, out, __builtin_return_address(0));
 }
 VKAPI_ATTR VkResult VKAPI_CALL hk_export_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
                                                        const VkAllocationCallbacks* a, VkDevice* out) {
     if (t_in_create) return real_export_create(phys, ci, a, out);
     return create_device(real_export_create, VK_NULL_HANDLE, phys, ci, a, out, __builtin_return_address(0));
+}
+// vkCreateDevice as an OpenRR instance's vkGetInstanceProcAddr hands it out (hk_gipa): straight on, the device kept apart.
+VKAPI_ATTR VkResult VKAPI_CALL hk_internal_create_device(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci,
+                                                         const VkAllocationCallbacks* a, VkDevice* out) {
+    PFN_vkCreateDevice next = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_devices_lock);
+        if (phys)
+            if (const auto pit = g_internal_physical_instance.find(phys); pit != g_internal_physical_instance.end())
+                if (const auto cit = g_internal_create_device_procs.find(pit->second); cit != g_internal_create_device_procs.end())
+                    next = cit->second;
+        if (!next && g_internal_create_device_procs.size() == 1) next = g_internal_create_device_procs.begin()->second;
+    }
+    if (!next) next = real_export_create;
+    if (!next) return VK_ERROR_INITIALIZATION_FAILED;
+    struct Inside { Inside() { ++t_in_create; } ~Inside() { --t_in_create; } } inside;
+    const VkResult r = next(phys, ci, a, out);
+    if (r == VK_SUCCESS && out && *out) {
+        std::lock_guard<std::mutex> guard(g_devices_lock);
+        g_internal_devices.insert(*out);
+    }
+    return r;
+}
+// winevulkan's vkCreateInstance / vkDestroyInstance (exports, detoured beside vkCreateDevice): passed straight through;
+// only OpenRR's instances (by their name) are noted, and dropped when they go - nothing else is recorded.
+PFN_vkCreateInstance real_export_create_instance = nullptr;
+PFN_vkDestroyInstance real_export_destroy_instance = nullptr;
+VKAPI_ATTR VkResult VKAPI_CALL hk_export_create_instance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* a,
+                                                         VkInstance* out) {
+    const VkResult r = real_export_create_instance(ci, a, out);
+    if (r == VK_SUCCESS && out && *out && is_internal_vk_app(ci)) {
+        {
+            std::lock_guard<std::mutex> guard(g_devices_lock);
+            g_internal_instances.insert(*out);
+            g_internal_any.store(true, std::memory_order_release);
+        }
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            log("[nr] OpenRR's own Vulkan instance (%s): kept apart - its devices are not the game's",
+                ci->pApplicationInfo->pApplicationName);
+    } else if (r == VK_SUCCESS && out && *out && g_internal_any.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> guard(g_devices_lock);
+        g_internal_instances.erase(*out);   // (a handle one of OpenRR's had)
+    }
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL hk_export_destroy_instance(VkInstance instance, const VkAllocationCallbacks* a) {
+    if (instance && g_internal_any.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> guard(g_devices_lock);
+        if (g_internal_instances.erase(instance)) {
+            g_internal_create_device_procs.erase(instance);
+            for (auto it = g_internal_physical_instance.begin(); it != g_internal_physical_instance.end();)
+                if (it->second == instance) it = g_internal_physical_instance.erase(it);
+                else ++it;
+        }
+    }
+    real_export_destroy_instance(instance, a);
+}
+bool is_own_create_device(PFN_vkVoidFunction f) {   // (a GetInstanceProcAddr answer that is ours: never stored as the next)
+    return f == reinterpret_cast<PFN_vkVoidFunction>(&hk_create_device) ||
+           f == reinterpret_cast<PFN_vkVoidFunction>(&hk_export_create_device) ||
+           f == reinterpret_cast<PFN_vkVoidFunction>(&hk_internal_create_device);
 }
 // The game's vkDestroyDevice (winevulkan's export, detoured beside vkCreateDevice): the device leaves the record, and
 // when NR's Vulkan route runs on it everything of ours on it goes first, while it is still there (vk_route_teardown).
@@ -3092,8 +6472,22 @@ void end_receipts(VkDevice device);
 PFN_vkDestroyDevice real_destroy_device = nullptr;
 bool g_destroy_hooked = false;
 void forget_queues(VkDevice device);   // the game's queue records (below, with their hooks)
+namespace pace { void forget_device(VkDevice device); }
 VKAPI_ATTR void VKAPI_CALL hk_destroy_device(VkDevice device, const VkAllocationCallbacks* a) {
+    if (device && g_internal_any.load(std::memory_order_acquire)) {   // OpenRR's own device: nothing of NR's was on it
+        bool internal = false;
+        {
+            std::lock_guard<std::mutex> guard(g_devices_lock);
+            internal = g_internal_devices.erase(device) != 0;
+        }
+        if (internal) {
+            nr::pe::vkdevice::forget_device(device);   // (as the Windows .asi: the ReShade route's records of it too)
+            real_destroy_device(device, a);
+            return;
+        }
+    }
     if (device) {
+        pace::forget_device(device);
         nr::pe::menu::vulkan_forget(device);
         vk_route_teardown(device);
         forget_queues(device);
@@ -3110,14 +6504,30 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_enumerate_physical(VkInstance instance, uint32
     const VkResult r = real_enumerate_physical(instance, n, list);
     if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && list && n) {
         std::lock_guard<std::mutex> guard(g_devices_lock);
-        for (uint32_t i = 0; i < *n; ++i) g_physical_instance[list[i]] = instance;
+        if (g_internal_any.load(std::memory_order_acquire) && g_internal_instances.count(instance)) {   // OpenRR's
+            for (uint32_t i = 0; i < *n; ++i) g_internal_physical_instance[list[i]] = instance;
+            return r;
+        }
+        for (uint32_t i = 0; i < *n; ++i) {
+            g_physical_instance[list[i]] = instance;
+            if (!g_internal_physical_instance.empty()) g_internal_physical_instance.erase(list[i]);   // (a handle OpenRR's had)
+        }
     }
     return r;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL hk_gipa(VkInstance instance, const char* name) {
     const PFN_vkVoidFunction f = real_gipa(instance, name);
+    if (f && name && !std::strcmp(name, "vkCreateDevice") && is_internal_vk_instance(instance)) {   // OpenRR's
+        if (is_own_create_device(f)) return f;
+        {
+            std::lock_guard<std::mutex> guard(g_devices_lock);
+            g_internal_create_device_procs[instance] = reinterpret_cast<PFN_vkCreateDevice>(f);
+        }
+        return reinterpret_cast<PFN_vkVoidFunction>(&hk_internal_create_device);
+    }
     if (f && name && !std::strcmp(name, "vkCreateDevice")) {
+        if (is_own_create_device(f)) return f;
         g_next_create_device.store(reinterpret_cast<PFN_vkCreateDevice>(f));
         if (instance) g_create_instance.store(instance);
         return reinterpret_cast<PFN_vkVoidFunction>(&hk_create_device);
@@ -3154,11 +6564,11 @@ void forget_queues(VkDevice device) {
 }
 VKAPI_ATTR void VKAPI_CALL hk_get_queue(VkDevice device, uint32_t family, uint32_t index, VkQueue* out) {
     real_get_queue(device, family, index, out);
-    if (out) record_queue(device, *out, family);
+    if (out && !is_internal_vk_device(device)) record_queue(device, *out, family);
 }
 VKAPI_ATTR void VKAPI_CALL hk_get_queue2(VkDevice device, const VkDeviceQueueInfo2* info, VkQueue* out) {
     real_get_queue2(device, info, out);
-    if (out && info) record_queue(device, *out, info->queueFamilyIndex);
+    if (out && info && !is_internal_vk_device(device)) record_queue(device, *out, info->queueFamilyIndex);
 }
 
 void hook_device_creation() {
@@ -3178,6 +6588,13 @@ void hook_device_creation() {
         MH_EnableHook(gipa) != MH_OK)
         log("[nr] winevulkan.dll's vkGetInstanceProcAddr could not be hooked: the int4 network's device extensions are "
             "not added");
+    // OpenRR's own instances (by name; passed straight through)
+    for (auto [name, detour, real] : {std::tuple{"vkCreateInstance", reinterpret_cast<void*>(&hk_export_create_instance), reinterpret_cast<void**>(&real_export_create_instance)},
+                                      std::tuple{"vkDestroyInstance", reinterpret_cast<void*>(&hk_export_destroy_instance), reinterpret_cast<void**>(&real_export_destroy_instance)}}) {
+        void* fn = reinterpret_cast<void*>(GetProcAddress(m, name));
+        if (!fn || MH_CreateHook(fn, detour, real) != MH_OK || MH_EnableHook(fn) != MH_OK)
+            log("[nr] winevulkan.dll's %s could not be hooked: OpenRR's own Vulkan devices are not told from the game's", name);
+    }
     void* create = reinterpret_cast<void*>(GetProcAddress(m, "vkCreateDevice"));
     void* enumerate = reinterpret_cast<void*>(GetProcAddress(m, "vkEnumeratePhysicalDevices"));
     void* destroy = reinterpret_cast<void*>(GetProcAddress(m, "vkDestroyDevice"));
@@ -3439,13 +6856,16 @@ nr::asi::VkCopySide copy_side(const NVSDK_NGX_Resource_VK* r, VkImageLayout layo
 // cannot write is taken into 32-bit float RGBA (a guide's copy; not the colour or the output, kept in their format).
 bool copy_in(VkCommandBuffer cmd, const NVSDK_NGX_Resource_VK* r, VkImageLayout layout, VkImageUsageFlags usage,
              uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, OwnImage& dst, VkImageLayout dst_end, bool wide = false,
-             bool written = false) {
+             bool written = false, uint32_t cap_w = 0, uint32_t cap_h = 0) {
+    // (a dynamic resolution) `dst` made at cap_w x cap_h (at least w x h): one image for every region size, the region at its origin
+    const uint32_t aw = std::max(w, cap_w), ah = std::max(h, cap_h);
     const auto& v = r->Resource.ImageViewInfo;
+    if (!rect_fits(sx, sy, w, h, v.Width, v.Height)) return false;
     const VkFormat format = VkFormat(v.Format);
     const VkImage game = reinterpret_cast<VkImage>(v.Image);
     const bool depth = depth_format(format);
     if (plain_view(r) && (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {   // (usage not known: the program, as 0.0.7)
-        if (!ensure_image(dst, format, w, h, depth)) return false;
+        if (!ensure_image(dst, format, aw, ah, depth)) return false;
         const VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         vk_barrier_at(cmd, game, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout_aspect(format), 0, 0);
         vk_barrier_at(cmd, dst.image, dst.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspect, 0, 0);
@@ -3464,7 +6884,7 @@ bool copy_in(VkCommandBuffer cmd, const NVSDK_NGX_Resource_VK* r, VkImageLayout 
     const bool sampled = usage ? (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 : !written;
     if (!sampled && !(usage ? (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 : written)) return false;
     const VkFormat to = depth ? VK_FORMAT_R32_SFLOAT : format;
-    if (!ensure_image(dst, to, w, h) && !(wide && ensure_image(dst, VK_FORMAT_R32G32B32A32_SFLOAT, w, h))) return false;
+    if (!ensure_image(dst, to, aw, ah) && !(wide && ensure_image(dst, VK_FORMAT_R32G32B32A32_SFLOAT, aw, ah))) return false;
     static bool said = false;
     if (!said) {
         said = true;
@@ -3557,10 +6977,12 @@ template<class Submit> VkResult tracked_submit(VkQueue q, VkFence game, const st
     }
     receipts::submitted(receipt);
     for (const auto& t : tickets) t->submitted(receipt ? std::function<bool()>([receipt] { return receipts::done(receipt); }) : std::function<bool()>{});
+    if (!receipt && !tickets.empty()) { static std::atomic<bool> said{false}; if (!said.exchange(true)) log("[nr] Vulkan: a submission with NR's recordings got no completion fence: they are taken as finished by the time rule (64 later submissions and 2 s; no completion proof)"); }
     for (VkSemaphore sem : sems) receipts::used(device, sem, receipt);
     return result;
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_submit(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence f) {
+    pace::submitted(q);
     if (t_submit_depth) return real_queue_submit[I](q, n, s, f);
     SubmitDepth depth;
     QueueHold hold(q);
@@ -3591,9 +7013,11 @@ VkResult tracked_submit2(PFN_vkQueueSubmit2 submit, PFN_vkQueueSubmit fallback, 
     return tracked_submit(q, f, tickets, sems, [&](VkFence fence) { return submit(q, n, s, fence); }, fallback);
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_submit2(VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f) {
+    pace::submitted(q);
     return tracked_submit2(real_queue_submit2[I], real_queue_submit[I] ? real_queue_submit[I] : real_queue_submit[0], q, n, s, f);
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_submit2_khr(VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f) {
+    pace::submitted(q);
     return tracked_submit2(real_queue_submit2_khr[I], real_queue_submit[I] ? real_queue_submit[I] : real_queue_submit[0], q, n, s, f);
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_wait_idle(VkQueue q) {
@@ -3603,15 +7027,32 @@ template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_wait_idle(VkQueue q) {
 // The Present layers of a native Vulkan game from the lowest present hook (null: the present as it came); see the
 // Vulkan Present section.
 thread_local VkResult t_present_failure = VK_SUCCESS;
+// the game's present served in front of OptiScaler's detour (nr_vk_front_present), on its way down through the detour:
+// it reaches the lowest hook from OptiScaler's module, still the game's frame end (taken there once)
+thread_local bool t_front_game = false;
 const VkPresentInfoKHR* vk_present_bottom(VkQueue q, const VkPresentInfoKHR* p, void* caller);
 VkResult present_receipt(PFN_vkQueuePresentKHR present, VkQueue q, const VkPresentInfoKHR* p);
+bool game_caller(void* address);
+namespace pace { bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkResult* out); }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_present(VkQueue q, const VkPresentInfoKHR* p) {
     nr::pe::watchdog::beat();   // a Vulkan game's frame (it has no DXGI Present)
     t_present_failure = VK_SUCCESS;
+    // a Vulkan game's own present ends its frame (Anti-Latency / even frame pacing); D3D games' frames end at their DXGI Present
+    const bool front = t_front_game;
+    t_front_game = false;
+    const bool vk_game = pace::api.load() != 1 && (front || game_caller(__builtin_return_address(0)));
     if (const VkPresentInfoKHR* mine = vk_present_bottom(q, p, __builtin_return_address(0))) p = mine;
     if (t_present_failure < 0) return t_present_failure;
-    QueueHold hold(q);
-    return present_receipt(real_queue_present[I], q, p);
+    if (vk_game) pace::frame_end(2);
+    VkResult r = VK_SUCCESS;
+    // (not under the queue's lock: take() may wait for the presents it holds, which the pacer presents under that lock -
+    // an earlier build deadlocked there when both switches went off)
+    if (!pace::take(q, p, real_queue_present[I], &r)) {
+        QueueHold hold(q);
+        r = present_receipt(real_queue_present[I], q, p);
+    }
+    if (vk_game) pace::limiter(2);
+    return r;
 }
 template <int I> VKAPI_ATTR VkResult VKAPI_CALL hk_queue_bind_sparse(VkQueue q, uint32_t n, const VkBindSparseInfo* b, VkFence f) {
     QueueHold hold(q);
@@ -3711,7 +7152,8 @@ bool vk_route_ready(VkDevice wanted) {
         const bool unseen = test_device_unseen();
         for (auto it = g_devices.rbegin(); !unseen && it != g_devices.rend() && !g_vk.dev.device; ++it)
             if (wanted ? it->device == wanted : !it->translator) g_vk.dev = *it;
-        if (!unseen && !g_vk.dev.device && !wanted && !g_devices.empty()) g_vk.dev = g_devices.back();
+        // (none of the game's own: the device NGX's Vulkan init was given, below, before the newest of any)
+        if (!unseen && !g_vk.dev.device && !wanted && !g_devices.empty() && !g_ngx_vk.device) g_vk.dev = g_devices.back();
         // its creation not seen (this module loaded after it): the device NGX's Vulkan init was given, its queue the
         // first of a graphics family (the game's queues are not known: the one nearly every game makes)
         if (!g_vk.dev.device && g_ngx_vk.device && (!wanted || wanted == g_ngx_vk.device)) {
@@ -3796,11 +7238,14 @@ bool vk_route_ready(VkDevice wanted) {
 }
 
 struct VkLayerState {
+    OwnImage pq[3];
+    uint32_t pq_index = 0;
     nr::pe::Processing processing = nr::pe::Processing::kRenoDX;
     Feature* nr[2] = {};                    // the model's feature for each placement: 0 after, 1 before
     nr::asi::Wilsjo2VkOwner* w2[2] = {};    // wilsjo2: its state for each placement
 };
 void vk_layer_release(VkLayerState& l) {
+    for (auto& p : l.pq) retire_image(p);
     for (Feature*& f : l.nr)
         if (f) { nr::dlssnr::release_vk(f); f = nullptr; }
     for (nr::asi::Wilsjo2VkOwner*& o : l.w2)
@@ -3827,6 +7272,13 @@ struct VkFrame {
 };
 
 struct VkTracked {
+    OwnImage tool_input[3];
+    nr::frame_pair::History tool_history;
+    void clear_tool_inputs() {
+        if (!tool_history.width) return;
+        for (auto& input : tool_input) retire_image(input);
+        tool_history = {};
+    }
     OwnImage hold_guides[3];
     VkFrame hold_input;
     nr::asi::Wilsjo2VkFrame hold_w2;
@@ -3841,6 +7293,9 @@ struct VkTracked {
     std::map<int, VkLayerState> layers;
     uint64_t chain_version = 0;
     OwnImage copy, out_copy;
+    // (a dynamic resolution) the region size the copy was last used at, and whether it has moved: then made at the colour's extent
+    uint32_t copy_w = 0, copy_h = 0;
+    bool copy_drs = false;
     OwnImage guides[3];                 // depth, motion, exposure where read through their views (vk_plain_guides)
     OwnImage out_whole;                 // the output where it cannot be used in place (run_after_vk)
     OwnImage inspect_off, inspect_on;   // [Inspect]: the frame before the compared layers, and after them
@@ -3860,6 +7315,7 @@ void vk_forget(VkTracked& t) {
     retire_image(t.out_copy);
     for (auto& im : t.guides) retire_image(im);
     retire_image(t.out_whole);
+    t.clear_tool_inputs();
     retire_image(t.inspect_off);
     retire_image(t.inspect_on);
     retire_image(t.hold);
@@ -3910,33 +7366,34 @@ void vk_route_teardown(VkDevice device) {
     g_vk = VkRoute{};   // a later Vulkan evaluate may start the route on the game's next device
 }
 
-void vk_track(NVSDK_NGX_Handle** out, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter* p, VkDevice device) {
+void vk_track(NVSDK_NGX_Handle** out, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter* p, VkDevice device,
+              CreateBlock block) {
+    create_block_after(block, p);
     std::lock_guard<std::mutex> guard(g_lock);
     VkTracked& t = g_vk_features[(*out)->Id];
     vk_forget(t);
     t = VkTracked{};
     t.feature = int(feature);
     t.device = device;
-    t.create = create_sizes(p);
+    t.create = block.sizes;
     if (device) g_vk_created_on = device;
-    int flags = 0;
-    if (p && p->Get("DLSS.Feature.Create.Flags", &flags) == NVSDK_NGX_Result_Success) {
-        t.flags = uint32_t(flags);
-        t.flags_known = true;
-    }
+    t.flags = block.flags;
+    t.flags_known = block.flags_known;
     log("[nr] OptiScaler Vulkan feature %u made: NGX feature %d, flags 0x%x%s", (*out)->Id, int(feature), t.flags,
         t.flags_known ? "" : " (not given)");
 }
 NVSDK_NGX_Result NR_NGX_MSABI hk_vk_create1(VkDevice dev, VkCommandBuffer cmd, NVSDK_NGX_Feature feature,
                                            NVSDK_NGX_Parameter* p, NVSDK_NGX_Handle** out) {
+    const CreateBlock block = create_block_before(p);
     const NVSDK_NGX_Result r = real_vk_create1(dev, cmd, feature, p, out);
-    if (r == NVSDK_NGX_Result_Success && out && *out) vk_track(out, feature, p, dev);
+    if (r == NVSDK_NGX_Result_Success && out && *out) vk_track(out, feature, p, dev, block);
     return r;
 }
 NVSDK_NGX_Result NR_NGX_MSABI hk_vk_create(VkCommandBuffer cmd, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter* p,
                                           NVSDK_NGX_Handle** out) {
+    const CreateBlock block = create_block_before(p);
     const NVSDK_NGX_Result r = real_vk_create(cmd, feature, p, out);
-    if (r == NVSDK_NGX_Result_Success && out && *out) vk_track(out, feature, p, VK_NULL_HANDLE);
+    if (r == NVSDK_NGX_Result_Success && out && *out) vk_track(out, feature, p, VK_NULL_HANDLE, block);
     return r;
 }
 NVSDK_NGX_Result NR_NGX_MSABI hk_vk_release(NVSDK_NGX_Handle* h) {
@@ -4007,11 +7464,11 @@ uint32_t optiscaler_init_flags(uint32_t flags) {
     const ULONGLONG now = GetTickCount64();
     if (!read || now - read >= 5000) {
         read = now;
-        char path[MAX_PATH + 32];
+        char path[MAX_PATH * 4 + 32];
         std::snprintf(path, sizeof path, "%s\\OptiScaler.ini", nr::pe::module_folder());
         for (int i = 0; i < 4; ++i) {
             char v[16] = {};
-            GetPrivateProfileStringA("InitFlags", kKeys[i].name, "", v, sizeof v, path);
+            nr::u8::profile("InitFlags", kKeys[i].name, "", v, sizeof v, path);
             forced[i] = _stricmp(v, "true") == 0 ? 1 : _stricmp(v, "false") == 0 ? 0 : -1;
         }
     }
@@ -4030,7 +7487,9 @@ bool read_vk_frame(const NVSDK_NGX_Parameter* p, const VkTracked& t, VkFrame& f)
     f.depth = vk_resource(p, "Depth", "DLSSD.Depth");
     f.motion = vk_resource(p, "MotionVectors", "DLSSD.MotionVectors");
     f.exposure = vk_resource(p, "ExposureTexture", nullptr);
-    for (const NVSDK_NGX_Resource_VK* r : {f.color, f.output, f.depth, f.motion})
+    if (!f.depth && !reuse_needs_vectors_only()) return false;
+    if (f.depth && (f.depth->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW || !f.depth->Resource.ImageViewInfo.Image)) return false;
+    for (const NVSDK_NGX_Resource_VK* r : {f.color, f.output, f.motion})
         if (!r || r->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW || !r->Resource.ImageViewInfo.Image) return false;
     if (f.exposure && (f.exposure->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW || !f.exposure->Resource.ImageViewInfo.Image))
         f.exposure = nullptr;
@@ -4061,14 +7520,13 @@ bool read_frame_dims(const NVSDK_NGX_Parameter* p, VkFrame& f, const CreateSizes
     const auto& oi = f.output->Resource.ImageViewInfo;
     f.render_w = f.subrect_w = get_uint(p, "DLSS.Render.Subrect.Dimensions.Width");
     f.render_h = f.subrect_h = get_uint(p, "DLSS.Render.Subrect.Dimensions.Height");
-    if (!f.render_w || !f.render_h) {   // as read_frame: the evaluate's, the create block's, the colour's
-        f.render_w = get_uint(p, "Width", create.in_w ? create.in_w : ci.Width);
-        f.render_h = get_uint(p, "Height", create.in_h ? create.in_h : ci.Height);
-    }
+    if (!f.render_w || !f.render_h)   // as read_frame
+        evaluate_render_size(p, create, ci.Width, ci.Height, &f.render_w, &f.render_h);
     f.color_x = get_uint(p, "DLSS.Input.Color.Subrect.Base.X");
     f.color_y = get_uint(p, "DLSS.Input.Color.Subrect.Base.Y");
-    f.out_x = get_uint(p, "DLSS.Output.Subrect.Base.X");
-    f.out_y = get_uint(p, "DLSS.Output.Subrect.Base.Y");
+    if (!ci.Width || !ci.Height) return false;
+    f.out_x = create.out_subrects != 0 ? get_uint(p, "DLSS.Output.Subrect.Base.X") : 0;   // (as read_frame)
+    f.out_y = create.out_subrects != 0 ? get_uint(p, "DLSS.Output.Subrect.Base.Y") : 0;
     output_size(p, create, oi.Width, oi.Height, &f.out_w, &f.out_h);
     if (!f.out_w || !f.out_h) { f.out_w = oi.Width; f.out_h = oi.Height; }
     if (f.out_x >= oi.Width || f.out_y >= oi.Height) { f.out_x = f.out_y = 0; }
@@ -4077,7 +7535,7 @@ bool read_frame_dims(const NVSDK_NGX_Parameter* p, VkFrame& f, const CreateSizes
     f.depth_rect = {get_uint(p, "DLSS.Input.Depth.Subrect.Base.X"), get_uint(p, "DLSS.Input.Depth.Subrect.Base.Y"), f.render_w,
                     f.render_h};
     const bool low_res_mv = !f.flags_known || (f.flags & kFlagMvLowRes) != 0;
-    f.motion_rect = {get_uint(p, "DLSS.Input.MV.SubrectBase.X"), get_uint(p, "DLSS.Input.MV.SubrectBase.Y"),
+    f.motion_rect = {get_uint(p, "DLSS.Input.MV.Subrect.Base.X"), get_uint(p, "DLSS.Input.MV.Subrect.Base.Y"),
                      low_res_mv ? f.render_w : f.out_w, low_res_mv ? f.render_h : f.out_h};
     if (!low_res_mv && f.motion) {   // display-size vectors declared that the image cannot hold: the part it holds (0.0.7's)
         const auto& mi = f.motion->Resource.ImageViewInfo;
@@ -4145,6 +7603,7 @@ nr::asi::Wilsjo2VkImage w2_image(const NVSDK_NGX_Resource_VK* r, VkImageLayout l
     return out;
 }
 Rect vk_guide_subrect(const NVSDK_NGX_Resource_VK* r, uint32_t want_w, uint32_t want_h, uint32_t x, uint32_t y) {
+    if (!r) return {};
     const uint32_t aw = r->Resource.ImageViewInfo.Width, ah = r->Resource.ImageViewInfo.Height;
     Rect out;
     out.x = std::min(x, aw);
@@ -4176,7 +7635,7 @@ nr::asi::Wilsjo2VkFrame wilsjo2_vk_frame(const NVSDK_NGX_Parameter* p, const VkF
     w.depth_rect = vk_guide_subrect(f.depth, f.subrect_w, f.subrect_h, get_uint(p, "DLSS.Input.Depth.Subrect.Base.X"),
                                     get_uint(p, "DLSS.Input.Depth.Subrect.Base.Y"));
     w.motion_rect = vk_guide_subrect(f.motion, low_res_mv ? f.subrect_w : f.out_w, low_res_mv ? f.subrect_h : f.out_h,
-                                     get_uint(p, "DLSS.Input.MV.SubrectBase.X"), get_uint(p, "DLSS.Input.MV.SubrectBase.Y"));
+                                     get_uint(p, "DLSS.Input.MV.Subrect.Base.X"), get_uint(p, "DLSS.Input.MV.Subrect.Base.Y"));
     return w;
 }
 // As wilsjo2_before_ok: the colour at origin 0 and a valid active extent (`aw` x `ah`).
@@ -4228,6 +7687,7 @@ void run_renodx_vk(VkCommandBuffer cmd, VkLayerState& ls, const Layer& layer, in
                                     f.motion_rect, (f.flags & kFlagDepthInverted) ? 1 : 0, f.reset || hold_released(row_number(layer)) ? 1 : 0,
                                     nr::dlssnr::Controls6{}, f.mv_x, f.mv_y);
     }
+    cmd = nr::pe::present_tail(cmd);   // (its network in our parts - nr::pe::PresentPieces: what follows, in the last)
     route::end_run();
     if (exposure)
         vk_barrier(cmd, reinterpret_cast<VkImage>(f.exposure->Resource.ImageViewInfo.Image), VK_IMAGE_LAYOUT_GENERAL,
@@ -4267,6 +7727,7 @@ void plan_layers_vk(VkTracked& t, const VkFrame& f, bool nr_on, const char* who,
     // layers run at the game's present only (never here).
     const bool w2_before_ok = wilsjo2_vk_before_ok(f, &plan.w2_aw, &plan.w2_ah);
     for (const Layer& l : chain->layers) {
+        if (refuse_reuse_placement(l)) continue;
         const bool wilsjo2 = l.cfg.processing == nr::pe::Processing::kWilsjo2;
         if (present_layer(l)) {
             plan.present = true;
@@ -4274,6 +7735,7 @@ void plan_layers_vk(VkTracked& t, const VkFrame& f, bool nr_on, const char* who,
             else layer_note(l, 2, 3, "waits for a Present of the game's");
             continue;
         }
+        if (!f.depth) { layer_note(l, l.cfg.placement == nr::pe::Placement::kBefore ? 1 : 0, 3, "the game did not supply depth"); continue; }
         if (wilsjo2 && (f.out_x || f.out_y)) {
             layer_note(l, 0, 3, "the output is a region away from the corner");
             continue;
@@ -4390,8 +7852,8 @@ nr::asi::Wilsjo2VkImage w2_of(const OwnImage& im) {
 // After the compared layers: `frame` (GENERAL) shown as [Inspect] asks - the frame before them (ApplyModel off), or
 // the comparison of before (t.inspect_off, taken by vk_inspect_copy) and now.
 void vk_inspect_show(VkCommandBuffer cmd, const nr::pe::InspectConfig& ic, VkTracked& t, VkImage frame, VkFormat format,
-                     uint32_t w, uint32_t h) {
-    OwnImage& off = t.inspect_off;
+                     uint32_t w, uint32_t h, OwnImage* paired = nullptr) {
+    OwnImage& off = paired ? *paired : t.inspect_off;
     if (!off.image || off.format != format || off.width != w || off.height != h) return;
     if (!ic.apply_model) {
         vk_barrier(cmd, off.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -4438,6 +7900,7 @@ void run_after_vk(VkCommandBuffer cmd, VkTracked& t2, const std::vector<const La
                                      // known" (usable_in_place: sampled only) - the copy was taken for not in place
                                      // again, and the layers never ran (10-27, vkinputs mip1 / nosrc after the upscaler)
         run_after_vk(cmd, t2, after, g, wf, nr_on, ic, final_here);
+        cmd = nr::pe::present_tail(cmd);
         if (!copy_out(cmd, t2.out_whole, f.output, f.output_layout, f.output_usage, 0, 0, gi.Width, gi.Height)) {
             static bool said_back = false;
             if (!said_back) { said_back = true; log("[nr] Vulkan route: the layers' answer could not be written back into the upscaler's output"); }
@@ -4458,6 +7921,7 @@ void run_after_vk(VkCommandBuffer cmd, VkTracked& t2, const std::vector<const La
         if (long(k) == held && ic.hold) vk_hold_inputs(cmd, t2, f, wf);
         if (inspect && k == ia) vk_inspect_copy(cmd, t2.inspect_off, output, VkFormat(oi.Format), oi.Width, oi.Height);
         run_after_one(cmd, t2, *l, f, wf, nr_on, output, whole);
+        cmd = nr::pe::present_tail(cmd);
         if (inspect && k == ib) vk_inspect_show(cmd, ic, t2, output, VkFormat(oi.Format), oi.Width, oi.Height);
     }
 }
@@ -4492,6 +7956,7 @@ void run_after_one(VkCommandBuffer cmd, VkTracked& t2, const Layer& layer, const
             vk_copy(cmd, output, f.out_x, f.out_y, t2.out_copy.image, 0, 0, f.out_w, f.out_h);
             vk_barrier(cmd, t2.out_copy.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
             run_renodx_vk(cmd, ls, *l, 0, f, own_ref(t2.out_copy), f.out_w, f.out_h);
+            cmd = nr::pe::present_tail(cmd);
             vk_barrier(cmd, t2.out_copy.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             vk_barrier(cmd, output, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             vk_copy(cmd, t2.out_copy.image, 0, 0, output, f.out_x, f.out_y, f.out_w, f.out_h);
@@ -4525,6 +7990,7 @@ void run_before_vk(VkCommandBuffer cmd, VkTracked& t, const std::vector<const La
         if (long(k) == held && ic.hold) vk_hold_inputs(cmd, t, f, wf);
         if (inspect && k == ia) vk_inspect_copy(cmd, t.inspect_off, frame, format, rw, rh);
         run_before_one(cmd, t, *l, f, wf, nr_on, copy, rw, rh);
+        cmd = nr::pe::present_tail(cmd);
         if (inspect && k == ib) vk_inspect_show(cmd, ic, t, frame, format, rw, rh);
     }
 }
@@ -4546,9 +8012,11 @@ void run_before_one(VkCommandBuffer cmd, VkTracked& t, const Layer& layer, const
             nr::asi::Wilsjo2VkImage target;
             target.image = reinterpret_cast<VkImage>(uintptr_t(copy.image)); target.format = VkFormat(copy.format);
             target.width = rw; target.height = rh; target.layout = VkImageLayout(copy.layout);
+            if (copy.width > rw || copy.height > rh) { target.extent_w = copy.width; target.extent_h = copy.height; }
             target.usage = VkImageUsageFlags(copy.usage);
             nr::asi::Wilsjo2VkFrame wr = wf;
             wr.reset = wr.reset || hold_released(row_number(*l));
+            wr.out_w = f.out_w; wr.out_h = f.out_h;
             nr::asi::wilsjo2_run_vk(cmd, *ls.w2[1], wr, l->w2, target, rw, rh, true);
         }
     }
@@ -4562,19 +8030,19 @@ void run_before_one(VkCommandBuffer cmd, VkTracked& t, const Layer& layer, const
 // These presents are the game's own (before OptiScaler's frame generation, where it has one): one game frame
 // a present, so no cadence (D3D12's present_layers counts DLSS-G's generated presents; none reach these).
 struct VkGuideSet {
+    uint32_t feature=0;
     nr::dlssnr::VkImageRef depth, motion;   // as the present reads them (filled by the route before the run)
     nr::asi::Wilsjo2VkFrame w2;             // the wilsjo2 view (its depth / motion = the images above)
     Rect depth_rect, motion_rect;
     bool inverted = false, reset = false;
     float mv_x = 1.0f, mv_y = 1.0f;
-    uint32_t render_w = 0, render_h = 0;    // the render extent, and whether the vectors are at it (HUD FIX's estimate)
-    bool low_res_mv = true;
     uint64_t serial = 0;                    // 0: empty
     uint64_t captured_at = 0;               // presents seen at the capture
     ULONGLONG captured_ms = 0;
     uint32_t out_w = 0, out_h = 0;          // the upscaler's output
 };
 struct VkPresentLayer {
+    uint8_t input_age=0;
     uint32_t w = 0, h = 0;                  // RenoDX: its feature's extent
     bool real_guides = false;
     uint64_t consumed = 0, consumed_present = 0;
@@ -4584,20 +8052,30 @@ struct VkPresentPath {
     const char* who = "";                   // the games, for the log
     VkTracked vk;                           // the layers' features (nr[0], w2[0]) and the [Inspect] images
     std::map<int, VkPresentLayer> layers;
-    VkGuideSet sets[kPresentGuideSets];
+    std::vector<VkGuideSet> sets = std::vector<VkGuideSet>(kPresentGuideSets);
     uint64_t presents = 0, serial = 0, chain_version = 0;
     OwnImage frame, hudless;                // this swap chain's copies
     OwnImage stage;                         // the blits' way in and out of an *_SRGB swap chain (its UNORM twin)
     OwnImage xfer;                          // the copy bridge's picture (a swap chain not shared with NR's family)
     bool said_xfer = false;
     OwnImage linear, encoded;               // wilsjo2's HDR10 finished picture (as D3D12's)
-    // HUD FIX (wilsjo2_hudfix.comp): the frame before the layers, the last one (the estimate's), the HUD's alpha and
-    // confidence (RG16F), the counts (R32_UINT 4 x 1)
-    OwnImage hud_back, hud_prev, hud_alpha, hud_stats;
-    bool hud_prev_valid = false, hud_fresh = true;
+    // HUD FIX (hudfix.comp): the frame before the layers and the counts (R32_UINT, kHudStatsW x kHudStatsH)
+    struct HudInput {
+        OwnImage back, clean, stats;
+        uint64_t tick=0, version=0;
+    };
+    HudInput hud_inputs[3];
+    uint64_t guide_history[3]{};
+    uint64_t hud_tick=0;
+    void clear_hud_inputs() {
+        for (auto& slot : hud_inputs) {
+            retire_image(slot.back); retire_image(slot.clean); retire_image(slot.stats);
+            slot={};
+        }
+        std::fill_n(guide_history,3,0); hud_tick=0;
+    }
+    OwnImage hud_back, hud_stats;
     bool hud_said = false;
-    uint32_t hud_parity = 0;
-    uint64_t hud_estimated_at = ~0ull;   // the estimate's last Present: after a gap it starts afresh
     std::atomic<bool> wanted{false};        // the chain has Present layers (evaluates copy guides)
     std::atomic<uint64_t> served_ms{0};     // a present of the game's last reached the layers
     std::atomic<uint64_t> checked_ms{0};    // present_due's
@@ -4623,20 +8101,29 @@ bool vk_present_alive(const VkPresentPath& P) { return GetTickCount64() - P.serv
 
 // The oldest set no present still reads (the route's command buffers are ordered on one queue: none is), for a new
 // capture; its serial etc. set by the caller once the copies are recorded.
-VkGuideSet& vk_guide_slot(VkPresentPath& P) {
-    VkGuideSet* t = &P.sets[0];
-    for (VkGuideSet& s : P.sets)
-        if (s.serial < t->serial) t = &s;
-    return *t;
+// A swap chain can be one or two Presents behind another on the same Vulkan device.
+template<class Retained>
+size_t oldest_free_guide(const VkPresentPath& path, Retained retained) {
+    size_t oldest = path.sets.size();
+    for (size_t i = 0; i < path.sets.size(); ++i) {
+        const uint64_t serial = path.sets[i].serial;
+        if (!serial) return i;
+        if (!retained(serial) && (oldest == path.sets.size() || serial < path.sets[oldest].serial))
+            oldest = i;
+    }
+    return oldest;
 }
-void vk_guide_stamp(VkPresentPath& P, VkGuideSet& g, const VkFrame& f) {
+bool holds_guide(const VkPresentPath& path, uint64_t serial) {
+    const auto& history = path.guide_history;
+    return std::find(std::begin(history), std::end(history), serial) != std::end(history);
+}
+void vk_guide_stamp(VkPresentPath& P, VkGuideSet& g, const VkFrame& f,uint32_t feature) {
+    g.feature=feature;
     g.depth_rect = f.depth_rect;
     g.motion_rect = f.motion_rect;
     g.inverted = (f.flags & kFlagDepthInverted) != 0;
     g.reset = f.reset;
     g.mv_x = f.mv_x; g.mv_y = f.mv_y;
-    g.render_w = f.render_w; g.render_h = f.render_h;
-    g.low_res_mv = !f.flags_known || (f.flags & kFlagMvLowRes) != 0;
     g.serial = ++P.serial;
     g.captured_at = P.presents;
     g.captured_ms = GetTickCount64();
@@ -4649,6 +8136,10 @@ std::vector<const Layer*> vk_present_plan(VkPresentPath& P, const std::shared_pt
     for (const Layer& l : chain->layers)
         if (present_layer(l)) layers.push_back(&l);
     P.wanted = !layers.empty();
+    if (P.hud_tick && std::none_of(layers.begin(),layers.end(),[](const Layer* l){return delayed_layer(*l);})) P.clear_hud_inputs();
+    if (P.vk.tool_history.width &&
+        (layers.empty() || (!chain->inspect.compare && chain->inspect.apply_model && !nr::pe::screenshot::wants_final())))
+        P.vk.clear_tool_inputs();
     if (P.chain_version != chain->version) {
         P.chain_version = chain->version;
         for (auto it = P.vk.layers.begin(); it != P.vk.layers.end();) {
@@ -4668,24 +8159,27 @@ struct VkPresentRun { const Layer* layer; uint32_t encoding; float white; };
 // The back buffer's (or swap-chain image's) encodings, in DXGI's terms (as present_layers on D3D12): RenoDX's by present_encoding, wilsjo2's finished
 // picture 1 SDR, 2 PQ, 3 scRGB, 0 refused - an 8-bit BGRA back buffer taken as its RGBA twin (the stage
 // writes it through a view of its own format).
-uint32_t w2_present_encoding(int space, bool space_set, DXGI_FORMAT format) {
+uint32_t w2_present_encoding(int space, bool space_set, DXGI_FORMAT format,bool extended_sdr) {
     const int s = space_set ? space
                             : int(format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
                                                                           : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     const bool b8or10 = format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                         format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (extended_sdr && s==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
+        (format==DXGI_FORMAT_R16G16B16A16_FLOAT || format==DXGI_FORMAT_R16G16B16A16_UNORM || format==DXGI_FORMAT_R11G11B10_FLOAT)) return 1;
     return s == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? (format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 3u : 0u)
            : s == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? (b8or10 ? 2u : 0u)
-           : s == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? (b8or10 ? 1u : 0u) : 0u;
+           : s == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? ((b8or10 || format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R11G11B10_FLOAT) ? 1u : 0u) : 0u;
 }
 
 // The runs for `layers` on a back buffer of this encoding (rows of the refused ones say so).
 std::vector<VkPresentRun> present_runs(const std::vector<const Layer*>& layers, int space, bool space_set,
                                        DXGI_FORMAT format, float windows_white, bool plain, bool* unusable) {
     std::vector<VkPresentRun> runs;
-    const uint32_t w2e = plain ? w2_present_encoding(space, space_set, format) : 0u;
+    const uint32_t w2_default=plain?w2_present_encoding(space,space_set,format):0;
     for (const Layer* l : layers) {
         if (!renodx_layer(*l)) {
+            const uint32_t w2e=w2_default?w2_default:plain && l->w2.frame_reuse?w2_present_encoding(space,space_set,format,true):0;
             if (w2e) runs.push_back({l, w2e, 203.0f});
             else layer_note(*l, 2, 3, "Present cannot serve this swap chain's colour format (wilsjo2)");
             continue;
@@ -4695,53 +8189,37 @@ std::vector<VkPresentRun> present_runs(const std::vector<const Layer*>& layers, 
         if (!e) {
             *unusable = true;
             layer_note(*l, 2, 3, "Present cannot serve this swap chain's colour format");
+            if(reuse_layer(*l))nr::pe::control::layer_reuse_failed(row_number(*l),nr::frame_reuse::unsupported_format);
             continue;
         }
-        runs.push_back({l, e, present_white_of(rs, windows_white)});
+        runs.push_back({l, e, e == 1u ? 0.f : present_white_of(rs, windows_white)});
     }
     return runs;
 }
 
-// `frame` (ours, GENERAL, w x h, `format`): the runs on it in order, recorded into `cmd`. True when a layer changed it.
-// HUD FIX on these routes: the estimate (no HUD-less frame of the game's, no capture before its HUD here) - Mode Auto
-// or Estimated; Game / Captured run nothing (NR Control greys them out with the reason). 0: off.
-uint32_t vk_hud_source(const nr::pe::HudFixConfig& h) { return h.mode == 1 || h.mode == 4 ? 4u : 0u; }
 // This Present's HUD-less frame (HUD FIX's capture, nr_asi_hudcap.hpp; image null: none): the layers run on it and the
-// composition is against it (source 2); Auto keeps the estimate's state too.
+// composition is against it (source 2). Without one HUD FIX does nothing on these routes.
 struct VkHudless {
     nr::asi::Wilsjo2VkImage image;   // its layout as handed (copied from, left so)
-    bool estimate_too = false;
 };
 
-// The frame before the layers kept for HUD FIX (the images made, the alpha cleared when new).
+// The frame before the layers kept for HUD FIX (its images made), the HUD-less frame copied into `frame`.
 bool vk_hud_begin(VkCommandBuffer cmd, VkPresentPath& P, VkImage frame, VkFormat format, uint32_t w, uint32_t h,
                   const VkHudless& hl) {
-    if (!P.hud_alpha.image || P.hud_alpha.width != w || P.hud_alpha.height != h) P.hud_fresh = true;
-    if ((!hl.image.image || hl.estimate_too) && P.hud_estimated_at + 1 != P.presents) {   // after a gap: afresh
-        P.hud_fresh = true;
-        P.hud_prev_valid = false;
-    }
-    if (P.hud_back.format != format || P.hud_back.width != w || P.hud_back.height != h) P.hud_prev_valid = false;
-    if (!ensure_image(P.hud_back, format, w, h) || !ensure_image(P.hud_prev, format, w, h) ||
-        !ensure_image(P.hud_alpha, VK_FORMAT_R16G16B16A16_SFLOAT, w, h) ||
-        !ensure_image(P.hud_stats, VK_FORMAT_R32_UINT, hud_stats_w(w), hud_stats_h(h))) {
+    if (!ensure_image(P.hud_back, format, w, h) || !ensure_image(P.hud_stats, VK_FORMAT_R32_UINT, kHudStatsW, kHudStatsH)) {
         if (!P.hud_said) { P.hud_said = true; log("[nr] HUD FIX (%s): its images could not be made; it does not run", P.who); }
         return false;
     }
-    for (OwnImage* im : {&P.hud_back, &P.hud_prev, &P.hud_alpha, &P.hud_stats})
+    for (OwnImage* im : {&P.hud_back, &P.hud_stats})
         if (im->layout != VK_IMAGE_LAYOUT_GENERAL) {
             vk_barrier(cmd, im->image, im->layout, VK_IMAGE_LAYOUT_GENERAL);
             im->layout = VK_IMAGE_LAYOUT_GENERAL;
         }
-    const auto copy = [&](VkImage from, VkImage to) {
-        vk_barrier(cmd, from, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        vk_barrier(cmd, to, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vk_copy(cmd, from, 0, 0, to, 0, 0, w, h);
-        vk_barrier(cmd, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-        vk_barrier(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-    };
-    copy(frame, P.hud_back.image);
-    if (!P.hud_prev_valid) { copy(frame, P.hud_prev.image); P.hud_prev_valid = true; }   // the first: nothing moved
+    vk_barrier(cmd, frame, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vk_barrier(cmd, P.hud_back.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vk_copy(cmd, frame, 0, 0, P.hud_back.image, 0, 0, w, h);
+    vk_barrier(cmd, P.hud_back.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    vk_barrier(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
     if (hl.image.image) {   // the layers run on the frame without its HUD
         const VkImageLayout at = hl.image.layout;
         vk_barrier(cmd, hl.image.image, at, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -4752,70 +8230,108 @@ bool vk_hud_begin(VkCommandBuffer cmd, VkPresentPath& P, VkImage frame, VkFormat
     }
     return true;
 }
-// After the layers: the composition into `frame`, then this frame becomes the estimate's last.
-void vk_hud_end(VkCommandBuffer cmd, VkPresentPath& P, const nr::pe::HudFixConfig& hud, VkImage frame, VkFormat format,
-                uint32_t w, uint32_t h, const VkHudless& hl, const VkGuideSet* guides, uint32_t multiplier) {
+// After the layers: the composition into `frame`.
+void vk_hud_end(VkCommandBuffer cmd, OwnImage& back, OwnImage& stats, const nr::pe::HudFixConfig& hud, VkImage frame, VkFormat format,
+                uint32_t w, uint32_t h, const VkHudless& hl) {
     nr::asi::HudFixVkImages im;
-    // the estimate with the game's motion vectors (as on D3D12): the guides this Present reads, their units in output
-    // pixels per present
-    if ((!hl.image.image || hl.estimate_too) && guides && guides->motion.image && guides->out_w && guides->render_w) {
-        const VkGuideSet& g = *guides;
-        const float sx = g.low_res_mv ? float(g.out_w) / float(g.render_w) : 1.f;
-        const float sy = g.low_res_mv ? float(g.out_h) / float(g.render_h) : 1.f;
-        const float per = 1.0f / float(std::max(multiplier, 1u));
-        im.motion.image = reinterpret_cast<VkImage>(g.motion.image);
-        im.motion.format = VkFormat(g.motion.format);
-        im.motion.width = g.motion.width; im.motion.height = g.motion.height;
-        im.motion.layout = VkImageLayout(g.motion.layout);
-        im.motion_scale_x = g.mv_x * sx * per * float(w) / float(g.out_w);
-        im.motion_scale_y = g.mv_y * sy * per * float(h) / float(g.out_h);
-        im.motion_x = g.motion_rect.x; im.motion_y = g.motion_rect.y;
-        im.motion_step_x = float(g.motion_rect.width) / float(w);
-        im.motion_step_y = float(g.motion_rect.height) / float(h);
-    }
-    im.back = w2_of(P.hud_back);
-    im.previous = w2_of(P.hud_prev);
-    im.alpha = w2_of(P.hud_alpha);
-    im.stats = w2_of(P.hud_stats);
+    im.back = w2_of(back);
+    im.stats = w2_of(stats);
     im.frame.image = frame; im.frame.format = format; im.frame.width = w; im.frame.height = h;
     im.frame.layout = VK_IMAGE_LAYOUT_GENERAL;
-    if (hl.image.image) im.hudless = hl.image;
-    const uint32_t source = hl.image.image ? 2u : 4u;
-    const bool estimate = source == 4 || hl.estimate_too;
-    if (!nr::asi::wilsjo2_hudfix_vk(cmd, im, w, h, source, hud.show_mask, P.hud_fresh, P.hud_parity, hl.estimate_too)) {
+    im.hudless = hl.image;
+    if (!nr::asi::hudfix_vk(cmd, im, w, h, 2u, hud.show_mask)) {
         if (hl.image.image) {   // the layers ran on the copy without the HUD: the frame as the game drew it goes back
-            vk_barrier(cmd, P.hud_back.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            vk_barrier(cmd, back.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             vk_barrier(cmd, frame, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            vk_copy(cmd, P.hud_back.image, 0, 0, frame, 0, 0, w, h);
+            vk_copy(cmd, back.image, 0, 0, frame, 0, 0, w, h);
             vk_barrier(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-            vk_barrier(cmd, P.hud_back.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+            vk_barrier(cmd, back.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
         }
         nr::pe::control::hud_facts("nothing this frame: its composition could not be recorded", nullptr, nullptr, nullptr);
-        return;
     }
-    if (estimate) {
-        P.hud_fresh = false;
-        P.hud_parity ^= 1u;
-        P.hud_estimated_at = P.presents;
-    }
-    // the roles swapped instead of the copy (as on D3D12); both rest in GENERAL
-    std::swap(P.hud_back, P.hud_prev);
 }
 
+// `frame` (ours, GENERAL, w x h, `format`): the runs on it in order, recorded into `cmd`. True when a layer changed it.
+
+// `from`: when given, `frame` does not hold the picture yet - the first layer, a RenoDX one, reads it from
+// `from` (the game's back buffer, in its layout) and stores its answer into `frame`; anything that reads `frame` before
+// then has it copied in first. `*filled` (with `from`): whether `frame` holds the picture now.
 bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr<const Chain>& chain,
                     const std::vector<VkPresentRun>& runs, VkImage frame, VkFormat format, uint32_t w, uint32_t h,
-                    const VkHudless& hudless = VkHudless{}) {
+                    const VkHudless& hudless = VkHudless{}, const nr::dlssnr::VkImageRef* from = nullptr,
+                    bool* filled = nullptr) {
+    bool frame_filled = !from;
+    const auto fill_frame = [&] {
+        if (frame_filled) return;
+        frame_filled = true;
+        const VkImage src = reinterpret_cast<VkImage>(uintptr_t(from->image));
+        const VkImageLayout at = VkImageLayout(from->layout);
+        vk_barrier(cmd, src, at, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vk_barrier(cmd, frame, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vk_copy(cmd, src, 0, 0, frame, 0, 0, w, h);
+        vk_barrier(cmd, frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        vk_barrier(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, at);
+    };
+    struct Filled { bool* out; const bool& v; ~Filled() { if (out) *out = v; } } report_filled{filled, frame_filled};
+    // whatever reads the frame before the first layer (F5's pair, HUD FIX, a comparison, a held frame), or a first
+    // layer that is not RenoDX: the picture copied in now
+    if (from && (nr::pe::screenshot::wants_final() || hudless.image.image ||
+                 runs.empty() || !renodx_layer(*runs.front().layer) || reuse_layer(*runs.front().layer) || chain->inspect.compare || chain->inspect.hold))
+        fill_frame();
     namespace route = nr::pe::renodx_route;
     // HUD FIX: the frame before the layers kept; the composition after the last of them (before a final-picture
     // comparison shows it)
+    std::vector<const Layer*> run_layers;
+    for (const VkPresentRun& r : runs) run_layers.push_back(r.layer);
+    size_t ia = 0, ib = 0;
+    const bool inspect = inspect_span(chain->inspect, run_layers, true, &ia, &ib);
+    const long held = chosen_index(chain->inspect, run_layers);
+    const bool want_shot = nr::pe::screenshot::wants_final();
+    // F5 / Compare with a delayed layer in the compared span: paired by tags (as on D3D12, its notes)
+    const size_t pair_from = inspect ? ia : 0;
+    const bool delayed_span = !runs.empty() && std::any_of(run_layers.begin() + pair_from,
+        run_layers.begin() + (want_shot ? runs.size() : ib + 1), [](const Layer* l) { return delayed_layer(*l); });
+    const bool pair_tools = (want_shot || inspect) && !chain->hud.mode && (!inspect || !want_shot || ia == 0) && delayed_span;
+    const bool defer_shot = want_shot && chain->hud.mode && !runs.empty() &&
+                            std::any_of(run_layers.begin(), run_layers.end(), [](const Layer* l) { return delayed_layer(*l); });
+    // (defer_shot too: a stage's own screenshot - the session's, Direct's - is not taken mid-chain while this one waits)
+    nr::frame_pair::Observation pair(pair_tools || defer_shot);
+    bool pair_copy_failed = false;
+    if (!pair_tools) P.vk.clear_tool_inputs();
+    const bool compare_before_hud = inspect && chain->inspect.layer == 0 && chain->hud.mode != 0;
+    if (compare_before_hud) {
+        fill_frame();
+        vk_inspect_copy(cmd, P.vk.inspect_off, frame, format, w, h);
+    }
     bool shot_chain = false;
-    if (nr::pe::screenshot::wants_final() && !runs.empty())
+    if (want_shot && !pair_tools && !defer_shot && !runs.empty())
         nr::dlssnr::with_vk_session([&](nr::pe::Session& s) {
             const uint8_t hdr = runs.front().encoding == 2 ? 2 : runs.front().encoding == 1 ? 0 : 1;
             shot_chain = s.capture_begin(cmd, frame, format, w, h, VK_IMAGE_LAYOUT_GENERAL, hdr, "present");
         });
-    const bool hud = (vk_hud_source(chain->hud) != 0 || hudless.image.image) && !runs.empty() &&
+    const bool hud = hudless.image.image && !runs.empty() &&
                      vk_hud_begin(cmd, P, frame, format, w, h, hudless);
+    nr::frame_pair::PresentAge age; age.publish=&nr::pe::Session::publish_delay;
+    age.terminal_chain=terminal_chain(*chain,run_layers);
+    age.version=chain->version;
+    age.multiple=chain->layers.size()>1;
+    age.interleaved_conflict=std::any_of(chain->layers.begin(),chain->layers.end(),[](const Layer& l){
+        return renodx_layer(l)?l.cfg.renodx.values.passes_mode==1 && l.cfg.renodx.values.fast_method==0
+                              :l.w2.passes_mode==1 && l.w2.fast_method==0;
+    });
+    age.isolate_chain=age.multiple && !age.terminal_chain && delayed_present_runs(chain->layers,age.interleaved_conflict)==1;
+    group_reuse(age,run_layers);
+    const bool watch_age = std::any_of(run_layers.begin(),run_layers.end(),[](const Layer* l){return delayed_layer(*l);});
+    const uint64_t tick=watch_age?++P.hud_tick:0;
+    auto& current=P.hud_inputs[tick%3];
+    current.tick=0;
+    if (watch_age && hud) {
+        const bool saved=vk_inspect_copy(cmd,current.back,P.hud_back.image,format,w,h) &&
+                         vk_inspect_copy(cmd,current.clean,frame,format,w,h) &&
+                         vk_inspect_copy(cmd,current.stats,P.hud_stats.image,VK_FORMAT_R32_UINT,kHudStatsW,kHudStatsH);
+        if (saved) { current.tick=tick; current.version=chain->version; }
+        nr::pe::Session::note_hud_fix(!saved);
+    } else nr::pe::Session::note_hud_fix(false);
     const ULONGLONG now = GetTickCount64();
     const auto fresh = [&](const VkGuideSet& gs) {
         return gs.serial && aspect_matches(gs.out_w, gs.out_h, w, h) &&
@@ -4824,6 +8340,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
     VkGuideSet* guides = nullptr;
     for (VkGuideSet& gs : P.sets)
         if (fresh(gs) && (!guides || gs.serial > guides->serial)) guides = &gs;
+    P.guide_history[tick%3]=age.isolate_chain && guides?guides->serial:0;
     nr::dlssnr::VkImageRef target;
     target.image = uint64_t(reinterpret_cast<uintptr_t>(frame));
     target.format = uint32_t(format); target.width = w; target.height = h;
@@ -4834,14 +8351,19 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
     w2_target.image = frame; w2_target.format = format; w2_target.width = w; w2_target.height = h;
     w2_target.layout = VK_IMAGE_LAYOUT_GENERAL;
     w2_target.usage = VkImageUsageFlags(target.usage);
-    std::vector<const Layer*> run_layers;
-    for (const VkPresentRun& r : runs) run_layers.push_back(r.layer);
-    size_t ia = 0, ib = 0;
-    const bool inspect = inspect_span(chain->inspect, run_layers, true, &ia, &ib);
-    const long held = chosen_index(chain->inspect, run_layers);
     if (held < 0 && P.vk.held) { g_hold_released.insert(P.vk.hold_layer); P.vk.held = false; }
     bool ran = false;
     for (size_t k = 0; k < runs.size(); ++k) {
+        age.in_group=k>=age.group_first && k<age.group_first+age.group_size;
+        age.group_index=age.in_group?unsigned(k-age.group_first):0;
+        age.before_terminal=k+1<runs.size();
+        age.isolated_layer=age.isolate_chain && (age.in_group || delayed_layer(*runs[k].layer));
+        auto* shown_guides=guides;
+        if (age.frames) {
+            shown_guides=nullptr;
+            const uint64_t wanted=P.guide_history[(tick+3-age.frames)%3];
+            if (wanted) for (auto& gs : P.sets) if (gs.serial==wanted) { shown_guides=&gs; break; }
+        }
         VkPresentRun run = runs[k];
         const bool holding = long(k) == held && chain->inspect.hold;
         const Layer& layer = *run.layer;
@@ -4879,8 +8401,19 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
             return &held_set;
         };
 
-        if (inspect && k == ia) vk_inspect_copy(cmd, P.vk.inspect_off, frame, format, w, h);
+        if (k > 0) fill_frame();
+        if (pair_tools && k == pair_from) {
+            fill_frame();
+            auto& history = P.vk.tool_history;
+            const int slot = history.begin(w, h, uint32_t(format), inspect);
+            if (slot >= 0) {
+                pair_copy_failed = !vk_inspect_copy(cmd, P.vk.tool_input[slot], frame, format, w, h);
+                history.tags[slot] = pair_copy_failed ? 0 : pair.output;   // (the picture coming into the span)
+            }
+        } else if (inspect && k == ia && !compare_before_hud)
+            vk_inspect_copy(cmd, P.vk.inspect_off, frame, format, w, h);
         VkPresentLayer& pl = P.layers[layer.cfg.number];
+        const bool age_changed=pl.input_age!=age.frames; pl.input_age=uint8_t(age.frames);
         VkLayerState& ls = P.vk.layers[layer.cfg.number];
         ls.processing = layer.cfg.processing;
         [&] {
@@ -4892,16 +8425,17 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 }
                 VkGuideSet* g = nullptr;
                 for (VkGuideSet& gs : P.sets) {
-                    if (!gs.serial || gs.serial <= pl.consumed || P.presents - gs.captured_at > 1u || gs.out_w != w ||
-                        gs.out_h != h || (g && gs.serial < g->serial))
+                    if (!fresh(gs) || gs.serial <= pl.consumed || (g && gs.serial < g->serial))   // as on D3D12
                         continue;
                     g = &gs;
                 }
+                if (age.frames) g=shown_guides;
                 if (!g && holding && hi.hold_inputs_ready) g = frozen(nullptr, hi.hold_w2);
                 if (!g) {
+                    if (layer.w2.frame_reuse) {pl.w2_reset=true;no_reuse_motion(layer);return;}
                     if (pl.consumed && P.presents - pl.consumed_present <= 2u) return;   // one capture, one run
                     pl.w2_reset = true;
-                    layer_note(layer, 2, 3, "waits for a game frame of the back buffer's size");
+                    layer_note(layer, 2, 3, "waits for a recent game frame of the back buffer's aspect ratio");
                     return;
                 }
                 pl.consumed = g->serial;
@@ -4911,7 +8445,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 wf.hdr = run.encoding != 1;
                 wf.pre_exposure = 1.0f;
                 if (auto* h = frozen(g, wf); h == &held_set) wf = h->w2;
-                wf.reset = wf.reset || pl.w2_reset || hold_released(row_number(layer));
+                wf.reset = wf.reset || age_changed || pl.w2_reset || hold_released(row_number(layer));
                 nr::wilsjo2::Settings ws = layer.w2;
                 if (wf.hdr) { ws.white_point_scale = 203.0f / 80.0f; ws.white_point_source = 0; }
                 if (!ls.w2[0]) { ls.w2[0] = nr::asi::wilsjo2_vk_owner(); nr::asi::wilsjo2_vk_owner_at_present(*ls.w2[0]); }
@@ -4919,7 +8453,15 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 route::CallLayer number(row_number(layer));
                 layer_note(layer, 2, 3, "not recorded yet");   // before the run: the model's word during it stays (as on D3D12)
                 bool done = false;
-                if (run.encoding == 2) {   // PQ: through linear BT.709 scRGB and back
+                const bool park_pq = run.encoding == 2 && ws.frame_reuse && !age.gathering();
+                const unsigned frames_before = age.frames;   // (as on D3D12)
+                if (!park_pq && ls.pq[0].image) { for (auto& p : ls.pq) retire_image(p); ls.pq_index = 0; }
+                if (park_pq && !vk_inspect_copy(cmd, ls.pq[ls.pq_index], frame, format, w, h)) {
+                    pl.w2_reset = true;
+                    layer_note(layer, 2, 3, "Frame reuse could not save the HDR10 picture");
+                    return;
+                }
+                if (run.encoding == 2 && !age.gathering()) {   // grouped wilsjo2 converts its own computed anchor
                     if (ensure_image(P.linear, VK_FORMAT_R16G16B16A16_SFLOAT, w, h) && ensure_image(P.encoded, format, w, h)) {
                         for (OwnImage* im : {&P.linear, &P.encoded})
                             if (im->layout != VK_IMAGE_LAYOUT_GENERAL) {
@@ -4927,8 +8469,12 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                                 im->layout = VK_IMAGE_LAYOUT_GENERAL;
                             }
                         if (nr::asi::wilsjo2_convert_vk(cmd, w2_target, nullptr, w2_of(P.linear), w, h, true) &&
-                            nr::asi::wilsjo2_run_vk(cmd, *ls.w2[0], wf, ws, w2_of(P.linear), w, h, false) &&
-                            nr::asi::wilsjo2_convert_vk(cmd, w2_of(P.linear), &w2_target, w2_of(P.encoded), w, h, false)) {
+                            nr::asi::wilsjo2_run_vk(cmd, *ls.w2[0], wf, ws, w2_of(P.linear), w, h, false) && [&] {
+                                cmd = nr::pe::present_tail(cmd);   // (its network in our parts: what follows, in the last)
+                                const uint32_t lag = park_pq ? std::min<uint32_t>(age.frames - frames_before, 2u) : 0u;
+                                const auto source = park_pq ? w2_of(ls.pq[(ls.pq_index + 3 - lag) % 3]) : w2_target;
+                                return nr::asi::wilsjo2_convert_vk(cmd, w2_of(P.linear), &source, w2_of(P.encoded), w, h, false);
+                            }()) {
                             vk_barrier(cmd, P.encoded.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                             vk_barrier(cmd, frame, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                             vk_copy(cmd, P.encoded.image, 0, 0, frame, 0, 0, w, h);
@@ -4940,18 +8486,23 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 } else {
                     done = nr::asi::wilsjo2_run_vk(cmd, *ls.w2[0], wf, ws, w2_target, w, h, false);
                 }
+                cmd = nr::pe::present_tail(cmd);
+                if (park_pq && done) ls.pq_index = (ls.pq_index + 1) % 3;
                 pl.w2_reset = !done;
+                if (done && age.gathering() && !layer.w2.frame_reuse && !g->depth.image)   // (as on D3D12)
+                    layer_note(layer, 2, 3, "waits for the game's depth");
                 if (!done) layer_note(layer, 2, 3, "its run could not be recorded (see the log)");
                 ran |= done;
                 return;
             }
             const nr::renodx::Settings& rs = layer.cfg.renodx.values;
             // NRPresentGuides: 2 never the game's; 1 required (none: this layer leaves the frame alone); 0 optional
-            VkGuideSet* g = rs.present_guides == 2u ? nullptr : guides;
+            VkGuideSet* g = rs.present_guides == 2u ? nullptr : shown_guides;
             auto hw = g ? g->w2 : nr::asi::Wilsjo2VkFrame{};
             hw.exposure = {};
             g = frozen(g, hw);
             if (!g && rs.present_guides == 1u) {
+            if (rs.frame_reuse) {pl.real_guides=false;no_reuse_motion(layer);return;}
                 layer_note(layer, 2, 3, "waits for the game's depth and motion (NRPresentGuides)");
                 return;
             }
@@ -4970,7 +8521,7 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 pl.w = w; pl.h = h;
             }
             layer_note(layer, 2, 3, "not recorded yet");
-            bool reset = (new_frame && g->reset) || hold_released(row_number(layer));   // the game's Reset: its frame's first present only
+            bool reset = age_changed || (new_frame && g->reset) || hold_released(row_number(layer));   // the game's Reset: its frame's first present only
             if ((g != nullptr) != pl.real_guides) { pl.real_guides = g != nullptr; reset = true; }
             route::Frame rf;
             rf.present = run.encoding;
@@ -4984,17 +8535,60 @@ bool vk_present_run(VkCommandBuffer cmd, VkPresentPath& P, const std::shared_ptr
                 route::CallNetwork network(layer.network);
                 route::CallLayer number(row_number(layer));
                 const Rect whole{0, 0, w, h};
-                nr::dlssnr::evaluate_vk_asi(cmd, feature, target, target, g ? g->depth : nr::dlssnr::VkImageRef{},
+                const bool first_from = !frame_filled;   // the back buffer read where it is, the answer into frame
+                frame_filled = true;
+                nr::dlssnr::evaluate_vk_asi(cmd, feature, first_from ? *from : target, target,
+                                            g ? g->depth : nr::dlssnr::VkImageRef{},
                                             g ? g->motion : nr::dlssnr::VkImageRef{}, w, h, g ? g->depth_rect : whole,
                                             g ? g->motion_rect : whole, g ? (g->inverted ? 1 : 0) : 1, reset ? 1 : 0,
                                             nr::dlssnr::Controls6{}, g ? g->mv_x : 1.f, g ? g->mv_y : 1.f, &recorded_run);
             }
+            cmd = nr::pe::present_tail(cmd);   // (its network in our parts - nr::pe::PresentPieces: what follows, in the last)
             route::end_run();
             if (g) pl.consumed = g->serial;
             ran |= recorded_run;
         }();
-        if (hud && k + 1 == runs.size()) vk_hud_end(cmd, P, chain->hud, frame, format, w, h, hudless, guides, 1u);   // (no frame-generation scaling here, as the RenoDX runs)
-        if (inspect && k == ib) vk_inspect_show(cmd, chain->inspect, P.vk, frame, format, w, h);
+        if (age.gathering() && age.group_index+1==age.group_size)
+            for(unsigned i=0;i<age.group_size;++i) if(delayed_layer(*run_layers[age.group_first+i]) && group_kind(*run_layers[age.group_first+i],age))
+                nr::pe::control::layer_reuse_group(row_number(*run_layers[age.group_first+i]),age.group_written,age.group_share,age.group_reason.c_str());
+        if (k + 1 == runs.size()) {
+            if (!age.frames && hud) vk_hud_end(cmd,P.hud_back,P.hud_stats,chain->hud,frame,format,w,h,hudless);
+            else if (watch_age && age.frames && age.frames<=2 && tick>age.frames) {
+                auto& old=P.hud_inputs[(tick-age.frames)%3];
+                if (old.tick==tick-age.frames && old.version==chain->version && old.back.format==format &&
+                    old.back.width==w && old.back.height==h)
+                    vk_hud_end(cmd,old.back,old.stats,chain->hud,frame,format,w,h,VkHudless{w2_of(old.clean)});
+            }
+        }
+        if (inspect && k == ib) {
+            const int slot = P.vk.tool_history.find(pair.output);
+            if (pair_tools && slot >= 0)
+                vk_inspect_show(cmd, chain->inspect, P.vk, frame, format, w, h, &P.vk.tool_input[slot]);
+            else if (!pair_tools && compare_before_hud && age.frames) {   // HUD FIX, the picture late: its own frame
+                auto& old = P.hud_inputs[(tick - age.frames) % 3];
+                if (tick > age.frames && old.tick == tick - age.frames && old.version == chain->version)
+                    vk_inspect_show(cmd, chain->inspect, P.vk, frame, format, w, h, &old.back);
+            } else if (!pair_tools)
+                vk_inspect_show(cmd, chain->inspect, P.vk, frame, format, w, h);
+        }
+    }
+    if (defer_shot && ran) {   // HUD FIX with a delayed layer: the shown frame as the game drew it, saved at its Present
+        auto& old = P.hud_inputs[(tick - age.frames) % 3];
+        if (tick >= age.frames && old.tick == tick - age.frames && old.version == chain->version && old.back.image &&
+            old.back.format == format && old.back.width == w && old.back.height == h)
+            nr::dlssnr::with_vk_session([&](nr::pe::Session& s) {
+                const uint8_t hdr = runs.front().encoding == 2 ? 2 : runs.front().encoding == 1 ? 0 : 1;
+                shot_chain = s.capture_begin(cmd, old.back.image, format, w, h, old.back.layout, hdr, "present");
+            });
+    }   // (none saved: the request waits for a frame that has it)
+    if (pair_tools && want_shot && ran) {
+        const int slot = P.vk.tool_history.find(pair.output);
+        if (slot >= 0) nr::dlssnr::with_vk_session([&](nr::pe::Session& s) {
+            const uint8_t hdr = runs[0].encoding == 2 ? 2 : runs[0].encoding == 1 ? 0 : 1;
+            shot_chain = s.capture_begin(cmd, P.vk.tool_input[slot].image, format, w, h, VK_IMAGE_LAYOUT_GENERAL, hdr, "present");
+        });
+        else if (pair_copy_failed)
+            nr::pe::screenshot::fail("allocation_failed", "the readback buffers could not be allocated");
     }
     if (shot_chain) nr::dlssnr::with_vk_session([&](nr::pe::Session& s) {
         if (ran) s.capture_end(cmd, frame, VK_IMAGE_LAYOUT_GENERAL); else s.capture_abort();
@@ -5075,6 +8669,510 @@ VkResult present_receipt(PFN_vkQueuePresentKHR present, VkQueue q, const VkPrese
     return result;
 }
 
+
+namespace pace {
+struct Job {
+    VkQueue q{}; PFN_vkQueuePresentKHR real{}; VkDevice device{}; VkSwapchainKHR sc{}; uint32_t index{}; VkSemaphore wait{};
+    VkFence fence{}; double s{}, c{};   // c: its GPU completion, seen by the watcher (0: not yet)
+    bool lost = false;                  // its fence was not seen signalled (a 5 s wait ran out, an error): never reused
+    double a{};                         // its game frame's first GPU work (Vulkan / D3D11 games' limiter)
+    uint32_t gj = 0, gk = 1;            // its place in the game frame's group of presents (frame generation: k a game frame)
+    bool has_id{}; uint64_t id{}; bool has_id2{}; uint64_t id2{}; bool has_fi{}; VkFence fi{}; bool has_mode{}; VkPresentModeKHR mode{};
+};
+std::condition_variable cv, hold_cv;   // hold_cv: the staged submission's gate (a present made / its target set)
+uint64_t pres_seq = 0;      // presents the worker made (under m)
+double pres_at = 0.0;       // when the last one returned (under m)
+double cur_target = 0.0;    // the present the worker waits to make: its time (0: none) (under m)
+double cur_period = 0.0;    // its period (under m)
+std::deque<std::shared_ptr<Job>> jobs, watch;   // to present / to see completed, in order (under m)
+int working = 0;             // a job out of the queue, not yet presented (under m)
+PieceGate piece_gate_begin() {
+    PieceGate pg;
+    if (!holding()) return pg;
+    std::lock_guard<std::mutex> g(m);
+    if (!working && jobs.empty()) return pg;
+    const double now = now_ms();
+    const double per = (limit_on() && T > 0.0) ? T : cur_period;
+    if (per <= 4.0) return pg;
+    const double dl = (limit_on() && T > 0.0 && s_cur > 0.0)
+        ? (s_cur + T + 1.5)
+        : (now + std::clamp(per + 1.0, 4.0, 30.0));
+    if (dl <= now + 1.0) return pg;
+    pg.active = true;
+    pg.seq0 = pres_seq;
+    pg.deadline = dl;
+    return pg;
+}
+// 0: go on (imminent: the held present due, or made less than grace ago; wait_cap_ms: how long to wait at most),
+// 1: the rest at once (the present made + grace past, or nothing held), 2: the rest at once (the deadline)
+int piece_gate_check(const PieceGate& pg, double grace_ms, double horizon_ms, bool& imminent, bool& presented, double& wait_cap_ms) {
+    std::lock_guard<std::mutex> g(m);
+    const double now = now_ms();
+    if (now >= pg.deadline) { imminent = false; presented = false; wait_cap_ms = 0.0; return 2; }
+    if (pres_seq != pg.seq0) {
+        presented = true;
+        const double left = (pres_at + grace_ms) - now;
+        if (left <= 0.0) { imminent = false; wait_cap_ms = 0.0; return 1; }
+        imminent = true;
+        wait_cap_ms = std::min(left, pg.deadline - now);
+        return 0;
+    }
+    presented = false;
+    if (!working && jobs.empty()) { imminent = false; wait_cap_ms = 0.0; return 1; }
+    const double rem_dl = pg.deadline - now;
+    if (cur_target > 0.0 && cur_target - now <= horizon_ms) {
+        imminent = true;
+        wait_cap_ms = std::min(std::max(0.2, (cur_target + grace_ms) - now), rem_dl);
+        return 0;
+    }
+    imminent = false;
+    wait_cap_ms = rem_dl;
+    return 0;
+}
+void piece_gate_wait(const PieceGate& pg, double max_ms) {
+    if (max_ms <= 0.05) return;
+    std::unique_lock<std::mutex> g(m);
+    if (pres_seq != pg.seq0 || (!working && jobs.empty()) || now_ms() >= pg.deadline) return;
+    hold_cv.wait_for(g, std::chrono::microseconds(long(max_ms * 1000.0)), [&] {
+        return pres_seq != pg.seq0 || (!working && jobs.empty()) || now_ms() >= pg.deadline;
+    });
+}
+// Whether a run asks for parts (nr::pe::PresentPieces::staged): a present held, unless the staged submission is sure not to
+// put it between them - the frame's deadline (Anti-Latency's s_cur + T + 1.5, fixed) within 1 ms already, or the held
+// present due only at or after it (it would go after all the parts: "past the frame's time"). Then the run stays whole.
+bool parts_possible() {
+    if (!holding()) return false;
+    std::lock_guard<std::mutex> g(m);
+    if (!(limit_on() && T > 0.0 && s_cur > 0.0)) return true;
+    const double dl = s_cur + T + 1.5;
+    if (dl <= now_ms() + 1.0) return false;
+    return !(cur_target > 0.0 && (working || !jobs.empty()) && cur_target >= dl);
+}
+nr::pe::PartsGate parts_gate() {
+    nr::pe::PartsGate gate;
+    const PieceGate pg = piece_gate_begin();
+    if (!pg.active) return gate;
+    gate.active = true;
+    gate.check = [pg](double grace, double horizon, bool& imminent, bool& presented, double& cap) {
+        return piece_gate_check(pg, grace, horizon, imminent, presented, cap);
+    };
+    gate.wait = [pg](double max_ms) { piece_gate_wait(pg, max_ms); };
+    gate.now = [] { return now_ms(); };
+    gate.sleep_until = [](double t) { sleep_until(t); };
+    return gate;
+}
+VkSwapchainKHR working_sc = VK_NULL_HANDLE;   // its swap chain (under m)
+std::atomic<bool> any{false};   // jobs or working (take's fast way out when both switches are off)
+std::unordered_map<VkSwapchainKHR, VkResult> results;      // a deferred present's result, given at the next call (under m)
+std::map<std::pair<VkSwapchainKHR, uint32_t>, VkSemaphore> sems;   // ours, one a swap-chain image (under m)
+std::vector<std::pair<VkDevice, VkFence>> fences;          // free (under m)
+std::map<VkDevice, int> covered;   // a device whose queue calls were made to take the lock: 2 all (under m)
+std::map<std::string, uint64_t> unpaced;                   // presents not taken, by reason (the 10 s line, under m)
+void note(const char* why) {   // (under m)
+    static std::set<std::string> said;
+    if (said.insert(why).second) log("[nr] Anti-Latency / even frame pacing: a present not taken: %s", why);
+    ++unpaced[why];
+}
+// waits until nothing of `sc` (null: of any) is held: its presents keep their order when one goes straight; before it is destroyed
+void drain(VkSwapchainKHR sc, std::unique_lock<std::mutex>& g) {
+    cv.wait(g, [&] {
+        if (working) return false;
+        for (const auto& j : jobs) if (!sc || j->sc == sc) return false;
+        return true;
+    });
+}
+void worker();
+void watcher();
+bool take(VkQueue q, const VkPresentInfoKHR* p, PFN_vkQueuePresentKHR real, VkResult* out) {
+    if (!p) return false;
+    // both switches off and nothing held: straight (no lock). Presents still held (the switches just went off, a swap chain
+    // remade): the following ones of that swap chain are taken too - shown when done - so their order holds and nothing waits
+    // (an earlier build deadlocked waiting under the queue's lock; another waited 2-3 s: a held present's completion can need later presents)
+    if (!on() && !any.load()) return false;
+    static std::once_flag once;
+    std::call_once(once, [] { std::thread(worker).detach(); std::thread(watcher).detach(); });
+    std::unique_lock<std::mutex> g(m);
+    const VkSwapchainKHR sc = p->swapchainCount == 1 ? p->pSwapchains[0] : VK_NULL_HANDLE;
+    // held: a swap chain this present names has presents held (several swap chains at once: any of them - then all held go first)
+    const auto named = [&](VkSwapchainKHR x) {
+        if (p->pSwapchains) for (uint32_t i = 0; i < p->swapchainCount; ++i) if (p->pSwapchains[i] == x) return true;
+        return false;
+    };
+    bool held = working && named(working_sc);
+    for (const auto& x : jobs) if (!held && named(x->sc)) held = true;
+    if (!on() && !held) return false;
+    VkDevice device = VK_NULL_HANDLE;
+    bool newest = false;
+    {
+        std::lock_guard<std::mutex> sg(g_swap_lock);
+        newest = sc && sc == g_swap_latest;
+        if (sc && (newest || held)) { const auto it = g_swaps.find(sc); if (it != g_swaps.end()) device = it->second.device; }
+    }
+    // a present not taken: straight - after its swap chain's held ones (rare: an unknown structure with presents held)
+    const auto straight = [&](const char* why) { note(why); if (held) drain(sc, g); return false; };
+    if (!device) return straight(!sc ? "several swap chains at once" : newest || held ? "a swap chain not seen made" : "not the game's newest swap chain");
+    {   // the present goes from our thread: every queue call of the device takes the queue's lock (once a device)
+        auto it = covered.find(device);
+        if (it == covered.end()) {
+            nr::pe::vkdevice::enable_queue_locks();
+            const int c = hook_queue_calls(device);
+            it = covered.emplace(device, c).first;
+            log("[nr] Anti-Latency / even frame pacing: the swap chain's device %p: %s", static_cast<void*>(device),
+                c == 2 ? "its queue calls take the lock" : c == 1 ? "not every queue call takes the lock: presents not taken"
+                                                                 : "its command buffers cannot be followed: presents not taken");
+        }
+        if (it->second != 2) return straight("not every queue call of the device takes the lock");
+    }
+    if (!p->pImageIndices) return straight("no image index");
+    Job j;
+    j.q = q; j.real = real; j.device = device; j.sc = sc; j.index = p->pImageIndices[0];
+    for (auto* b = static_cast<const VkBaseInStructure*>(p->pNext); b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+            const auto* x = reinterpret_cast<const VkPresentIdKHR*>(b);
+            if (x->swapchainCount == 1 && x->pPresentIds) { j.has_id = true; j.id = x->pPresentIds[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) {   // (DXVK)
+            const auto* x = reinterpret_cast<const VkPresentId2KHR*>(b);
+            if (x->swapchainCount == 1 && x->pPresentIds) { j.has_id2 = true; j.id2 = x->pPresentIds[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
+            const auto* x = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(b);
+            if (x->swapchainCount == 1) { j.has_fi = true; j.fi = x->pFences[0]; }
+        } else if (b->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT) {
+            const auto* x = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(b);
+            if (x->swapchainCount == 1) { j.has_mode = true; j.mode = x->pPresentModes[0]; }
+        } else {
+            static std::set<int> said;
+            if (said.insert(int(b->sType)).second) log("[nr] Anti-Latency / even frame pacing: a present names structure %d: not taken", int(b->sType));
+            return straight("a present structure not known");
+        }
+    }
+    VkSemaphore& sem = sems[{sc, j.index}];
+    if (!sem) {
+        VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (vkCreateSemaphore(device, &ci, nullptr, &sem) != VK_SUCCESS) { sem = VK_NULL_HANDLE; return straight("no semaphore"); }
+        receipts::watch(device, sem);
+    }
+    j.wait = sem;
+    for (size_t i = 0; i < fences.size(); ++i)
+        if (fences[i].first == device) { j.fence = fences[i].second; fences.erase(fences.begin() + long(i)); break; }
+    if (!j.fence) {
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateFence(device, &fi, nullptr, &j.fence) != VK_SUCCESS) return straight("no fence");
+    } else if (vkResetFences(device, 1, &j.fence) != VK_SUCCESS) { fences.push_back({device, j.fence}); return straight("a fence could not be reset"); }
+    // the frame's completion: an empty submit waits the present's semaphores, signals ours (the present then waits it) + the fence
+    std::vector<VkPipelineStageFlags> stages(p->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = p->waitSemaphoreCount; si.pWaitSemaphores = p->pWaitSemaphores; si.pWaitDstStageMask = stages.data();
+    si.signalSemaphoreCount = 1; si.pSignalSemaphores = &j.wait;
+    VkResult sr;
+    { QueueHold hq(q); sr = vkQueueSubmit(q, 1, &si, j.fence); }   // (the queue's lock for this submit only)
+    if (sr != VK_SUCCESS) { fences.push_back({device, j.fence}); return straight("the submit failed"); }
+    {   // frame generation: k presents a game frame (the generated ones, then the real one) share its start
+        static uint64_t takes_total = 0, k_frames0 = 0, k_takes0 = 0, base = 0;
+        static uint32_t k = 1;
+        static uint64_t k_epoch = 0;
+        // the frames ended at each present since the window before began (its presents 1..60, this window's 61..120; none
+        // before - a fresh start, a switch, k just changed: this window's 1..60) and the starts waiting when each began;
+        // k_sure: k was measured by a window (not the start's 1, not from before a switch reset the window)
+        static uint32_t k_f[121] = {}, k_n0 = 0;
+        static size_t k_q0 = 0, k_q1 = 0;
+        static bool k_sure = false;
+        if (const uint64_t e = switch_epoch.load(); e != k_epoch) {
+            k_epoch = e; k_frames0 = frames_total.load(); k_takes0 = takes_total; k_q0 = k_q1 = starts.size(); k_n0 = 0;
+            k_sure = false;
+        }
+        static double grp_s = 0.0, grp_a = 0.0;
+        ++takes_total;
+        if (const uint64_t i = takes_total - k_takes0; i <= 60)
+            k_f[k_n0 + i] = (k_n0 ? k_f[k_n0] : 0u) + uint32_t(frames_total.load() - k_frames0);
+        if (takes_total - k_takes0 >= 60) {
+            const uint64_t ft = frames_total.load(), df = ft - k_frames0, dt = takes_total - k_takes0;
+            const uint32_t nk = df ? uint32_t(std::clamp<long>(std::lround(double(dt) / double(df)), 1, 4)) : k;
+            if (nk != k) {
+                // which presents began groups as k and which as nk: k measured - where k changed, in this window or the one
+                // before (a change late in a window leaves its rate at k): the frames ended at each present against k
+                // before that point and nk after it, the closest fit; k not measured - every present as nk (the frames
+                // ended while the game's queue fills are not a k)
+                const uint32_t n = k_n0 + 60;
+                uint32_t at = 0;
+                double best = 1e300;
+                for (uint32_t t = 0; k_sure && t <= n; ++t) {
+                    double err = 0.0;
+                    for (uint32_t i = 1; i <= n; ++i) {
+                        const double d = double(k_f[i]) - (double(std::min(i, t)) / k + double(i > t ? i - t : 0u) / nk);
+                        err += d < 0.0 ? -d : d;
+                    }
+                    if (err < best) { best = err; at = t; }
+                }
+                // the starts still waiting are set to what those groups leave (waiting when the first window began + the
+                // frames ended since - the groups) - the ones taken too early put back, the ones left over dropped; else
+                // the pairing stays off by them
+                const long groups = std::lround(double(at) / k + double(n - at) / nk);
+                const long want = std::clamp<long>(long(k_q0) + long((k_n0 ? k_f[k_n0] : 0u) + df) - groups, 0, 8);
+                const size_t had = starts.size();
+                while (long(starts.size()) > want) starts.pop_front();
+                while (long(starts.size()) < want && !taken.empty()) { starts.push_front(taken.back()); taken.pop_back(); }
+                log("[nr] even frame pacing: %u presents a game frame (was %u, from present %u of %u); game frames waiting for "
+                    "their present %u -> %u", nk, k, unsigned(at), unsigned(n), unsigned(had), unsigned(starts.size()));
+                k = nk; base = takes_total - 1;
+                k_n0 = 0; k_q0 = starts.size();
+            } else {   // this window is the window before for the next
+                if (k_n0) { for (uint32_t i = 1; i <= 60; ++i) k_f[i] = k_f[60 + i] - k_f[60]; k_q0 = k_q1; }
+                k_n0 = 60;
+            }
+            k_sure = true;
+            k_q1 = starts.size();
+            k_frames0 = ft; k_takes0 = takes_total;
+        }
+        const uint32_t jj = uint32_t((takes_total - 1 - base) % k);
+        if (jj == 0) {
+            grp_s = take_start();
+            grp_a = grp_s;
+            std::lock_guard<std::mutex> sg(sub_m);
+            const auto it = std::lower_bound(sub_times.begin(), sub_times.end(), grp_s);
+            if (paced_q.load() == q && it != sub_times.end()) grp_a = *it;
+            if (paced_q.load() != q) { sub_times.clear(); paced_q = q; }
+        }
+        j.s = grp_s; j.a = grp_a; j.gj = jj; j.gk = k;
+    }
+    { auto jp = std::make_shared<Job>(j); jobs.push_back(jp); watch.push_back(jp); any = true; }
+    if (hold_on()) held_at = now_ms();
+    VkResult r = VK_SUCCESS;
+    if (const auto it = results.find(sc); it != results.end()) { r = it->second; results.erase(it); }
+    *out = r;
+    if (p->pResults) p->pResults[0] = r;
+    cv.notify_all();
+    return true;
+}
+// (hk_destroy_swapchain, before the real destroy): its held presents go first; its semaphores come back to be retired after the
+// real destroy - its last present may still wait on one until then (the D3D12 route tracks no present's use of them)
+std::vector<VkSemaphore> forget(VkSwapchainKHR sc) {
+    std::vector<VkSemaphore> out;
+    std::unique_lock<std::mutex> g(m);
+    drain(sc, g);
+    for (auto it = sems.begin(); it != sems.end();)
+        if (it->first.first == sc) { out.push_back(it->second); it = sems.erase(it); }
+        else ++it;
+    results.erase(sc);
+    return out;
+}
+// a device destroyed: its pool's fences destroyed, its record of queue calls locked dropped (a later device may get its handle)
+void forget_device(VkDevice device) {
+    std::unique_lock<std::mutex> g(m);
+    drain(VK_NULL_HANDLE, g);
+    for (auto it = fences.begin(); it != fences.end();)
+        if (it->first == device) { vkDestroyFence(device, it->second, nullptr); it = fences.erase(it); }
+        else ++it;
+    covered.erase(device);
+}
+void watcher() {
+    for (;;) {
+        std::shared_ptr<Job> jp;
+        {
+            std::unique_lock<std::mutex> g(m);
+            cv.wait(g, [] { return !watch.empty(); });
+            jp = watch.front(); watch.pop_front();
+        }
+        const double from = now_ms();
+        VkResult w;
+        do w = vkWaitForFences(jp->device, 1, &jp->fence, VK_TRUE, 1000000000ull); while (w == VK_TIMEOUT && now_ms() - from < 5000.0);
+        const double c = now_ms();
+        { std::lock_guard<std::mutex> g(m); jp->c = c; jp->lost = w != VK_SUCCESS; }
+        cv.notify_all();
+    }
+}
+void worker() {
+    // NR_TEST_PACE_TRACE=1 (tests): one line a present into dlssnr-amd-pace.csv (the game's folder)
+    static const bool trace_on = [] { char b[8] = {}; return GetEnvironmentVariableA("NR_TEST_PACE_TRACE", b, 8) && b[0] == '1'; }();
+    FILE* trace = trace_on ? nr::u8::fopen((std::string(nr::pe::module_folder()) + "\\dlssnr-amd-pace.csv").c_str(), "w") : nullptr;
+    if (trace) std::fprintf(trace, "s,a,c,shown,T,D,call,target,j,k\n");
+    const size_t W = 16;
+    double D = 0.0, c_prev = 0.0, shown_prev = 0.0, window_from = now_ms(), status_from = now_ms(), s_prev = 0.0, s_per = 0.0;
+    uint64_t stalls = 0, capped = 0; size_t stall_run = 0;
+    std::deque<double> h_busy, h_lat, h_slack, h_per, h_wait;
+    std::deque<bool> h_end;   // (h_lat's presents: a game frame's last - its entry in h_busy)
+    double grid_prev = 0.0;   // the last present's time on the grid of Anti-Latency off
+    std::vector<double> iv, held, lat;
+    nr::pe::frame_latency::Lateness hlp;   // the presents' start -> done for the game's frame latency object
+    double st_lat = 0.0, st_hold = 0.0, st_holdx = 0.0; uint64_t st_n = 0;   // the status's window (0.5 s)
+    for (;;) {
+        Job j;
+        {
+            std::unique_lock<std::mutex> g(m);
+            cv.wait(g, [] { return !jobs.empty(); });
+            std::shared_ptr<Job> jp = jobs.front(); jobs.pop_front(); working = 1; working_sc = jp->sc;
+            cv.wait(g, [&] { return jp->c > 0.0; });
+            j = *jp;
+        }
+        const double c = j.c;
+        const bool pacing = hold_on();
+        // present j of k at s + off + D, off = (j - (k - 1)) Teff / k; Teff the game frames' measured period (== T where the
+        // limiter sets the rate); a stall (latency > 2 x the window's median + 5 ms) is not counted and shown at once, and
+        // more than half a window of them is a new level; D decays fast; a present is held at most D (Anti-Latency on), one game
+        // frame on the grid (off)
+        if (j.gj == 0) {   // the game frame's period: the median of the last 16 intervals (a stall's one does not move it)
+            if (s_prev > 0.0 && j.s > s_prev) {
+                h_per.push_back(j.s - s_prev); while (h_per.size() > 16) h_per.pop_front();
+                std::vector<double> x(h_per.begin(), h_per.end());
+                std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end());
+                const double med = x[x.size() / 2];
+                double sum = 0.0; int n = 0;
+                for (double v : h_per) if (!(v > 100.0 && v > 4.0 * med)) { sum += v; ++n; }
+                s_per = n ? sum / double(n) : med;   // (the mean: a cycle of heavy and light frames - its median is one of them)
+            }
+            s_prev = j.s;
+        }
+        double Tcur; { std::lock_guard<std::mutex> g(m); Tcur = T; }
+        const double Teff = s_per > 0.0 ? s_per : Tcur;
+        const double off = j.gk > 1 ? (double(j.gj) - double(j.gk - 1)) * Teff / double(j.gk) : 0.0;
+        const bool group_end = j.gj + 1 == j.gk;
+        const double L = c - (j.s + off), b = c - std::max(c_prev, j.a);
+        late_pacer = hlp.add(L);
+        const double wq = c_prev > 0.0 && j.a > j.s ? c_prev - j.a : -1.0;   // (its first submit seen: its wait behind the frame before)
+        if (group_end) c_prev = c;
+        double med = 0.0;
+        if (!h_lat.empty()) { std::vector<double> x(h_lat.begin(), h_lat.end()); std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end()); med = x[x.size() / 2]; }
+        const bool stall = h_lat.size() >= W / 2 && L > 2.0 * med + 5.0;
+        if (stall) { ++stalls; grid_prev = 0.0; if (++stall_run > W / 2) { h_lat.clear(); h_end.clear(); h_busy.clear(); h_wait.clear(); stall_run = 0; } }
+        else {
+            stall_run = 0;
+            if (group_end) { h_busy.push_back(b); while (h_busy.size() > W) h_busy.pop_front(); h_wait.push_back(wq); while (h_wait.size() > W) h_wait.pop_front(); }
+            h_lat.push_back(L); h_end.push_back(group_end); while (h_lat.size() > W * j.gk) { h_lat.pop_front(); h_end.pop_front(); }
+            if (h_lat.size() == W / 2) {
+                // (the presents that came while the window filled - a fresh start, after a run of stalls - judged by the stall
+                // rule now that it can: the first NR frames (its network built, its pipelines made) left in would set D, every
+                // present after them held as long, and their busy the period)
+                std::vector<double> x(h_lat.begin(), h_lat.end());
+                std::nth_element(x.begin(), x.begin() + long(x.size() / 2), x.end());
+                const double lim = 2.0 * x[x.size() / 2] + 5.0;
+                size_t ib = 0;   // (h_busy's entry of the next game frame's last present)
+                for (size_t i = 0; i < h_lat.size();) {
+                    const bool e = h_end[i];
+                    if (h_lat[i] > lim) {
+                        ++stalls;
+                        if (e && ib < h_busy.size()) { h_busy.erase(h_busy.begin() + long(ib)); if (ib < h_wait.size()) h_wait.erase(h_wait.begin() + long(ib)); }
+                        h_lat.erase(h_lat.begin() + long(i)); h_end.erase(h_end.begin() + long(i));
+                    } else { if (e) ++ib; ++i; }
+                }
+            }
+        }
+        const bool ready = h_busy.size() >= W && !stall;
+        if (ready) {
+            double A = 0.0, Lx = 0.0;
+            for (double v : h_busy) A += v;
+            A /= double(h_busy.size());
+            for (double v : h_lat) Lx = std::max(Lx, v);
+            const double Dt = Lx + 0.3;
+            D = Dt > D ? Dt : std::max(Dt, D - 0.25 * (D - Dt));
+            std::lock_guard<std::mutex> g(m);
+            if (now_ms() - gf_seen.load() > 500.0) {   // (no game fence: Vulkan / D3D11 games - the presents' busy)
+                const double Tt = A * 1.015 + 0.03;
+                T = T <= 0.0 || Tt > T ? Tt : T + std::max(-0.01 * T, Tt - T);   // (a rise at once: the frames never start faster than the GPU ends them)
+                t_calm = std::abs(Tt - T) <= 0.03 * T ? std::min(t_calm.load() + 1, 1 << 20) : 0;
+                double wmin = 1e300; for (double v : h_wait) wmin = std::min(wmin, v);
+                q_drain = h_wait.size() >= 16 && wmin > 1.0 ? wmin / 8.0 : 0.0; q_drain_at = now_ms();
+            }
+        }
+        double target = c;
+        if (ready && pacing && limit_on()) {   // Anti-Latency on: the starts are even - start + D
+            target = j.s + off + D;
+            if (target > c + D) target = c + D;   // (every frame as late as the NR frame: more than one game frame at times)
+            if (Teff > 0.0 && target > c + Teff) ++capped;
+        } else if (ready && pacing && Teff > 0.0) {
+            // Anti-Latency off: the starts follow the GPU's queue (measured: start + D as uneven as the frames) - an even grid of
+            // the presents themselves: the one before + the period / k, never before its frame is done (late: the grid moves),
+            // pulled earlier while every present of the window waited, at most one game frame
+            const double per = Teff / double(j.gk);
+            double t = grid_prev > 0.0 ? grid_prev + per : c;
+            if (t < c) t = c;
+            h_slack.push_back(t - c); while (h_slack.size() > W * j.gk) h_slack.pop_front();
+            if (h_slack.size() >= W) {
+                double mn = h_slack.front(); for (double v : h_slack) mn = std::min(mn, v);
+                if (mn > 0.5) t = std::max(c, t - std::min(0.1 * per, mn - 0.3));
+            }
+            if (t > c + Teff) { t = c + Teff; ++capped; }
+            target = t;
+        }
+        grid_prev = target;
+        {
+            std::lock_guard<std::mutex> g(m);
+            cur_target = target;
+            cur_period = Teff;
+        }
+        hold_cv.notify_all();
+        if (target > now_ms()) sleep_until(target);
+        VkPresentInfoKHR info{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        VkPresentIdKHR pid{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+        VkSwapchainPresentFenceInfoEXT pfi{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
+        VkSwapchainPresentModeInfoEXT pmi{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT};
+        VkPresentId2KHR pid2{VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR};
+        const void* chain = nullptr;
+        if (j.has_id) { pid.pNext = chain; pid.swapchainCount = 1; pid.pPresentIds = &j.id; chain = &pid; }
+        if (j.has_fi) { pfi.pNext = chain; pfi.swapchainCount = 1; pfi.pFences = &j.fi; chain = &pfi; }
+        if (j.has_mode) { pmi.pNext = chain; pmi.swapchainCount = 1; pmi.pPresentModes = &j.mode; chain = &pmi; }
+        if (j.has_id2) { pid2.pNext = chain; pid2.swapchainCount = 1; pid2.pPresentIds = &j.id2; chain = &pid2; }
+        info.pNext = chain;
+        info.waitSemaphoreCount = 1; info.pWaitSemaphores = &j.wait;
+        info.swapchainCount = 1; info.pSwapchains = &j.sc; info.pImageIndices = &j.index;
+        VkResult r;
+        const double call_from = now_ms();
+        { QueueHold hq(j.q); r = present_receipt(j.real, j.q, &info); }
+        const double shown = now_ms();
+        {
+            std::lock_guard<std::mutex> g(m);
+            ++pres_seq;
+            pres_at = shown;
+            cur_target = 0.0;
+        }
+        hold_cv.notify_all();
+        if (trace) std::fprintf(trace, "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%u,%u\n", j.s, j.a, c, call_from, T, D, shown - call_from, target, j.gj, j.gk);
+        if (shown_prev > 0.0 && call_from - shown_prev < 1000.0) iv.push_back(call_from - shown_prev);
+        shown_prev = call_from;
+        held.push_back(call_from - c); lat.push_back(call_from - j.s);
+        st_lat += call_from - j.s; st_hold = std::max(st_hold, call_from - c); st_holdx = std::max(st_holdx, Teff > 0.0 ? (call_from - c) / Teff : 0.0); ++st_n;
+        std::map<std::string, uint64_t> un;
+        double lms = 0.0, Tnow = 0.0; uint64_t ln = 0;
+        bool status = false;
+        {
+            std::lock_guard<std::mutex> g(m);
+            if (r != VK_SUCCESS) results[j.sc] = r;
+            if (!j.lost) fences.push_back({j.device, j.fence});   // (a fence maybe still pending: left, never reset)
+            working = 0;
+            any = !jobs.empty();
+            if (shown - window_from >= 10000.0) un.swap(unpaced);
+            if (shown - status_from >= 500.0) { status = true; lms = lim_ms; ln = lim_n; lim_ms = 0.0; lim_n = 0; Tnow = T; }
+        }
+        cv.notify_all();
+        if (status && st_n) {   // NR Control: Anti-Latency runs where it waits (else the CPU or a frame cap sets the rate)
+            const bool binds = ln && lms / double(ln) > 0.05;
+            nr::pe::control::latency_facts(limit_on() ? (binds ? 1u : 2u) : 0u, float(Teff > 0.0 ? Teff : Tnow),
+                                           float(st_lat / double(st_n)), pacing ? 1u : 0u, float(st_hold), float(st_holdx), j.gk);
+            st_lat = st_hold = st_holdx = 0.0; st_n = 0; status_from = shown;
+        }
+        if (shown - window_from >= 10000.0 && !iv.empty()) {
+            std::vector<double> a = iv;
+            std::sort(a.begin(), a.end());
+            const auto pct = [&](double q) { return a[std::min(a.size() - 1, size_t(q * double(a.size())))]; };
+            double mi = 0.0; for (double v : a) mi += v; mi /= double(a.size());
+            double hm = 0.0, hx = 0.0, lm = 0.0, lx = 0.0;
+            for (double v : held) { hm += v; hx = std::max(hx, v); }
+            for (double v : lat) { lm += v; lx = std::max(lx, v); }
+            hm /= double(held.size()); lm /= double(lat.size());
+            std::string u;
+            for (const auto& [k, v] : un) { char one[120]; std::snprintf(one, sizeof one, "%s%s %llu", u.empty() ? "" : ", ", k.c_str(), (unsigned long long)v); u += one; }
+            if (trace) std::fflush(trace);
+            log("[nr] Anti-Latency %s, even frame pacing %s (10 s): %zu presents, %.1f /s, %u a game frame; apart p1 %.2f / p50 %.2f / "
+                "p99 %.2f / max %.2f ms; held after the GPU mean %.2f / max %.2f ms; start -> screen mean %.2f / max %.2f ms; "
+                "period %.2f ms; stalls %llu, held over one frame %llu%s%s", limit_on() ? "on" : "off", pacing ? "on" : "off",
+                held.size(), 1000.0 / mi, j.gk, a.front(), pct(0.5), pct(0.99), a.back(), hm, hx, lm, lx, Teff,
+                (unsigned long long)stalls, (unsigned long long)capped, u.empty() ? "" : "; not taken: ", u.c_str());
+            stalls = capped = 0;
+            iv.clear(); held.clear(); lat.clear();
+            window_from = shown;
+        }
+    }
+}
+}  // namespace pace
+
 VKAPI_ATTR VkResult VKAPI_CALL hk_create_swapchain(VkDevice device, const VkSwapchainCreateInfoKHR* ci,
                                                    const VkAllocationCallbacks* a, VkSwapchainKHR* out) {
     VkSwapchainCreateInfoKHR c = *ci;
@@ -5089,8 +9187,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_create_swapchain(VkDevice device, const VkSwap
     if (physical && surface_caps && surface_caps(physical, ci->surface, &caps) == VK_SUCCESS)
         c.imageUsage |= caps.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    // a held present keeps its image up to a frame: two more (Anti-Latency or even frame pacing on when the chain is made)
+    if (pace::on() && physical && surface_caps) {
+        c.minImageCount += 2;
+        if (caps.maxImageCount && c.minImageCount > caps.maxImageCount) c.minImageCount = caps.maxImageCount;
+    }
     VkResult r = real_create_swapchain(device, &c, a, out);
-    if (r != VK_SUCCESS && c.imageUsage != ci->imageUsage) {   // as the game asked, rather than none
+    if (r != VK_SUCCESS && (c.imageUsage != ci->imageUsage || c.minImageCount != ci->minImageCount)) {   // as the game asked, rather than none
         c = *ci;
         r = real_create_swapchain(device, &c, a, out);
     }
@@ -5109,6 +9212,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hk_create_swapchain(VkDevice device, const VkSwap
 }
 void retire_present_path(VkPresentPath& P);
 VKAPI_ATTR void VKAPI_CALL hk_destroy_swapchain(VkDevice device, VkSwapchainKHR sc, const VkAllocationCallbacks* a) {
+    const std::vector<VkSemaphore> paced = pace::forget(sc);   // (its held presents first)
     {
         std::lock_guard<std::mutex> route_guard(g_lock);
         std::lock_guard<std::mutex> guard(g_swap_lock);
@@ -5122,6 +9226,7 @@ VKAPI_ATTR void VKAPI_CALL hk_destroy_swapchain(VkDevice device, VkSwapchainKHR 
     }
     nr::pe::menu::vulkan_forget(device, sc);
     real_destroy_swapchain(device, sc, a);
+    for (VkSemaphore sem : paced) receipts::retire(device, sem);   // (after the swap chain: no present of it waits any more)
 }
 void hook_swapchains(HMODULE m) {
     void* create = reinterpret_cast<void*>(GetProcAddress(m, "vkCreateSwapchainKHR"));
@@ -5145,12 +9250,16 @@ std::atomic<ULONGLONG> g_game_present_ms{0}, g_wrapped_since_ms{0};
 std::mutex g_wrapper_lock;
 std::vector<HMODULE> g_wrappers;   // promoted (g_wrapper_lock)
 bool game_caller(void* address) {
-    HMODULE m = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCWSTR>(address), &m) || !m)
-        return true;   // code outside any module (generated): the game's
+    // asked inside vkd3d-proton's / DXVK's present, under their queue lock: the loader (GetModuleHandleExW, the loader
+    // lock) only for a caller outside the module asked last
     static thread_local HMODULE last = nullptr;
+    static thread_local ModuleRange last_range;
     static thread_local bool last_game = false, last_wrapper = false;
+    HMODULE m = nullptr;
+    if (last && in_range(last_range, address)) m = last;
+    else if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 static_cast<LPCWSTR>(address), &m) || !m)
+        return true;   // code outside any module (generated): the game's
     const ULONGLONG now = GetTickCount64();
     const auto served = [&](bool game, bool wrapper) {
         if (game) { g_game_present_ms = now; g_wrapped_since_ms = 0; return true; }
@@ -5168,31 +9277,47 @@ bool game_caller(void* address) {
             std::lock_guard<std::mutex> g(g_wrapper_lock);
             if (std::find(g_wrappers.begin(), g_wrappers.end(), m) == g_wrappers.end()) g_wrappers.push_back(m);
         }
-        log("[nr] Vulkan presents: every present for 2 s came through %ls; taken as the game's present path", path);
+        log("[nr] Vulkan presents: every present for 2 s came through %s; taken as the game's present path",
+            nr::u8::narrow(path).c_str());
         g_game_present_ms = now;
         return true;
     };
-    if (m == last) return served(last_game, last_wrapper);
-    bool game = m != g_opti && m != g_self && !in_translator(address), wrapper = false;
-    if (game) {
-        wchar_t path[MAX_PATH] = {};
-        GetModuleFileNameW(m, path, MAX_PATH);
-        std::wstring name = path;
-        const size_t slash = name.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) name = name.substr(slash + 1);
-        for (wchar_t& c : name) c = wchar_t(std::towlower(c));
-        // by name too: DXVK's / vkd3d-proton's DLLs share their names with OptiScaler's proxy (in_translator finds the
-        // first module of a name only)
-        for (const wchar_t* not_game : {L"fidelityfx", L"ffx", L"sl.", L"nvngx", L"libxess", L"winevulkan", L"dxgi", L"d3d9",
-                                        L"d3d10", L"d3d11", L"d3d12", L"dxvk", L"vkd3d"})
-            if (name.find(not_game) != std::wstring::npos) game = false;
-        if (!game) {   // a frame generator's or Streamline's only (not a translator's name): may be the game's path
-            wrapper = true;
-            for (const wchar_t* translator : {L"winevulkan", L"dxgi", L"d3d9", L"d3d10", L"d3d11", L"d3d12", L"dxvk", L"vkd3d"})
-                if (name.find(translator) != std::wstring::npos) wrapper = false;
+    if (m == last && (last_game || m != g_ngx_vk_client.load(std::memory_order_relaxed)))
+        return served(last_game, last_wrapper);
+    const bool vk_ngx_engine = (m != g_opti && m != g_self) && is_vulkan_ngx_engine(m);
+    bool game = false, wrapper = false;
+    if (vk_ngx_engine) {
+        game = true;
+        static std::atomic<HMODULE> logged_ngx_engine{nullptr};
+        if (logged_ngx_engine.exchange(m, std::memory_order_relaxed) != m) {
+            wchar_t path[MAX_PATH] = {};
+            GetModuleFileNameW(m, path, MAX_PATH);
+            log("[nr] Vulkan presents: RTX Remix / Vulkan-NGX module %s accepted as the game's present path",
+                nr::u8::narrow(path).c_str());
+        }
+    } else {
+        game = m != g_opti && m != g_self && !in_translator(address);
+        if (game) {
+            wchar_t path[MAX_PATH] = {};
+            GetModuleFileNameW(m, path, MAX_PATH);
+            std::wstring name = path;
+            const size_t slash = name.find_last_of(L"\\/");
+            if (slash != std::wstring::npos) name = name.substr(slash + 1);
+            for (wchar_t& c : name) c = wchar_t(std::towlower(c));
+            // by name too: DXVK's / vkd3d-proton's DLLs share their names with OptiScaler's proxy (in_translator finds the
+            // first module of a name only)
+            for (const wchar_t* not_game : {L"fidelityfx", L"ffx", L"sl.", L"nvngx", L"libxess", L"winevulkan", L"dxgi", L"d3d9",
+                                            L"d3d10", L"d3d11", L"d3d12", L"dxvk", L"vkd3d"})
+                if (name.find(not_game) != std::wstring::npos) game = false;
+            if (!game) {   // a frame generator's or Streamline's only (not a translator's name): may be the game's path
+                wrapper = true;
+                for (const wchar_t* translator : {L"winevulkan", L"dxgi", L"d3d9", L"d3d10", L"d3d11", L"d3d12", L"dxvk", L"vkd3d"})
+                    if (name.find(translator) != std::wstring::npos) wrapper = false;
+            }
         }
     }
     last = m;
+    last_range = range_of(m);
     last_game = game;
     last_wrapper = wrapper;
     return served(game, wrapper);
@@ -5209,6 +9334,10 @@ struct VkPresentRing {
     VkCommandBuffer cmd[kSlots] = {};
     VkFence fence[kSlots] = {};
     uint64_t ticket[kSlots] = {};   // the submission number each slot's fence stands for (0: none)
+    // an unsplit frame reuse network run's further parts (nr::pe::PresentPieces): command buffers of the slot's own, made
+    // when first wanted, submitted after cmd[slot] (vk_submit_parts; the slot's fence is on the last)
+    std::vector<VkCommandBuffer> pieces[kSlots];
+    std::vector<VkFence> marks[kSlots];   // the staged submission's (nr::pe::vk_submit_parts_staged), made when first wanted
     uint64_t submits = 0;
     int slot = 0;
     bool said_wait = false;
@@ -5229,7 +9358,7 @@ bool vk_ring_done_through(uint64_t submission) {
 }
 OwnImage g_vk_frame;       // the swap-chain image's copy the layers run on
 OwnImage g_vk_hudless;     // HUD FIX's capture: the swap-chain image as it was before the game's HUD (GENERAL)
-OwnImage g_vk_guides[kPresentGuideSets][2];   // [set][0 depth, 1 motion]: the evaluates' copies
+std::vector<std::array<OwnImage, 2>> g_vk_guides(kPresentGuideSets);   // [set][0 depth, 1 motion]: the evaluates' copies
 
 // `device_going`: the device is destroyed next (vk_present_forget, after vk_route_teardown idled it) - the ring goes
 // whatever its wait says, no handle of that device is kept.
@@ -5256,6 +9385,7 @@ void vk_ring_destroy(bool device_going = false) {
     }
     for (int i = 0; i < VkPresentRing::kSlots; ++i) {
         if (R.fence[i]) vkDestroyFence(R.device, R.fence[i], nullptr);
+        for (VkFence f : R.marks[i]) vkDestroyFence(R.device, f, nullptr);   // (each before its slot's fence)
     }
     if (R.pool) vkDestroyCommandPool(R.device, R.pool, nullptr);   // frees its command buffers
     const uint64_t submits = R.submits;   // the next ring numbers on from here (retired images compare against them)
@@ -5505,7 +9635,7 @@ VkFormat present_blit_format(VkFormat f) {
         case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_B5G6R5_UNORM_PACK16: case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
         case VK_FORMAT_B5G5R5A1_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16: case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
-        case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16: case VK_FORMAT_A4R4G4B4_UNORM_PACK16: case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
             return VK_FORMAT_R16G16B16A16_UNORM;
         default:
             return VK_FORMAT_UNDEFINED;
@@ -5530,11 +9660,11 @@ struct VkDump {
     VkDeviceSize size = 0;
     void* mapped = nullptr;
     VkDump() {
-        char b[MAX_PATH] = {};
+        char b[MAX_PATH * 4] = {};
         if (GetEnvironmentVariableA("NR_DEBUG_PRESENT_DUMP", b, MAX_PATH)) folder = b;
         char f[32] = {};
         if (GetEnvironmentVariableA("NR_DEBUG_PRESENT_FROM", f, 32)) from = std::strtoull(f, nullptr, 10);
-        if (!folder.empty()) CreateDirectoryA(folder.c_str(), nullptr);
+        if (!folder.empty()) nr::u8::make_dir(folder.c_str(), nullptr);
     }
     bool wanted() { return !folder.empty() && seen++ >= from && written < 60; }
     bool ensure(VkDevice d, VkDeviceSize bytes) {
@@ -5591,7 +9721,7 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     }
     VkPresentPath& P = *rec.path;
     P.presents = g_vk_present.presents;
-    for (size_t i = 0; i < kPresentGuideSets; ++i) P.sets[i] = g_vk_present.sets[i];
+    P.sets = g_vk_present.sets;
     tick_vk_retired();
     nr::asi::wilsjo2_vk_tick();
     const std::shared_ptr<const Chain> chain = chain_now();
@@ -5748,7 +9878,8 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     const VkImageLayout pic_rest = copy_bridge ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    const VkCommandBuffer cmd = R.cmd[s];
+    const VkCommandBuffer first = R.cmd[s];
+    VkCommandBuffer cmd = first;   // (where the recording goes on: a network run in parts ends in its last part)
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return nullptr;
     nr::gpu::reset(cmd);
     nr::gpu::Scope recording(nr::gpu::recording(cmd));
@@ -5798,9 +9929,21 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     VkHudless hudless;
     if (hud_captured) {
         hudless.image = w2_of(P.hudless);
-        hudless.estimate_too = hud_mode == 1;
     }
-    const bool changed = vk_present_run(cmd, P, chain, runs, P.frame.image, ff, w, h, hudless);
+    // An unsplit frame reuse network run's parts (nr::pe::PresentPieces): further command buffers of this slot, submitted
+    // after this one, each alone - its own GPU job (a compositor's work waits for one part, not the whole network); what
+    // follows the run goes into the last one handed out. `parts`: those handed out this Present.
+    std::vector<VkCommandBuffer> parts;
+    nr::pe::PresentPieces pieces;
+    pieces.next_vk = [&parts, &R, s] { return nr::pe::vk_piece_begin(R.device, R.pool, R.pieces[s], parts, "Present layers (Vulkan)"); };
+    // (staged: a present held on this queue goes in between the parts - NR's work on another queue does not hold it back)
+    pieces.staged = work_queue == queue && pace::parts_possible();
+    bool changed = false;
+    {
+        const nr::pe::PiecesOn on(&pieces);
+        changed = vk_present_run(cmd, P, chain, runs, P.frame.image, ff, w, h, hudless);
+    }
+    if (pieces.last_vk) cmd = pieces.last_vk;
     if (changed) {
         vk_barrier(cmd, P.frame.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vk_barrier(cmd, pic, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -5831,7 +9974,7 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
         vk_barrier(cmd, pic, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pic_rest);
     }
     if (bridge && !copy_bridge) ownership(cmd, image, nr_family, present_family, false);
-    if (vkEndCommandBuffer(cmd) != VK_SUCCESS || vkResetFences(R.device, 1, &R.fence[s]) != VK_SUCCESS) {
+    if (vkEndCommandBuffer(first) != VK_SUCCESS || !nr::pe::vk_end_parts(parts) || vkResetFences(R.device, 1, &R.fence[s]) != VK_SUCCESS) {
         unsubmitted();
         return nullptr;
     }
@@ -5840,7 +9983,7 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
     si.waitSemaphoreCount = info->waitSemaphoreCount;
     si.pWaitSemaphores = info->pWaitSemaphores;
     si.pWaitDstStageMask = stages.data();
-    si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    si.commandBufferCount = 1; si.pCommandBuffers = &first;
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &done;
     R.ticket[s] = ++R.submits;   // under g_lock (a failed submit re-makes the fence signalled: then done at once)
     guard.unlock();   // our submit takes the queue's lock (hk_queue_submit), as the game's do
@@ -5858,14 +10001,30 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
         si.waitSemaphoreCount = 1; si.pWaitSemaphores = &bridge->to_nr; si.pWaitDstStageMask = &all;
         si.pSignalSemaphores = &bridge->from_nr;
     }
-    if (r == VK_SUCCESS) {
-        r = test_fault("present_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit(work_queue, 1, &si, R.fence[s]);
-        work_submitted = r == VK_SUCCESS;
-        if (!work_submitted && bridge && !copy_bridge) {   // the exclusive image's ownership went to NR's family with the
-            // release: only NR's work gives it back - once more (a failed submit leaves everything it names as it was)
-            r = test_fault("present_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit(work_queue, 1, &si, R.fence[s]);
-            work_submitted = r == VK_SUCCESS;
+    // our work: its command buffer - or, a network run in parts, the first one with the waits, then each part alone, the
+    // last with the signals and the fence (vk_submit_parts). `went`: the first went (its waits are taken).
+    const auto submit_work = [&](bool& went) -> VkResult {
+        VkSubmitInfo head = si;
+        if (!parts.empty()) { head.signalSemaphoreCount = 0; head.pSignalSemaphores = nullptr; }
+        if (!parts.empty()) {   // (staged: the gate asked here, g_lock open)
+            const nr::pe::PartsGate gate = pace::parts_gate();
+            VkResult staged = VK_SUCCESS;
+            if (gate.active && nr::pe::vk_submit_parts_staged(R.device, work_queue, head, si, parts, R.fence[s], R.marks[s],
+                                                              gate, {}, {}, staged, went, "present_submit",
+                                                              "Present layers (Vulkan)"))
+                return staged;
+            if (!gate.active) nr::pe::staged_count(nr::pe::StagedOutcome::closed, pace::now_ms());
         }
+        const VkResult e = test_fault("present_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                           : vkQueueSubmit(work_queue, 1, &head, parts.empty() ? R.fence[s] : VK_NULL_HANDLE);
+        went = e == VK_SUCCESS;
+        return !went || parts.empty() ? e : nr::pe::vk_submit_parts(work_queue, si, parts, R.fence[s], "Present layers (Vulkan)");
+    };
+    if (r == VK_SUCCESS) {
+        r = submit_work(work_submitted);
+        if (!work_submitted && bridge && !copy_bridge)   // the exclusive image's ownership went to NR's family with the
+            // release: only NR's work gives it back - once more (a failed submit leaves everything it names as it was)
+            r = submit_work(work_submitted);
     }
     if (r == VK_SUCCESS && bridge) {
         VkSubmitInfo acquire{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -5923,10 +10082,10 @@ const VkPresentInfoKHR* vk_present_one(VkQueue queue, const VkPresentInfoKHR* in
         return nullptr;
     }
     if (dump && vkWaitForFences(R.device, 1, &R.fence[s], VK_TRUE, 5000000000ull) == VK_SUCCESS) {
-        char path[MAX_PATH + 32];
+        char path[MAX_PATH * 4 + 32];
         std::snprintf(path, sizeof path, "%s\\p_%05llu.raw", g_vk_dump.folder.c_str(),
                       static_cast<unsigned long long>(g_vk_dump.written));
-        if (FILE* f = std::fopen(path, "wb")) {
+        if (FILE* f = nr::u8::fopen(path, "wb")) {
             std::fwrite(g_vk_dump.mapped, 1, size_t(w) * h * bpp, f);
             std::fclose(f);
         }
@@ -5970,11 +10129,10 @@ const VkPresentInfoKHR* vk_present_layers(VkQueue queue, const VkPresentInfoKHR*
 
 void retire_present_path(VkPresentPath& P) {
     vk_forget(P.vk); P.layers.clear();
-    for (OwnImage* im : {&P.frame, &P.stage, &P.xfer, &P.hudless, &P.linear, &P.encoded, &P.hud_back, &P.hud_prev, &P.hud_alpha,
-                         &P.hud_stats})
+    P.clear_hud_inputs();
+    for (OwnImage* im : {&P.frame, &P.stage, &P.xfer, &P.hudless, &P.linear, &P.encoded, &P.hud_back, &P.hud_stats})
         retire_image(*im);
     for (auto& set : P.sets) set = VkGuideSet{};
-    P.hud_prev_valid = false;
 }
 
 // The device goes (vk_route_teardown, its queues idle): everything of the Present layers on it.
@@ -5985,8 +10143,8 @@ void vk_present_forget() {
     for (VkGuideSet& g : P.sets) g = VkGuideSet{};
     retire_image(P.linear);
     retire_image(P.encoded);
-    for (OwnImage* im : {&P.hud_back, &P.hud_prev, &P.hud_alpha, &P.hud_stats}) retire_image(*im);
-    P.hud_prev_valid = false;
+    P.clear_hud_inputs();
+    for (OwnImage* im : {&P.hud_back, &P.hud_stats}) retire_image(*im);
     retire_image(g_vk_frame);
     retire_image(g_vk_hudless);
     for (auto& set : g_vk_guides) for (OwnImage& im : set) retire_image(im);
@@ -6002,17 +10160,31 @@ void vk_present_forget() {
 
 // At a Vulkan evaluate while the chain has Present layers: its depth and motion copied (in the game's command buffer,
 // before the upscaler) into the oldest guide set, kept SHADER_READ_ONLY_OPTIMAL.
-void vk_capture_guides(VkCommandBuffer cmd, const VkFrame& f, const nr::asi::Wilsjo2VkFrame& wf) {
+void vk_capture_guides(VkCommandBuffer cmd, const VkFrame& f, const nr::asi::Wilsjo2VkFrame& wf,uint32_t feature) {
     VkPresentPath& P = g_vk_present;
-    VkGuideSet& g = vk_guide_slot(P);
-    const size_t k = size_t(&g - P.sets);
+    size_t k;
+    {
+        std::lock_guard<std::mutex> lock(g_swap_lock);
+        k = oldest_free_guide(P, [](uint64_t serial) {
+            return std::any_of(g_swaps.begin(), g_swaps.end(), [serial](const auto& entry) {
+                return entry.second.path && holds_guide(*entry.second.path, serial);
+            });
+        });
+    }
+    if (k == P.sets.size()) {
+        g_vk_guides.resize(k + 1);
+        P.sets.emplace_back();
+    }
+    auto& g = P.sets[k];
     const NVSDK_NGX_Resource_VK* src[2] = {f.depth, f.motion};
     const VkImageLayout layout[2] = {f.depth_layout, f.motion_layout};
     for (int i = 0; i < 2; ++i) {
+        if (!src[i]) continue;
         const auto& v = src[i]->Resource.ImageViewInfo;
         if (!ensure_image(g_vk_guides[k][i], VkFormat(v.Format), v.Width, v.Height, true)) { g.serial = 0; return; }
     }
     for (int i = 0; i < 2; ++i) {
+        if (!src[i]) continue;
         const auto& v = src[i]->Resource.ImageViewInfo;
         OwnImage& im = g_vk_guides[k][i];
         const VkFormat fmt = VkFormat(v.Format);
@@ -6043,7 +10215,7 @@ void vk_capture_guides(VkCommandBuffer cmd, const VkFrame& f, const nr::asi::Wil
         barrier(im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         im.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
-    vk_guide_stamp(P, g, f);
+    vk_guide_stamp(P, g, f,feature);
     const auto ref = [](const OwnImage& im) {
         nr::dlssnr::VkImageRef r;
         r.image = uint64_t(reinterpret_cast<uintptr_t>(im.image));
@@ -6052,10 +10224,11 @@ void vk_capture_guides(VkCommandBuffer cmd, const VkFrame& f, const nr::asi::Wil
         r.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         return r;
     };
-    g.depth = ref(g_vk_guides[k][0]);
+    g.depth = f.depth ? ref(g_vk_guides[k][0]) : nr::dlssnr::VkImageRef{};
     g.motion = ref(g_vk_guides[k][1]);
     g.w2 = wf;
     for (int i = 0; i < 2; ++i) {
+        if (!src[i]) continue;
         nr::asi::Wilsjo2VkImage& wi = i ? g.w2.motion : g.w2.depth;
         const OwnImage& im = g_vk_guides[k][i];
         wi.image = im.image; wi.format = im.format; wi.width = im.width; wi.height = im.height;
@@ -6220,6 +10393,7 @@ void* nr_vk_front_present(VkQueue queue, const VkPresentInfoKHR* info, void* cal
     const VkPresentInfoKHR* mine = (g_vk_present.wanted.load() || vk_present_due(g_vk_present)) ? vk_present_layers(queue, info) : nullptr;
     if (t_present_failure < 0) return reinterpret_cast<void*>(intptr_t(t_present_failure));
     if (const VkPresentInfoKHR* menu = vk_present_menu(queue, mine ? mine : info)) mine = menu;
+    t_front_game = true;   // (hk_queue_present: the frame ends there, past OptiScaler's detour)
     return const_cast<VkPresentInfoKHR*>(mine ? mine : info);
 }
 namespace {
@@ -6253,7 +10427,9 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_evaluate(VkCommandBuffer cmd, const NVSDK_NG
         return real_vk_evaluate(cmd, h, p, callback);
     }
     VkFrame f;
-    if (!read_vk_frame(p, t, f)) {
+    const bool inputs_ready = read_vk_frame(p, t, f);
+    if (!inputs_ready) {
+        cut_reuse_guides(g_vk_present.sets,h->Id);
         if (!t.said) {
             t.said = true;
             log("[nr] OptiScaler Vulkan feature %u: no colour, output, depth or motion vector image in its evaluate; NR "
@@ -6290,7 +10466,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_evaluate(VkCommandBuffer cmd, const NVSDK_NG
     }
     const nr::asi::Wilsjo2VkFrame wf = wilsjo2_vk_frame(p, f);
     if (plan.present) {
-        vk_capture_guides(cmd, f, wf);
+        vk_capture_guides(cmd, f, wf,h->Id);
         if (g_front.load() == 0) decide_front(VK_NULL_HANDLE);   // the game may present through an address of its own
     }
     ++g_fg_frames;
@@ -6302,9 +10478,25 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_vk_evaluate(VkCommandBuffer cmd, const NVSDK_NG
         const uint32_t rx = before_renodx ? f.color_x : 0u, ry = before_renodx ? f.color_y : 0u;
         const uint32_t rw = before_renodx ? f.render_w : w2_aw, rh = before_renodx ? f.render_h : w2_ah;
         // the colour as its view gives it (a transfer copy where the image allows one, else our copy program: 0.0.7's)
-        if (!copy_in(cmd, f.color, f.color_layout, f.color_usage, rx, ry, rw, rh, t.copy, VK_IMAGE_LAYOUT_GENERAL)) {
+        // (a dynamic resolution) at the region's size until that size moves, then at the colour's extent (as the D3D12 route)
+        const auto& cvi = f.color->Resource.ImageViewInfo;
+        if (t.copy_w && (t.copy_w != rw || t.copy_h != rh) && !t.copy_drs) {
+            t.copy_drs = true;
+            log("[nr] Vulkan route: the render size moves (a dynamic resolution): the colour's copy before the upscaler made for "
+                "sizes up to %ux%u", std::max(rw, uint32_t(cvi.Width)), std::max(rh, uint32_t(cvi.Height)));
+        }
+        t.copy_w = rw; t.copy_h = rh;
+        const uint32_t copy_aw = t.copy_drs ? std::max(rw, uint32_t(cvi.Width)) : rw;
+        const uint32_t copy_ah = t.copy_drs ? std::max(rh, uint32_t(cvi.Height)) : rh;
+        if (!copy_in(cmd, f.color, f.color_layout, f.color_usage, rx, ry, rw, rh, t.copy, VK_IMAGE_LAYOUT_GENERAL, false, false,
+                     copy_aw, copy_ah)) {
             // the layers before the upscaler cannot run this frame (said by copy_in's caller once): the upscaler and the
             // layers after it still do (0.0.7 ran its after-SR NR on its own)
+            const auto& ci = f.color->Resource.ImageViewInfo;
+            skip_before_layers(before, nr_on,
+                               rect_fits(rx, ry, rw, rh, ci.Width, ci.Height)
+                                   ? "the colour could not be copied (see the log)"
+                                   : "the game's colour region lies outside its texture");
             static bool said = false;
             if (!said) { said = true; log("[nr] Vulkan route: the colour could not be read for the layers before the upscaler; they skip such frames, the layers after it run"); }
             guard.unlock();
@@ -6369,6 +10561,11 @@ struct D11Route {
     // the D3D11 objects a slot's command buffer reads or writes, a reference each until its fence is waited for: DXVK
     // keeps them for its own work only, and a game may let a guide go right after the evaluate
     std::vector<IUnknown*> held[kRing];
+    // an unsplit frame reuse network run's further parts (nr::pe::PresentPieces, d11_pieces): command buffers of the slot's
+    // own (made when first wanted), and those the recording begun last handed out - submitted after cmd[slot], each alone
+    std::vector<VkCommandBuffer> pieces[kRing];
+    std::vector<VkFence> marks[kRing];   // the staged submission's (nr::pe::vk_submit_parts_staged), made when first wanted
+    std::vector<VkCommandBuffer> parts;
     int slot = 0;
     bool said_wait = false;
     VkResult last_error = VK_SUCCESS;   // our last command buffer's failure (d11_route_failed)
@@ -6382,6 +10579,14 @@ void d11_hold(IUnknown* r) {
     if (!r) return;
     r->AddRef();
     g_d11.held[g_d11.slot].push_back(r);
+}
+// nr::pe::PresentPieces for a recording of ours (d11_begin's): its parts in the slot's further command buffers, submitted by
+// d11_submit after the first, each alone (where the recording goes on: nr::pe::present_tail)
+nr::pe::PresentPieces d11_pieces() {
+    nr::pe::PresentPieces p;
+    p.next_vk = [] { return nr::pe::vk_piece_begin(g_vk.dev.device, g_d11.pool, g_d11.pieces[g_d11.slot], g_d11.parts, "D3D11 route"); };
+    p.staged = pace::parts_possible();   // (d11_submit: a present held on DXVK's queue goes in between the parts)
+    return p;
 }
 
 // Our textures (the colour's copy), released as the D3D12 ones: 64 more D3D11 evaluates AND 2 s.
@@ -6405,12 +10610,17 @@ void tick_d11_retired() {
 struct D11Tracked {
     VkTracked vk;                         // the layers' states (the Vulkan route's)
     ID3D11Texture2D* copy = nullptr;      // the colour's region, before the upscaler
+    // (a dynamic resolution) the region size last used and whether it has moved: then the copy (and the mirror) at the colour's size
+    uint32_t copy_w = 0, copy_h = 0;
+    bool copy_drs = false;
+    ID3D11Texture2D* mirror = nullptr;    // _SRGB twin back for the upscaler when colour is _SRGB
 };
 std::unordered_map<uint32_t, D11Tracked> g_d11_features;   // g_lock
 
 void d11_forget(D11Tracked& t) {
     vk_forget(t.vk);
     retire_texture(t.copy);
+    retire_texture(t.mirror);
 }
 
 bool d11_route_release(const char* why);
@@ -6508,6 +10718,7 @@ void d11_route_failed(bool at_once = false);
 VkCommandBuffer d11_begin() {
     if (g_d11.recording) discard_session_timing();   // the last one was begun and never submitted
     g_d11.recording = false;
+    g_d11.parts.clear();
     const int s = g_d11.slot;
     if (!g_d11.fence[s]) {   // a failed submit's fence that could not be made again (d11_submit): made here; else this
         // frame goes on without NR's work and the next tries again (a failure like a failed submit: 30 in a row stop NR
@@ -6563,6 +10774,10 @@ VkCommandBuffer d11_begin() {
 bool d11_submit(VkCommandBuffer cmd) {
     const int s = g_d11.slot;
     g_d11.recording = false;
+    // (a network run in parts - d11_pieces: the recording went on in its last part; the parts go after the first, each alone)
+    std::vector<VkCommandBuffer> parts;
+    parts.swap(g_d11.parts);
+    if (!parts.empty()) cmd = parts.back();
     {   // DXVK's later work on what we read or wrote (guide copies, its own images) waits for ours: it does not know of it
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -6570,15 +10785,36 @@ bool d11_submit(VkCommandBuffer cmd) {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
     }
-    VkResult r = vkEndCommandBuffer(cmd);
+    const VkCommandBuffer first = g_d11.cmd[s];
+    VkResult r = vkEndCommandBuffer(first);
+    if (r == VK_SUCCESS && !nr::pe::vk_end_parts(parts)) r = VK_ERROR_UNKNOWN;
     const char* step = "end";
-    if (r == VK_SUCCESS) {
+    nr::pe::PartsGate gate;   // (staged: the network's parts with a present held - d11_pieces)
+    if (r == VK_SUCCESS && !parts.empty() && g_d11.fence[s]) {
+        gate = pace::parts_gate();
+        if (!gate.active) nr::pe::staged_count(nr::pe::StagedOutcome::closed, pace::now_ms());
+    }
+    if (r == VK_SUCCESS && gate.active) {
+        g_d11.interop->FlushRenderingCommands();
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1; si.pCommandBuffers = &first;
+        bool went = false;
+        IDXGIVkInteropDevice* const ix = g_d11.interop;
+        if (!nr::pe::vk_submit_parts_staged(g_vk.dev.device, g_d11.queue, si, VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO},
+                                            parts, g_d11.fence[s], g_d11.marks[s], gate, [ix] { ix->LockSubmissionQueue(); },
+                                            [ix] { ix->ReleaseSubmissionQueue(); }, r, went, "d11_submit", "D3D11 route"))
+            gate.active = false;   // (its fences could not be made: as without staging, below)
+        step = "submit on DXVK's queue";
+    }
+    if (r == VK_SUCCESS && !gate.active) {
         g_d11.interop->FlushRenderingCommands();
         g_d11.interop->LockSubmissionQueue();
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        si.commandBufferCount = 1; si.pCommandBuffers = &first;
         r = !g_d11.fence[s] ? VK_ERROR_INITIALIZATION_FAILED : test_fault("d11_submit") ? VK_ERROR_OUT_OF_DEVICE_MEMORY
-                                                                                     : vkQueueSubmit(g_d11.queue, 1, &si, g_d11.fence[s]);
+            : vkQueueSubmit(g_d11.queue, 1, &si, parts.empty() ? g_d11.fence[s] : VK_NULL_HANDLE);
+        if (r == VK_SUCCESS && !parts.empty())
+            r = nr::pe::vk_submit_parts(g_d11.queue, VkSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO}, parts, g_d11.fence[s], "D3D11 route");
         step = "submit on DXVK's queue";
         g_d11.interop->ReleaseSubmissionQueue();
     }
@@ -6683,13 +10919,16 @@ bool d11_clone(ID3D11Texture2D*& copy, ID3D11Resource* src) {
 
 // At a D3D11 evaluate while the chain has Present layers: its depth and motion copied (by the game's context, before
 // the upscaler) into the oldest guide set.
-void d11_capture_guides(ID3D11DeviceContext* ctx, const D11Image& depth, const D11Image& motion, const VkFrame& f) {
-    VkGuideSet& g = vk_guide_slot(g_d11_present);
-    const size_t k = size_t(&g - g_d11_present.sets);
-    if (!d11_clone(g_d11_guides[k][0], depth.res) || !d11_clone(g_d11_guides[k][1], motion.res)) { g.serial = 0; return; }
-    ctx->CopyResource(g_d11_guides[k][0], depth.res);
+void d11_capture_guides(ID3D11DeviceContext* ctx, const D11Image& depth, const D11Image& motion, const VkFrame& f,uint32_t feature) {
+    // This D3D11 path retains at most three serials.
+    static_assert(kPresentGuideSets > 3);
+    const size_t k = oldest_free_guide(g_d11_present, [](uint64_t serial) { return holds_guide(g_d11_present, serial); });
+    auto& g = g_d11_present.sets[k];
+    if (!depth.res && g_d11_guides[k][0]) retire_texture(g_d11_guides[k][0]);
+    if ((depth.res && !d11_clone(g_d11_guides[k][0], depth.res)) || !d11_clone(g_d11_guides[k][1], motion.res)) { g.serial = 0; return; }
+    if (depth.res) ctx->CopyResource(g_d11_guides[k][0], depth.res);
     ctx->CopyResource(g_d11_guides[k][1], motion.res);
-    vk_guide_stamp(g_d11_present, g, f);
+    vk_guide_stamp(g_d11_present, g, f,feature);
     g.w2 = nr::asi::Wilsjo2VkFrame{};
     g.w2.flags = f.flags_known ? f.flags : 0u;
     g.w2.reset = f.reset;
@@ -6714,6 +10953,7 @@ bool d11_route_release(const char* why) {
     }
     // Session teardown also joins pending builders. No record is reusable after its pool is destroyed.
     for (auto cmd : g_d11.cmd) if (cmd) nr::gpu::reset(cmd);
+    for (const auto& ring : g_d11.pieces) for (auto cmd : ring) nr::gpu::reset(cmd);
     for (auto& [id, t] : g_d11_features) d11_forget(t);
     retire_present_path(g_d11_present);
     g_d11_present.chain_version = 0;
@@ -6731,6 +10971,7 @@ bool d11_route_release(const char* why) {
     for (int i = 0; i < D11Route::kRing; ++i) {
         for (IUnknown* r : g_d11.held[i]) r->Release();
         if (g_d11.fence[i]) vkDestroyFence(g_vk.dev.device, g_d11.fence[i], nullptr);
+        for (VkFence f : g_d11.marks[i]) vkDestroyFence(g_vk.dev.device, f, nullptr);   // (each before its slot's fence)
     }
     if (g_d11.pool) vkDestroyCommandPool(g_vk.dev.device, g_d11.pool, nullptr);
     if (g_d11.interop) g_d11.interop->Release();
@@ -6832,7 +11073,7 @@ void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device) {
         VkGuideSet& g = P.sets[k];
         if (!g.serial) continue;
         D11Image d, m;
-        if (!d11_image(g_d11_guides[k][0], d) || !d11_image(g_d11_guides[k][1], m)) { g.serial = 0; continue; }
+        if ((g_d11_guides[k][0] && !d11_image(g_d11_guides[k][0], d)) || !d11_image(g_d11_guides[k][1], m)) { g.serial = 0; continue; }
         g.depth = vk_ref(&d.ngx, d.layout, false, d.usage);
         g.motion = vk_ref(&m.ngx, m.layout, false, m.usage);
         g.w2.depth = w2_image(&d.ngx, d.layout);
@@ -6842,12 +11083,23 @@ void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device) {
     device->GetImmediateContext(&ctx);
     if (!ctx) return;
     struct Ctx { ID3D11DeviceContext* c; ~Ctx() { c->Release(); } } ctx_hold{ctx};
-    ctx->CopyResource(g_d11_target, back);
-    const VkCommandBuffer cmd = d11_begin();
+    // The first layer reads the back buffer where it is (DXVK's image, sampled) and stores into our copy - the
+    // context's copy of the back buffer into ours goes; vk_present_run copies it in itself when something reads our copy
+    // first. Only for a back buffer in our copy's format that can be sampled. NR_PRESENT_READ_BACK=0: as before.
+    static const bool read_back_off = [] { const char* e = std::getenv("NR_PRESENT_READ_BACK"); return e && e[0] == '0'; }();
+    D11Image back_img;
+    const bool read_back = !read_back_off && bd.Format == format && d11_image(back, back_img) &&
+                           (back_img.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && back_img.ngx.Resource.ImageViewInfo.Width == w &&
+                           back_img.ngx.Resource.ImageViewInfo.Height == h;
+    nr::dlssnr::VkImageRef back_ref;
+    if (read_back) back_ref = vk_ref(&back_img.ngx, back_img.layout, false, back_img.usage);
+    else ctx->CopyResource(g_d11_target, back);
+    VkCommandBuffer cmd = d11_begin();
     if (!cmd) return;
     nr::gpu::Scope recording(nr::gpu::recording(cmd));
     g_native_uses.touch();
     d11_hold(g_d11_target);
+    if (read_back) d11_hold(back);
     for (auto& set : g_d11_guides) for (ID3D11Texture2D* t : set) d11_hold(t);
     const VkImage ti = reinterpret_cast<VkImage>(target.ngx.Resource.ImageViewInfo.Image);
     const VkFormat tf = VkFormat(target.ngx.Resource.ImageViewInfo.Format);
@@ -6857,30 +11109,44 @@ void d11_present_layers(IDXGISwapChain* sc, ID3D11Device* device) {
     if (hud_captured && d11_image(hud_cap.hudless, hl)) {
         d11_hold(hud_cap.hudless);
         hudless.image = w2_image(&hl.ngx, hl.layout);
-        hudless.estimate_too = hud_mode == 1;
     }
-    // Captured with no copy this frame: the layers' answer as it is (no estimate)
-    const bool changed = vk_present_run(cmd, P, chain, runs, ti, tf, w, h, hudless);
+    // Captured with no copy this frame: the layers' answer as it is
+    bool filled = true;
+    bool changed = false;
+    {   // (an unsplit frame reuse network run in parts: d11_pieces)
+        nr::pe::PresentPieces pieces = d11_pieces();
+        const nr::pe::PiecesOn on(&pieces);
+        changed = vk_present_run(cmd, P, chain, runs, ti, tf, w, h, hudless, read_back ? &back_ref : nullptr, &filled);
+        cmd = nr::pe::present_tail(cmd);
+    }
     if (target.layout != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, ti, VK_IMAGE_LAYOUT_GENERAL, target.layout);
-    if (!d11_submit(cmd)) { d11_route_failed(); return; }
-    if (changed) ctx->CopyResource(back, g_d11_target);
+    if (!d11_submit(cmd)) {   // (as the Windows route: frame reuse's rows say why; the frames are on time again)
+        const std::string why = "Cannot run: D3D11: Vulkan command submission returned " + std::to_string(int(g_d11.last_error));
+        for (const Layer* layer : layers) if (reuse_layer(*layer)) {
+            layer_note(*layer, 2, 3, why.c_str());
+            nr::pe::control::layer_reuse_failed(row_number(*layer), why.c_str());
+        }
+        nr::pe::Session::note_frames_delayed(0);
+        d11_route_failed();
+        return;
+    }
+    if (changed && filled) ctx->CopyResource(back, g_d11_target);
 }
 
 NVSDK_NGX_Result NR_NGX_MSABI hk_d11_create(ID3D11DeviceContext* ctx, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter* p,
                                            NVSDK_NGX_Handle** out) {
+    CreateBlock block = create_block_before(p);
     const NVSDK_NGX_Result r = real_d11_create(ctx, feature, p, out);
     if (r == NVSDK_NGX_Result_Success && out && *out) {
+        create_block_after(block, p);
         std::lock_guard<std::mutex> guard(g_lock);
         D11Tracked& t = g_d11_features[(*out)->Id];
         d11_forget(t);
         t = D11Tracked{};
         t.vk.feature = int(feature);
-        t.vk.create = create_sizes(p);
-        int flags = 0;
-        if (p && p->Get("DLSS.Feature.Create.Flags", &flags) == NVSDK_NGX_Result_Success) {
-            t.vk.flags = uint32_t(flags);
-            t.vk.flags_known = true;
-        }
+        t.vk.create = block.sizes;
+        t.vk.flags = block.flags;
+        t.vk.flags_known = block.flags_known;
         log("[nr] OptiScaler D3D11 feature %u made: NGX feature %d, flags 0x%x%s", (*out)->Id, int(feature), t.vk.flags,
             t.vk.flags_known ? "" : " (not given)");
     }
@@ -6949,7 +11215,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
         ID3D11Resource* m = d11_resource(p, "MotionVectors", &unused);
         if (!m) m = d11_resource(p, "DLSSD.MotionVectors", &unused);
         ID3D11Resource* e = d11_resource(p, "ExposureTexture", &unused);
-        got = d11_image(c, colour) && d11_image(o, output) && d11_image(d, depth) && d11_image(m, motion);
+        got = d11_image(c, colour) && d11_image(o, output) && (d ? d11_image(d, depth) : reuse_needs_vectors_only()) && d11_image(m, motion);
         if (e && d11_image(e, exposure)) {
             // a typeless exposure (DXVK makes it an integer image of that size, its format changeable) read as the
             // float it holds, as the 0.0.7 route's D3D12 view of it (R32_TYPELESS as R32_FLOAT)
@@ -6965,6 +11231,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
         }
     }
     if (!got) {
+        cut_reuse_guides(g_d11_present.sets,h->Id);
         if (!t.vk.said) {
             t.vk.said = true;
             log("[nr] OptiScaler D3D11 feature %u: no colour, output, depth or motion vector texture DXVK can show; NR "
@@ -6973,7 +11240,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
         guard.unlock();
         return real_d11_evaluate(ctx, h, p, callback);
     }
-    f.color = &colour.ngx; f.output = &output.ngx; f.depth = &depth.ngx; f.motion = &motion.ngx;
+    f.color = &colour.ngx; f.output = &output.ngx; f.depth = depth.ok() ? &depth.ngx : nullptr; f.motion = &motion.ngx;
     f.exposure = exposure.ok() ? &exposure.ngx : nullptr;
     f.color_layout = colour.layout; f.output_layout = output.layout; f.depth_layout = depth.layout;
     f.motion_layout = motion.layout; f.exposure_layout = exposure.layout;
@@ -6984,13 +11251,17 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
         int flags = 0;
         if (p->Get("DLSS.Feature.Create.Flags", &flags) == NVSDK_NGX_Result_Success) { f.flags = uint32_t(flags); f.flags_known = true; }
     }
-    read_frame_dims(p, f, t.vk.create);
+    if (!read_frame_dims(p, f, t.vk.create)) {
+        cut_reuse_guides(g_d11_present.sets, h->Id);
+        guard.unlock();
+        return real_d11_evaluate(ctx, h, p, callback);
+    }
     const bool nr_on = nr::dlssnr::frame_keys();
     VkPlan plan;
     plan_layers_vk(t.vk, f, nr_on, "D3D11 games", plan, g_d11_present);
     g_d11_present.wanted = plan.present;
     g_present.evaluate_ms = GetTickCount64();
-    if (plan.present) d11_capture_guides(ctx, depth, motion, f);
+    if (plan.present) d11_capture_guides(ctx, depth, motion, f,h->Id);
     const nr::asi::Wilsjo2VkFrame wf = wilsjo2_vk_frame(p, f);
     ++g_fg_frames;
     NVSDK_NGX_Result r;
@@ -7005,27 +11276,40 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
             src->GetDesc(&cd);
             src->Release();
         }
-        D3D11_TEXTURE2D_DESC have{};
-        if (t.copy) t.copy->GetDesc(&have);
-        if (!t.copy || have.Format != cd.Format || have.Width != rw || have.Height != rh) {
-            retire_texture(t.copy);
-            D3D11_TEXTURE2D_DESC d{};
-            d.Width = rw; d.Height = rh; d.MipLevels = 1; d.ArraySize = 1; d.Format = cd.Format;
-            d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
-            d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-            if (!cd.Format || FAILED(g_d11.device->CreateTexture2D(&d, nullptr, &t.copy))) {
-                t.copy = nullptr;
-                static bool said = false;
-                if (!said) { said = true; log("[nr] D3D11 route: the colour's copy (DXGI format %d) could not be made; NR "
-                                              "before the upscaler does not run", int(cd.Format)); }
-            }
-        }
+        const DXGI_FORMAT copy_fmt = writable(cd.Format);
         D11Image copy;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
-        if (t.copy && d11_image(t.copy, copy)) {
-            const D3D11_BOX box{rx, ry, 0, rx + rw, ry + rh, 1};
-            ctx->CopySubresourceRegion(t.copy, 0, 0, 0, 0, colour.res, 0, &box);
-            cmd = d11_begin();
+        const bool copy_fits = rect_fits(rx, ry, rw, rh, cd.Width, cd.Height);
+        // (a dynamic resolution) at the region's size until that size moves, then at the colour's (as the D3D12 route)
+        if (t.copy_w && (t.copy_w != rw || t.copy_h != rh) && !t.copy_drs) {
+            t.copy_drs = true;
+            log("[nr] D3D11 route: the render size moves (a dynamic resolution): the colour's copy before the upscaler made for "
+                "sizes up to %ux%u", std::max<uint32_t>(rw, cd.Width), std::max<uint32_t>(rh, cd.Height));
+        }
+        t.copy_w = rw; t.copy_h = rh;
+        const uint32_t copy_aw = t.copy_drs ? std::max<uint32_t>(rw, cd.Width) : rw;
+        const uint32_t copy_ah = t.copy_drs ? std::max<uint32_t>(rh, cd.Height) : rh;
+        if (copy_fits) {
+            D3D11_TEXTURE2D_DESC have{};
+            if (t.copy) t.copy->GetDesc(&have);
+            if (!t.copy || have.Format != copy_fmt || have.Width != copy_aw || have.Height != copy_ah) {
+                retire_texture(t.copy);
+                D3D11_TEXTURE2D_DESC d{};
+                d.Width = copy_aw; d.Height = copy_ah; d.MipLevels = 1; d.ArraySize = 1; d.Format = copy_fmt;
+                d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
+                d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+                if (!copy_fmt || FAILED(g_d11.device->CreateTexture2D(&d, nullptr, &t.copy))) {
+                    t.copy = nullptr;
+                    static bool said = false;
+                    if (!said) { said = true; log("[nr] D3D11 route: the colour's copy (DXGI format %d) could not be made; NR "
+                                                  "before the upscaler does not run", int(copy_fmt)); }
+                }
+            }
+            if (t.copy && d11_image(t.copy, copy)) {
+                const D3D11_BOX box{rx, ry, 0, rx + rw, ry + rh, 1};
+                ctx->CopySubresourceRegion(t.copy, 0, 0, 0, 0, colour.res, 0, &box);
+                cmd = d11_begin();
+            }
         }
         if (cmd) {
             nr::gpu::Scope recording(nr::gpu::recording(cmd));
@@ -7037,23 +11321,58 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
             if (copy.layout != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, ci, copy.layout, VK_IMAGE_LAYOUT_GENERAL);
             nr::dlssnr::VkImageRef ref;
             ref.image = uint64_t(reinterpret_cast<uintptr_t>(ci));
-            ref.format = copy.ngx.Resource.ImageViewInfo.Format; ref.width = rw; ref.height = rh;
+            ref.format = copy.ngx.Resource.ImageViewInfo.Format; ref.width = copy_aw; ref.height = copy_ah;   // (its own extent)
             ref.layout = uint32_t(VK_IMAGE_LAYOUT_GENERAL);
             ref.usage = copy.usage;
-            run_before_vk(cmd, t.vk, plan.before, f, wf, nr_on, ref, rw, rh, plan.chain->inspect,
-                          plan.after.empty() && !plan.present_takes);
+            {   // (an unsplit frame reuse network run in parts: d11_pieces)
+                nr::pe::PresentPieces pieces = d11_pieces();
+                const nr::pe::PiecesOn on(&pieces);
+                run_before_vk(cmd, t.vk, plan.before, f, wf, nr_on, ref, rw, rh, plan.chain->inspect,
+                              plan.after.empty() && !plan.present_takes);
+                cmd = nr::pe::present_tail(cmd);
+            }
             if (copy.layout != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, ci, VK_IMAGE_LAYOUT_GENERAL, copy.layout);
             if (!d11_submit(cmd)) d11_route_failed();   // the copy holds the colour as it came
             ID3D11Texture2D* mine = t.copy;
+            // (an sRGB colour: our copy is its UNORM twin, the same bytes read as other values - only a mirror in the
+            // colour's format may go; without one the game's colour goes, this frame's layers before the upscaler lost)
+            bool own = false;
+            if (copy_fmt != cd.Format) {
+                D3D11_TEXTURE2D_DESC mh{};
+                if (t.mirror) t.mirror->GetDesc(&mh);
+                if (!t.mirror || mh.Format != cd.Format || mh.Width != copy_aw || mh.Height != copy_ah) {
+                    retire_texture(t.mirror);
+                    D3D11_TEXTURE2D_DESC md{};
+                    md.Width = copy_aw; md.Height = copy_ah; md.MipLevels = 1; md.ArraySize = 1; md.Format = cd.Format;
+                    md.SampleDesc.Count = 1; md.Usage = D3D11_USAGE_DEFAULT;
+                    md.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    if (FAILED(g_d11.device->CreateTexture2D(&md, nullptr, &t.mirror))) t.mirror = nullptr;
+                }
+                if (t.mirror) {
+                    ctx->CopyResource(t.mirror, t.copy);
+                    mine = t.mirror;
+                } else {
+                    own = true;
+                    static bool said = false;
+                    if (!said) { said = true; log("[nr] D3D11 route: the sRGB colour's mirror could not be made; the layers before "
+                                                  "the upscaler skip such frames, the layers after it run"); }
+                }
+            }
             guard.unlock();
-            if (colour.as_resource) p->Set(f.color_key, static_cast<ID3D11Resource*>(mine));
-            else p->Set(f.color_key, static_cast<void*>(mine));
-            const bool moved = rx || ry;
+            if (!own) {
+                if (colour.as_resource) p->Set(f.color_key, static_cast<ID3D11Resource*>(mine));
+                else p->Set(f.color_key, static_cast<void*>(mine));
+            }
+            const bool moved = !own && (rx || ry);
             if (moved) { p->Set("DLSS.Input.Color.Subrect.Base.X", 0u); p->Set("DLSS.Input.Color.Subrect.Base.Y", 0u); }
             r = real_d11_evaluate(ctx, h, p, callback);
             if (colour.as_resource) p->Set(f.color_key, colour.res); else p->Set(f.color_key, static_cast<void*>(colour.res));
             if (moved) { p->Set("DLSS.Input.Color.Subrect.Base.X", f.color_x); p->Set("DLSS.Input.Color.Subrect.Base.Y", f.color_y); }
         } else {
+            skip_before_layers(plan.before, nr_on,
+                               copy_fits
+                                   ? "the colour could not be copied (see the log)"
+                                   : "the game's colour region lies outside its texture");
             guard.unlock();
             r = real_d11_evaluate(ctx, h, p, callback);
         }
@@ -7069,7 +11388,7 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
     const auto it = g_d11_features.find(h->Id);
     if (it == g_d11_features.end()) return r;
     D11Tracked& t2 = it->second;
-    const VkCommandBuffer cmd = d11_begin();
+    VkCommandBuffer cmd = d11_begin();
     if (!cmd) return r;
     nr::gpu::Scope recording(nr::gpu::recording(cmd));
     g_native_uses.touch();
@@ -7080,7 +11399,12 @@ NVSDK_NGX_Result NR_NGX_MSABI hk_d11_evaluate(ID3D11DeviceContext* ctx, const NV
     const VkImageLayout kept = f.output_layout;
     if (kept != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, oi, kept, VK_IMAGE_LAYOUT_GENERAL);
     f.output_layout = VK_IMAGE_LAYOUT_GENERAL;
-    run_after_vk(cmd, t2.vk, plan.after, f, wf, nr_on, plan.chain->inspect, !plan.present_takes);
+    {   // (an unsplit frame reuse network run in parts: d11_pieces)
+        nr::pe::PresentPieces pieces = d11_pieces();
+        const nr::pe::PiecesOn on(&pieces);
+        run_after_vk(cmd, t2.vk, plan.after, f, wf, nr_on, plan.chain->inspect, !plan.present_takes);
+        cmd = nr::pe::present_tail(cmd);
+    }
     if (kept != VK_IMAGE_LAYOUT_GENERAL) vk_barrier(cmd, oi, VK_IMAGE_LAYOUT_GENERAL, kept);
     if (!d11_submit(cmd)) d11_route_failed();
     return r;
@@ -7100,6 +11424,30 @@ bool hook(const char* name, void* detour, void** real, bool required) {
 
 }  // namespace
 
+// HUD FIX wants the capture ([HudFix] Mode Auto / Captured) as the game makes its D3D12 device: read from the ini on its
+// own (no g_lock: a device can be made anywhere), for nr_asi_hudcap's view bookkeeping.
+bool hud_capture_wanted_at_start() {
+    nr::pe::ChainFile file;
+    nr::pe::ChainConfig config;
+    file.poll(std::string(nr::pe::module_folder()) + "\\dlssnr-amd.ini", config);
+    return config.hud.mode == 1 || config.hud.mode == 3;
+}
+// The game asking to quit (PostQuitMessage: its window closed, its main loop ending): the watchdog then holds its stall
+// reports - a closing game stops its frames for seconds while it tears down (nr_pe_watchdog.hpp quit_asked)
+using PFN_PostQuitMessage = void(WINAPI*)(int);
+PFN_PostQuitMessage real_post_quit = nullptr;
+void WINAPI hk_post_quit(int code) {
+    nr::pe::watchdog::quit_asked();
+    real_post_quit(code);
+}
+void watch_quit() {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    void* fn = user32 ? reinterpret_cast<void*>(GetProcAddress(user32, "PostQuitMessage")) : nullptr;
+    if (!fn || MH_CreateHook(fn, reinterpret_cast<void*>(&hk_post_quit), reinterpret_cast<void**>(&real_post_quit)) != MH_OK ||
+        MH_EnableHook(fn) != MH_OK)
+        log("[nr] watchdog: PostQuitMessage could not be followed: a closing game is told by its windows going only");
+}
+
 // Called by OptiScaler from its DllMain, under the loader lock: hooks only.
 extern "C" __declspec(dllexport) void InitializeASI() {
     static bool done = false;
@@ -7108,15 +11456,24 @@ extern "C" __declspec(dllexport) void InitializeASI() {
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(__builtin_return_address(0)), &g_opti);
     if (!g_opti) g_opti = GetModuleHandleW(nullptr);
+    g_opti_range = range_of(g_opti);
+    g_self_range = range_of(g_self);
+    // frame generation's HUD-less hand-overs: the game's own only (not OptiScaler's own frame generation's calls)
+    nr::asi::hudcap::set_game_caller(&game_fg_call);
+    // NRFrameReuse's even frames: OptiScaler's own frame generation's inputs are followed too, while it calls
+    nr::asi::hudcap::set_opti_caller([](void* caller) { return in_range(g_opti_range, caller); });
+    nr::asi::hudcap::set_capture_wanted_query(&hud_capture_wanted_at_start);
     nr::pe::set_module(g_opti);   // dlssnr-amd.ini, dlssnr-amd\, the log and control.bin sit beside OptiScaler
+    nr::pe::install_crash_watch();
+    // an exception that leaves one of NR's threads ends the process through std::terminate: said in the log first
+    std::set_terminate([] {
+        log("[nr] std::terminate: an exception left one of NR's threads; the process ends");
+        std::abort();
+    });
     {   // and RenoDX's NR screenshots go to <game>\NR Screenshots, as on the OptiScaler route
-        wchar_t folder[MAX_PATH * 2] = {};
-        MultiByteToWideChar(CP_ACP, 0, nr::pe::module_folder(), -1, folder, MAX_PATH * 2);
-        nr::pe::screenshot::set_folder(std::wstring(folder) + L"\\NR Screenshots");
+        nr::pe::screenshot::set_folder(nr::u8::wide(nr::pe::module_folder()) + L"\\NR Screenshots");
     }
-    char opti[MAX_PATH] = {};
-    GetModuleFileNameA(g_opti, opti, MAX_PATH);
-    log("[nr] dlssnr-amd.asi %s loaded by %s", NR_BUILD_STAMP, opti);
+    log("[nr] dlssnr-amd.asi %s loaded by %s", NR_BUILD_STAMP, nr::u8::module_file(g_opti).c_str());
     nr::pe::control::asi_facts(NR_BUILD_STAMP, nullptr);
     nr::pe::watchdog::start();   // its thread runs once OptiScaler's DllMain has returned
     judge_executable();
@@ -7127,6 +11484,7 @@ extern "C" __declspec(dllexport) void InitializeASI() {
         log("[nr] MinHook could not start (%s): NR does not run", MH_StatusToString(init));
         return;
     }
+    watch_quit();
     const bool ok = hook("NVSDK_NGX_D3D12_EvaluateFeature", reinterpret_cast<void*>(&hk_evaluate),
                          reinterpret_cast<void**>(&real_evaluate), true) &&
                     hook("NVSDK_NGX_D3D12_CreateFeature", reinterpret_cast<void*>(&hk_create),
@@ -7165,6 +11523,8 @@ extern "C" __declspec(dllexport) void InitializeASI() {
     hook_device_creation();
     hook_present_beat();
     hook_game_dxgi();
+    hook_fg_libraries();
+    nr::asi::hudcap::d3d12_module(GetModuleHandleW(L"d3d12.dll"));
     log("[nr] %s (Unreal Engine by the executable: %s)", ok ? "NR runs in OptiScaler's D3D12 evaluate"
                                                              : "OptiScaler's D3D12 evaluate could not be hooked: NR does not run",
         g_unreal_by_exe ? "yes" : "no");
@@ -7175,14 +11535,21 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
         g_self = module;
         DisableThreadLibraryCalls(module);
     } else if (reason == DLL_PROCESS_DETACH && reserved) {
+        // The game's own exit (ExitProcess): no crash to watch for from here. The static destructors that run after this
+        // fault under Proton (libstdc++'s std::ios_base::Init::~Init flushing std::cout, a first-chance access violation
+        // the exit goes on past); the watch would log it and write a minidump on every exit.
+        nr::pe::remove_crash_watch();
         // The process is ending (before this module's static destructors run): the game's other threads are gone,
         // possibly inside vkd3d-proton's / DXVK's locks, and d3d12 / winevulkan were detached before us (loaded after
         // us). Nothing of NR's GPU state is destroyed or waited for now - that could wait for ever and the game would
         // never end; the process's end frees it all.
+        new decltype(dlssg_delay::pre_lists)(std::move(dlssg_delay::pre_lists));
         nr::dlssnr::abandon_at_exit();
         nr::asi::wilsjo2_abandon_at_exit();
         nr::asi::wilsjo2_vk_abandon_at_exit();
         nr::pe::menu::abandon_at_exit();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        nr::pe::remove_crash_watch();   // unloaded while the game runs: the handler must not outlive this module's code
     }
     return TRUE;
 }

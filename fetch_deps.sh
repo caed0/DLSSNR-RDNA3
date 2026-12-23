@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Download the third-party pieces the build uses, each pinned to the exact version the
-# packages were built and tested with, into toolchain/ and artifacts/ref/ (neither is in git).
+# Download the third-party pieces the build uses into toolchain/ and artifacts/ref/ (neither is in git), each pinned to
+# the exact version the packages were built and tested with - except the Windows packages' DXVK, taken from the latest
+# GE-Proton release (NR_GE_PROTON=<tag> pins one).
 #
 #   bash fetch_deps.sh             what the Linux package needs
-#   bash fetch_deps.sh --windows   plus what the Windows package needs (GE-Proton 11-7 for DXVK,
-#                                  and its licence)
+#   bash fetch_deps.sh --windows   plus what the Windows package needs (that DXVK and its licence)
 #
 # Already present entries are kept. Needs git, curl, tar and python3.
 #
@@ -63,17 +63,17 @@ if [[ ! -x toolchain/slang-2026.19/bin/slangc ]]; then
 fi
 
 # ---- sources ----------------------------------------------------------------------------------
-# Dear ImGui (MIT) as OptiScaler-NR's source tree carries it, for NR Control (the OptiScaler route's NR menu: a
-# Linux Vulkan layer, and on Windows drawn by the core DLL with the D3D11 / D3D12 backends): the files it compiles,
+# Dear ImGui (MIT) as OptiScaler-NR's source tree carries it (v0.8.91 source, commit f45ccf3), for NR Control (the
+# OptiScaler route's NR menu, drawn by dlssnr-amd.asi): the files it compiles, each downloaded from that commit and
 # checked, into toolchain/imgui-nr, with this project's imconfig.h.
-repo artifacts/ref/OptiScaler-NR-src https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass.git \
-     f45ccf3a761df91450959d325ac0166cba5364c9                                      # v0.8.91 source
 if [[ ! -f toolchain/imgui-nr/imgui_impl_dx12.cpp ]]; then
+    echo "fetch toolchain/imgui-nr"
     mkdir -p toolchain/imgui-nr
     for f in LICENSE.txt imgui.cpp imgui.h imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp imgui_internal.h \
              imgui_impl_vulkan.cpp imgui_impl_vulkan.h imgui_impl_dx11.cpp imgui_impl_dx11.h imgui_impl_dx12.cpp \
              imgui_impl_dx12.h imstb_rectpack.h imstb_textedit.h imstb_truetype.h; do
-        cp -- "artifacts/ref/OptiScaler-NR-src/OptiScaler/include/imgui/$f" toolchain/imgui-nr/
+        curl -fsSL --retry 3 -o "toolchain/imgui-nr/$f" \
+            "https://raw.githubusercontent.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/f45ccf3a761df91450959d325ac0166cba5364c9/OptiScaler/include/imgui/$f"
     done
     printf '#pragma once\n// Project configuration. Standard stb fonts; no reference-project FreeType hooks.\n' \
         > toolchain/imgui-nr/imconfig.h
@@ -128,23 +128,15 @@ da430e0a9c6eecefa0d1b27d05e16c426fb5d04e808b194d914eaac4b31bc0f8  $rs/ReShade32.
 EOF
 get "$rs/ReShade-LICENSE.md" https://raw.githubusercontent.com/crosire/reshade/v6.8.0/LICENSE.md \
     237ded5b8344f820113efab1e65e91e1f159d9202c5b4856606a0590d3ffdab0
-# OptiScaler-NR (GPL-3.0), the Windows OptiScaler route's host, shipped as released: 0.8.91. 0.8.4 still works with
-# the same core (NR_OPTI_ZIP=, windows/build/build_package.sh).
-get artifacts/ref/downloads/OptiScaler-NR-v0.8.4.zip \
-    https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/releases/download/v0.8.4/OptiScaler-NR-v0.8.4.zip \
-    8789912859882e66b3f3a1aa768db947da779dfd65225df69ea919052e73a2e4
-get artifacts/ref/downloads/OptiScaler-NR-v0.8.91.zip \
-    https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/releases/download/v0.8.91/OptiScaler-NR-v0.8.91.zip \
-    19a2852bb3f88e09075e3ccc66e0318c52e83a5901d9020a10384ae49d59ff77
-
-# OptiScaler (GPL-3.0), the Linux OptiScaler route's host, shipped as released: the official nightly the Linux packages
-# were tested with (OptiScaler v10.0.0-pre1, nightly-20261028), and its licence from its source tree at that nightly.
-get artifacts/ref/downloads/OptiScaler_v10.0.0-pre1_20261028.7z \
-    https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261028/OptiScaler_v10.0.0-pre1_20261028.7z \
-    e3a4f533d19a5818a821093f7dcbd9698b96b9b60dcb0e577c569a0b33c94a33
-mkdir -p artifacts/ref/optiscaler-nightly-20261028
-get artifacts/ref/optiscaler-nightly-20261028/LICENSE \
-    https://raw.githubusercontent.com/optiscaler/OptiScaler/b19cfd29134ab9bc75d654b90f55fb05faca91b2/LICENSE \
+# OptiScaler (GPL-3.0), the OptiScaler route's host on Linux and Windows, shipped as released: the official nightly
+# the packages were tested with (OptiScaler v10.0.0-pre1, nightly-20261127), and its licence from its source tree at
+# that nightly.
+get artifacts/ref/downloads/OptiScaler_v10.0.0-pre1_20261127_a1e0e193.7z \
+    https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261127/OptiScaler_v10.0.0-pre1_20261127_a1e0e193.7z \
+    272f073566fa2634e2c9827abcc496d5b3f3e9b4575b9520e472f4fda3d575f7
+mkdir -p artifacts/ref/optiscaler-nightly-20261127
+get artifacts/ref/optiscaler-nightly-20261127/LICENSE \
+    https://raw.githubusercontent.com/optiscaler/OptiScaler/a1e0e19335c1da2366d12ee2fdb9276daec7d080/LICENSE \
     3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
 # Inter 4.1 (SIL Open Font License 1.1), NR Control's font on the Linux OptiScaler route (embedded in dlssnr-amd.asi).
 get artifacts/ref/downloads/Inter-4.1.zip https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip \
@@ -165,20 +157,66 @@ EOF
 
 # ---- Windows package only ---------------------------------------------------------------------
 if [[ $windows == 1 ]]; then
-    # DXVK as GE-Proton 11-7 ships it (PE build, it runs on Windows): the DX9 route's d3d9.dll and dxgi.dll.
-    ge=GE-Proton11-7-x86_64
-    if [[ ! -f "artifacts/ref/downloads/$ge.tar.gz" ]]; then
-        echo "fetch $ge.tar.gz"
-        curl -fsSL --retry 3 -o "artifacts/ref/downloads/$ge.tar.gz.part" \
-            "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-7/$ge.tar.gz"
-        mv -- "artifacts/ref/downloads/$ge.tar.gz.part" "artifacts/ref/downloads/$ge.tar.gz"
+    # DXVK as the latest GE-Proton release ships it (PE build, it runs on Windows): the DX9 route's d3d9.dll and
+    # dxgi.dll, 64-bit and 32-bit, with GE-Proton's dxvk version file, into artifacts/ref/dxvk-ge (ge-proton: the
+    # release they came from). NR_GE_PROTON=<tag> (for example GE-Proton11-14) takes that release instead. The release
+    # tarball is checked against the .sha512sum GE-Proton publishes beside it (and deleted after, unless it was there
+    # already); an unpacked toolchain/<tag>-x86_64 is used as it is.
+    # The latest release's tag from the page GitHub redirects releases/latest to (no API call: the API allows 60
+    # anonymous calls an hour per address, which shared CI runners use up); the API itself (GH_TOKEN, when set, signs
+    # it) only when that page did not name a release.
+    ge=${NR_GE_PROTON:-}
+    if [[ -z "$ge" ]]; then
+        ge=$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' \
+             https://github.com/GloriousEggroll/proton-ge-custom/releases/latest |
+             sed -n 's|.*/releases/tag/\(GE-Proton[0-9][0-9]*-[0-9][0-9]*\)$|\1|p') || true
     fi
-    echo "7db87e9787e20c35cbdac26018431d5794626b626e4067b050684e45a88cc2ca229d7d263519eafb2e168cde5bef57611065d159d3685aaec152ccb9abe3073f  artifacts/ref/downloads/$ge.tar.gz" |
-        sha512sum -c --quiet - || { echo "checksum mismatch: $ge.tar.gz" >&2; exit 1; }
-    [[ -d "toolchain/$ge" ]] || tar -C toolchain -xzf "artifacts/ref/downloads/$ge.tar.gz"
+    if [[ -z "$ge" ]]; then
+        ge=$(curl -fsSL --retry 3 ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} \
+             https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest |
+             python3 -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])') ||
+            { echo "cannot tell the latest GE-Proton release (set NR_GE_PROTON=<tag>)" >&2; exit 1; }
+    fi
+    [[ "$ge" =~ ^GE-Proton[0-9]+-[0-9]+$ ]] || { echo "not a GE-Proton release: $ge" >&2; exit 1; }
+    dx=artifacts/ref/dxvk-ge
+    from=lib/wine/dxvk
+    files=(x86_64-windows/d3d9.dll x86_64-windows/dxgi.dll i386-windows/d3d9.dll i386-windows/dxgi.dll version)
+    have=1
+    [[ "$(cat "$dx/ge-proton" 2>/dev/null)" == "$ge" ]] || have=0
+    for f in "${files[@]}"; do [[ -f "$dx/$f" ]] || have=0; done
+    if [[ $have == 1 ]]; then
+        echo "have $dx ($ge)"
+    else
+        echo "fetch $dx ($ge)"
+        rm -rf -- "$dx"; mkdir -p -- "$dx/x86_64-windows" "$dx/i386-windows"
+        if [[ -d "toolchain/$ge-x86_64/files/$from" ]]; then
+            for f in "${files[@]}"; do cp -- "toolchain/$ge-x86_64/files/$from/$f" "$dx/$f"; done
+        else
+            url=https://github.com/GloriousEggroll/proton-ge-custom/releases/download/$ge
+            tgz=artifacts/ref/downloads/$ge-x86_64.tar.gz keep=1
+            if [[ ! -f "$tgz" ]]; then
+                keep=0
+                curl -fsSL --retry 3 -o "$tgz.part" "$url/$ge-x86_64.tar.gz"
+                mv -- "$tgz.part" "$tgz"
+            fi
+            sum=$(curl -fsSL --retry 3 "$url/$ge-x86_64.sha512sum" | awk '{print $1}')
+            [[ "$sum" =~ ^[0-9a-f]{128}$ ]] || { echo "no checksum published for $ge" >&2; exit 1; }
+            echo "$sum  $tgz" | sha512sum -c --quiet - || { echo "checksum mismatch: $tgz" >&2; exit 1; }
+            tar -C "$dx" --strip-components=5 -xzf "$tgz" "${files[@]/#/$ge-x86_64/files/$from/}"
+            [[ $keep == 1 ]] || rm -f -- "$tgz"
+        fi
+        echo "$ge" > "$dx/ge-proton"
+    fi
+    # DXVK's licence, from the commit its version file names
+    commit=$(awk '{print $1; exit}' "$dx/version")
+    [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "no DXVK commit in $dx/version" >&2; exit 1; }
     mkdir -p artifacts/ref/dxvk
-    get artifacts/ref/dxvk/LICENSE \
-        https://raw.githubusercontent.com/doitsujin/dxvk/601930949d111edbbcf9dd463948426d9f8f6ddd/LICENSE \
-        a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64
+    if [[ "$(cat artifacts/ref/dxvk/commit 2>/dev/null)" != "$commit" ]]; then
+        curl -fsSL --retry 3 -o artifacts/ref/dxvk/LICENSE.part "https://raw.githubusercontent.com/doitsujin/dxvk/$commit/LICENSE"
+        grep -q "This software is provided 'as-is'" artifacts/ref/dxvk/LICENSE.part ||
+            { echo "DXVK $commit: not the zlib licence" >&2; exit 1; }
+        mv -- artifacts/ref/dxvk/LICENSE.part artifacts/ref/dxvk/LICENSE
+        echo "$commit" > artifacts/ref/dxvk/commit
+    fi
 fi
 echo "dependencies ready"

@@ -1,12 +1,11 @@
 // dlssnr-amd.ini: the ReShade add-on's settings, and [Preprocess] for every
 // route. Re-read while the game runs.
 #include <atomic>
+#include "nr_path_win.hpp"
 #include "nr_number.hpp"
 #include "nr_pe_config.hpp"
 #include "nr_pe_events.hpp"
-#if NR_INT4
 #include "nr_ini_int4.hpp"
-#endif
 #include "nr_ini_network.hpp"
 #include "nr_pe_log.hpp"
 
@@ -18,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -63,7 +63,7 @@ float number(const std::string& v, float lo, float hi, float def) {
 
 uint64_t stamp_of(const std::string& path) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
-    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+    if (!nr::u8::attributes_ex(path.c_str(), &data)) return 0;
     return (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
 }
 
@@ -167,7 +167,7 @@ void play_note(float hz) {
     std::thread([] {
         using PlaySoundFn = BOOL(WINAPI*)(LPCSTR, HMODULE, DWORD);
         static const PlaySoundFn play = [] {
-            const HMODULE winmm = LoadLibraryA("winmm.dll");
+            const HMODULE winmm = LoadLibraryW(L"winmm.dll");
             return winmm ? reinterpret_cast<PlaySoundFn>(GetProcAddress(winmm, "PlaySoundA")) : nullptr;
         }();
         if (play) play(wav.data(), nullptr, 0x0004 | 0x0002);   // SND_MEMORY | SND_NODEFAULT, synchronous
@@ -179,7 +179,7 @@ void play_cue(bool on) {
     std::thread([on] {
         using PlaySoundFn = BOOL(WINAPI*)(LPCSTR, HMODULE, DWORD);
         static const PlaySoundFn play = [] {
-            const HMODULE winmm = LoadLibraryA("winmm.dll");
+            const HMODULE winmm = LoadLibraryW(L"winmm.dll");
             return winmm ? reinterpret_cast<PlaySoundFn>(GetProcAddress(winmm, "PlaySoundA")) : nullptr;
         }();
         const DWORD kMemory = 0x0004, kNoDefault = 0x0002;   // SND_MEMORY | SND_NODEFAULT, synchronous
@@ -188,7 +188,12 @@ void play_cue(bool on) {
 }
 
 // Only while one of this process's windows has the focus.
+std::atomic<uint64_t> g_hotkeys_paused_until{0};
+std::atomic<uint64_t> g_nr_toggle_requests{0};
+std::atomic<bool> g_nr_toggle_keyboard{false};   // the last request came from keyboard navigation (the log line)
+
 bool focused() {
+    if (GetTickCount64() < g_hotkeys_paused_until.load()) return false;   // NR Control takes a key (pause_hotkeys)
     DWORD pid = 0;
     const HWND w = GetForegroundWindow();
     return w && GetWindowThreadProcessId(w, &pid) && pid == GetCurrentProcessId();
@@ -244,12 +249,26 @@ bool dlssnr_key(Config& c, int& passes, const std::string& key, const std::strin
         if (v == "legacy" || v == "0") c.passes_mode = 0;
         else if (v == "fast" || v == "1") c.passes_mode = 1;
     }
-    else if (key == "fastmethod") {
+    else if (key == "fastmethod") {   // as a RenoDX layer's NRFastMethod
         const std::string v = lower(value);
-        if (v == "extrapolation" || v == "0") c.fast_method = 0;
-        else if (v == "feedback" || v == "1") c.fast_method = 1;
-        else if (v == "hybrid" || v == "2") c.fast_method = 2;
-        else if (v == "edit strength" || v == "editstrength" || v == "3") c.fast_method = 3;
+        if (v == "interleaved" || v == "0") c.fast_method = 0;
+        else if (v == "extrapolation" || v == "1") c.fast_method = 1;
+        else if (v == "feedback" || v == "2") c.fast_method = 2;
+        else if (v == "hybrid" || v == "3") c.fast_method = 3;
+        else if (v == "edit strength" || v == "editstrength" || v == "4") c.fast_method = 4;
+    }
+    else if (key == "fastinterleavedpasses") c.fast_interleaved_passes = uint32_t(number(value, 2, 8, float(c.fast_interleaved_passes)));
+    else if (key == "fastinterleavedpreset") {   // 1 | 2 (another value: the default, as the .asi's wilsjo2 parse)
+        const float n = number(value, 0, 9, float(nr::fast::kDefaultInterleavedPreset));
+        c.fast_interleaved_preset = n == 1.f || n == 2.f ? uint32_t(n) : nr::fast::kDefaultInterleavedPreset;
+    }
+    else if (key == "fastinterleaveddepthdisocclusion") { if (auto b = parse_bool(value)) c.fast_interleaved_depth_disocclusion = *b; }
+    else if (key == "framereuse") { if (auto b = parse_bool(value)) c.frame_reuse = *b; }
+    else if (key == "framereuseframes") c.frame_reuse_frames = uint32_t(number(value, 1, 7, float(c.frame_reuse_frames)));
+    else if (key == "framereusepacing") { if (auto b = parse_bool(value)) c.frame_reuse_pacing = *b; }
+    else if (key == "framereusemode") {   // 0 bidirectional, 1 / 2 unidirectional split / unsplit, 3 bidirectional, unsplit
+        const float n = number(value, 0, 3, float(c.frame_reuse_mode));
+        c.frame_reuse_mode = n >= 2.5f ? 3u : n >= 1.5f ? 2u : n >= .5f ? 1u : 0u;
     }
     else if (fast_method_key("fast", key, value, c.fast_passes, c.fast_halo_limit, c.fast_fine, false)) {}
     else if (key == "fasteditstrength") c.fast_edit_strength = number(value, 0, 4, c.fast_edit_strength);
@@ -274,8 +293,9 @@ bool dlssnr_key(Config& c, int& passes, const std::string& key, const std::strin
         else if (v == "lanczos" || v == "lanczos3" || v == "2") k.classic_scaler = 2;
         else if (v == "fsr1" || v == "fsr" || v == "3") k.classic_scaler = 3;
     }
-    else if (key == "history") c.history = number(value, 0, 1, c.history);
+    else if (key == "posthistory") c.history = number(value, 0, 1, c.history);
     else if (key == "noiseeveryframe") { if (auto b = parse_bool(value)) k.noise_every_frame = *b; }
+    else if (key == "prehistory") { if (auto b = parse_bool(value)) k.pre_history = *b; }
     else if (key == "spatialcompression") { if (auto b = parse_bool(value)) c.spatial.on = *b; }
     else if (key == "spatialcenterx") c.spatial.centre[0] = number(value, 1, 99, c.spatial.centre[0]);
     else if (key == "spatialcentery") c.spatial.centre[1] = number(value, 1, 99, c.spatial.centre[1]);
@@ -322,15 +342,11 @@ void finish(Config& c, int passes) {
 // Parse one file into `c`. Returns false if it could not be opened. `legacy`
 // is set when the file uses the old lowercase keys (before 2026-09-23).
 bool parse(const std::string& path, Config& c, bool& legacy) {
-    FILE* file = std::fopen(path.c_str(), "r");
+    FILE* file = nr::u8::fopen(path.c_str(), "r");
     if (!file) return false;
     int passes = c.controls.passes;
     bool section = false;
     std::string name;   // the current section, lower case
-    // An old file: [Network] Model = small / original and [Int4Mixed] Enabled / Hotkey / Sound (before 0.0.7).
-    bool model_old_word = false, have_hotkey = false, have_sound = false;
-    int old_int4 = -1;
-    std::string old_hotkey; bool old_sound = true;
     char line[512];
     while (std::fgets(line, sizeof line, file)) {
         std::string text = line;
@@ -350,11 +366,6 @@ bool parse(const std::string& path, Config& c, bool& legacy) {
         const std::string value = trim(text.substr(equals + 1));
         if (name == "preprocess") { parse_preprocess_key(c.preprocess, key, value); continue; }
         if (name == "renodx") { parse_renodx_key(c.renodx, key, value); continue; }
-        if (name == "reuse") {
-            if (key == "every") c.controls.reuse_every = std::clamp(std::atoi(value.c_str()), 0, 8);
-            else if (key == "gate") c.controls.reuse_gate = number(value, 1, 400, c.controls.reuse_gate);
-            continue;
-        }
         if (name == "log") {
             if (key == "enabled") { if (auto b = parse_bool(value)) c.log_enabled = *b; }
             else if (key == "clearonstart") { if (auto b = parse_bool(value)) c.log_clear = *b; }
@@ -362,12 +373,9 @@ bool parse(const std::string& path, Config& c, bool& legacy) {
         }
         if (name == "network") {
             auto& n = c.network;
-            if (key == "model") {
-                const int m = nr::network_choice(value);
-                if (m >= 0) { n.model = m; model_old_word = lower(value) == "small" || lower(value) == "original"; }
-            }
-            else if (key == "hotkey") { n.hotkey = value; have_hotkey = true; }
-            else if (key == "sound") { if (auto b = parse_bool(value)) { n.sound = *b; have_sound = true; } }
+            if (key == "model") { if (const int m = nr::network_choice(value); m >= 0) n.model = m; }
+            else if (key == "hotkey") n.hotkey = value;
+            else if (key == "sound") { if (auto b = parse_bool(value)) n.sound = *b; }
             else if (key == "residency") {
                 const std::string v = lower(value);
                 for (int r = 0; r < 4; ++r) if (v == residency_name(r)) n.residency = r;
@@ -375,19 +383,28 @@ bool parse(const std::string& path, Config& c, bool& legacy) {
             else if (key == "motion without depth") { if (auto b = parse_bool(value)) n.motion_without_depth = *b; }
             else if (key == "resize history") { if (auto b = parse_bool(value)) n.resize_history = *b; }
             else if (key == "style grade") { if (auto b = parse_bool(value)) n.style_grade = *b; }
+            else if (key == "style grade acceleration") { if (auto b = parse_bool(value)) n.style_grade_accel = *b; }
+            else if (key == "memory guard") { if (auto b = parse_bool(value)) n.memory_guard = *b; }
+            else if (key == "history precision") {
+                const std::string v = lower(value);
+                if (v == "16" || v == "fp16" || v == "half" || v == "rgba16f") n.history_f16 = true;
+                if (v == "32" || v == "fp32" || v == "full" || v == "rgba32f") n.history_f16 = false;
+            }
             else if (key == "osd") {
                 const std::string v = lower(value);
                 for (int o = 0; o < 4; ++o) if (v == osd_name(o)) n.osd = o;
             }
             continue;
         }
-        if (name == "int4mixed") {   // the old section
-            if (key == "enabled") { if (auto b = parse_bool(value)) old_int4 = *b ? 1 : 0; }
-            else if (key == "hotkey") old_hotkey = value;
-            else if (key == "sound") { if (auto b = parse_bool(value)) old_sound = *b; }
+        // an optimized network's level of its optimized layers: Layers in the section of its codename
+        if (name == "cc_silver_aardwold_optimized" || name == "cc_small_fp8_optimized") {
+            if (key == "layers")
+                if (const int v = nr::layers_value(value); v >= 0)
+                    (name == "cc_small_fp8_optimized" ? c.network.small_fp8_layers : c.network.silver_aardwold_layers) = v;
             continue;
         }
-        if (value.empty()) continue;
+        // "auto" (every [wilsjo2] key a new file writes): the key's default, as layer_config takes it - not a bad number
+        if (value.empty() || lower(value) == "auto") continue;
         // Anything else (the old module's placement/overlay/hooks/intercept/
         // menu_key/toggle_key/spoof_nvidia) is ignored and dropped on save.
         dlssnr_key(c, passes, key, value, false);
@@ -396,10 +413,7 @@ bool parse(const std::string& path, Config& c, bool& legacy) {
     legacy = !section;
     if (legacy && passes > 3) c.unlock_passes = true;   // the old file allowed up to 16
     finish(c, passes);
-    // An old file: int4 mixed was its own section on top of the original model.
-    if (model_old_word && c.network.model == nr::kSilverAardwold && old_int4 == 1) c.network.model = nr::kSilverAardwoldInt4;
-    if (!have_hotkey && !old_hotkey.empty()) c.network.hotkey = old_hotkey;
-    if (!have_sound) c.network.sound = old_sound;
+    c.network.model = nr::network_with_levels(c.network.model, c.network.silver_aardwold_layers, c.network.small_fp8_layers);
     return true;
 }
 
@@ -417,7 +431,7 @@ uint32_t renodx_enum(const std::string& v, uint32_t def, uint32_t lo, uint32_t h
 
 // The [Preprocess] section of `path` alone into `p`. False if it could not be opened.
 bool parse_preprocess_file(const std::string& path, PreprocessConfig& p) {
-    FILE* file = std::fopen(path.c_str(), "r");
+    FILE* file = nr::u8::fopen(path.c_str(), "r");
     if (!file) return false;
     std::string name;
     char line[512];
@@ -433,13 +447,8 @@ bool parse_preprocess_file(const std::string& path, PreprocessConfig& p) {
             continue;
         }
         const auto equals = text.find('=');
-        if (equals == std::string::npos) continue;
-        const std::string key = lower(trim(text.substr(0, equals))), value = trim(text.substr(equals + 1));
-        if (name == "preprocess") parse_preprocess_key(p, key, value);
-        else if (name == "reuse") {
-            if (key == "every") p.reuse_every = std::clamp(std::atoi(value.c_str()), 0, 8);
-            else if (key == "gate") p.reuse_gate = number(value, 1, 400, p.reuse_gate);
-        }
+        if (equals == std::string::npos || name != "preprocess") continue;
+        parse_preprocess_key(p, lower(trim(text.substr(0, equals))), trim(text.substr(equals + 1)));
     }
     std::fclose(file);
     return true;
@@ -588,6 +597,25 @@ void* renodx_field(RenoDXConfig& r, int index) {
         case 112: return &v.fast_passes[2];
         case 113: return &v.fast_halo_limit[2];
         case 114: return &v.fast_fine[2];
+        case 115: return &v.fast_interleaved_passes;
+        case 116: return &v.fast_interleaved_preset;
+        case 117: return &v.frame_reuse;
+        case 118: return &v.fast_interleaved_depth_disocclusion;
+        case 119: return &v.pre_history;
+        case 120: return &v.post_history;
+        case 121: return &v.spatial;
+        case 122: return &v.spatial_centre[0];
+        case 123: return &v.spatial_centre[1];
+        case 124: return &v.spatial_work[0];
+        case 125: return &v.spatial_work[1];
+        case 126: return &v.spatial_offset[0];
+        case 127: return &v.spatial_offset[1];
+        case 128: return &v.spatial_shift[0];
+        case 129: return &v.spatial_shift[1];
+        case 130: return &v.spatial_upsample;
+        case 131: return &v.frame_reuse_mode;
+        case 132: return &v.frame_reuse_frames;
+        case 133: return &v.frame_reuse_pacing;
         default: return nullptr;
     }
 }
@@ -613,13 +641,22 @@ bool parse_renodx_key(RenoDXConfig& r, const std::string& key, const std::string
         else if (mode == "fast") v.passes_mode = 1;
         else nr::bad_number(value);
     }
-    else if (key == "nrfastmethod") v.fast_method = renodx_enum(value, d.fast_method, 0, 3);
+    else if (key == "nrfastmethod") v.fast_method = renodx_enum(value, d.fast_method, 0, 4);
+    else if (key == "nrfastinterleavedpasses") v.fast_interleaved_passes = renodx_enum(value, d.fast_interleaved_passes, 2, 8);
+    else if (key == "nrfastinterleavedpreset") v.fast_interleaved_preset = renodx_enum(value, d.fast_interleaved_preset, 1, 2);
+    else if (key == "nrfastinterleaveddepthdisocclusion") { if (auto b = parse_bool(value)) v.fast_interleaved_depth_disocclusion = *b; }
     else if (fast_method_key("nrfast", key, value, v.fast_passes, v.fast_halo_limit, v.fast_fine, true)) {}
     else if (key == "nrfasteditstrength") v.fast_edit_strength = renodx_float(value, d.fast_edit_strength, 0.f, 4.f);
     else if (key == "nrpasses") v.passes = renodx_enum(value, d.passes, 1, 30);
     else if (key == "nrunlockpasses") { if (auto b = parse_bool(value)) v.unlock_passes = *b; }
+    else if (key == "nrframereuse") { if (auto b = parse_bool(value)) v.frame_reuse = *b; }
+    else if (key == "nrframereusemode") v.frame_reuse_mode = renodx_enum(value, d.frame_reuse_mode, 0, 3);
+    else if (key == "nrframereuseframes") v.frame_reuse_frames = renodx_enum(value, d.frame_reuse_frames, 1, 7);
+    else if (key == "nrframereusepacing") { if (auto b = parse_bool(value)) v.frame_reuse_pacing = *b; }
     else if (key == "nrchainedhistory") { if (auto b = parse_bool(value)) v.chained_history = *b; }
     else if (key == "nrnoiseeveryframe") { if (auto b = parse_bool(value)) v.noise_every_frame = *b; }
+    else if (key == "nrprehistory") { if (auto b = parse_bool(value)) v.pre_history = *b; }
+    else if (key == "nrposthistory") v.post_history = renodx_float(value, d.post_history, 0.0f, 1.0f);
     else if (key == "nrpass2transfer") v.pass_transfer[0] = renodx_float(value, d.pass_transfer[0], 0.0f, 1.0f);
     else if (key == "nrpass2color") v.pass_color[0] = renodx_float(value, d.pass_color[0], 0.0f, 1.0f);
     else if (key == "nrpass2intensity") v.pass_intensity[0] = renodx_float(value, d.pass_intensity[0], 0.0f, 2.0f);
@@ -655,6 +692,16 @@ bool parse_renodx_key(RenoDXConfig& r, const std::string& key, const std::string
     else if (key == "nrdetailstability") v.detail_stability = renodx_enum(value, d.detail_stability, 0, 2);
     else if (key == "nrresolutionscale") v.resolution_scale = renodx_float(value, d.resolution_scale, 0.33f, 1.0f);
     else if (key == "nrfollowinputres") { if (auto b = parse_bool(value)) v.follow_input_res = *b; }
+    else if (key == "nrspatialcompression") { if (auto b = parse_bool(value)) v.spatial = *b; }
+    else if (key == "nrspatialcenterx") v.spatial_centre[0] = renodx_float(value, d.spatial_centre[0], 1.0f, 99.0f);
+    else if (key == "nrspatialcentery") v.spatial_centre[1] = renodx_float(value, d.spatial_centre[1], 1.0f, 99.0f);
+    else if (key == "nrspatialworkx") v.spatial_work[0] = renodx_float(value, d.spatial_work[0], 25.0f, 100.0f);
+    else if (key == "nrspatialworky") v.spatial_work[1] = renodx_float(value, d.spatial_work[1], 25.0f, 100.0f);
+    else if (key == "nrspatialoffsetx") v.spatial_offset[0] = renodx_float(value, d.spatial_offset[0], -50.0f, 50.0f);
+    else if (key == "nrspatialoffsety") v.spatial_offset[1] = renodx_float(value, d.spatial_offset[1], -50.0f, 50.0f);
+    else if (key == "nrspatialshiftx") v.spatial_shift[0] = renodx_float(value, d.spatial_shift[0], -50.0f, 50.0f);
+    else if (key == "nrspatialshifty") v.spatial_shift[1] = renodx_float(value, d.spatial_shift[1], -50.0f, 50.0f);
+    else if (key == "nrspatialupsample") v.spatial_upsample = renodx_enum(value, d.spatial_upsample, 0, 1);
     else if (key == "nrlookupsample") v.look_upsample = renodx_enum(value, d.look_upsample, 0, 3);
     else if (key == "nrlookmode") { if (auto b = parse_bool(value)) v.look_mode = *b; }
     else if (key == "nrlookstrength") v.look_strength = renodx_float(value, d.look_strength, 0.0f, 2.0f);
@@ -676,8 +723,8 @@ bool parse_renodx_key(RenoDXConfig& r, const std::string& key, const std::string
     else if (key == "nrlookstabilize") v.look_stabilize = renodx_enum(value, d.look_stabilize, 0, 2);
     else if (key == "nrlookstabilizems") v.look_stabilize_ms = renodx_float(value, d.look_stabilize_ms, 10.0f, 250.0f);
     else if (key == "nrlookstabilizedetail") { if (auto b = parse_bool(value)) v.look_stabilize_detail = *b; }
-    else if (key == "nrsdrblackrestore") v.sdr_black_restore = renodx_enum(value, d.sdr_black_restore, 0, 2);
-    else if (key == "nrdisplaypedestal") v.display_pedestal = renodx_enum(value, d.display_pedestal, 0, 2);
+    else if (key == "nrsdrblackrestore") v.sdr_black_restore = renodx_enum(value, d.sdr_black_restore, 0, 3);
+    else if (key == "nrdisplaypedestal") v.display_pedestal = renodx_enum(value, d.display_pedestal, 0, 3);
     else if (key == "nrcodecmode") v.codec_mode = renodx_enum(value, d.codec_mode, 0, 3);
     else if (key == "nrneuralfloorguard") { if (auto b = parse_bool(value)) v.neural_floor_guard = *b; }
     else if (key == "nrsourceencoding") v.source_encoding = renodx_enum(value, d.source_encoding, 0, 3);
@@ -768,11 +815,12 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         "NRPassesMode = %s\n"
         "; legacy = Passes (legacy), the network runs again for every pass (default); fast = Passes (fast), the network runs once a frame.\n"
         "NRFastMethod = %u\n"
-        "; 0 = Extrapolation (default): strengthens this frame's one network change; needs no motion vectors, works from the first frame.\n"
-        "; 1 = Feedback: feeds the last frame's change back into this frame's network input along the motion vectors; builds up over the first frames.\n"
-        "; 2 = Hybrid: Feedback where the history can be trusted, Extrapolation on new surfaces, scene cuts and edges.\n"
-        "; 3 = Edit strength: the same method as Adjust NR's look's Edit strength, the network's change (in code values) times the strength; needs no motion vectors.\n"
-        "; Without motion vectors Feedback / Hybrid fall back to Extrapolation and the status line says why. Each method has its own settings:\n"
+        "; 0 = Interleaved%s: the legacy passes run one per frame in turn, each with its own history; a still picture looks as legacy's. Needs motion vectors: without them it does not run (one network pass).\n"
+        "; 1 = Extrapolation%s: strengthens this frame's one network change; needs no motion vectors, works from the first frame.\n"
+        "; 2 = Feedback: feeds the last frame's change back into this frame's network input along the motion vectors; builds up over the first frames.\n"
+        "; 3 = Hybrid: Feedback where the history can be trusted, Extrapolation on new surfaces, scene cuts and edges.\n"
+        "; 4 = Edit strength: the same method as Adjust NR's look's Edit strength, the network's change (in code values) times the strength; needs no motion vectors.\n"
+        "; Without motion vectors Interleaved / Feedback / Hybrid do not run (one network pass) and the status line says why. Each method has its own settings:\n"
         "; Passes = how strong (1.00 .. 8.00, default 3.00, in legacy passes); HaloLimit = limits new halos (default 0);\n"
         "; Fine = the amount of the fine detail in the strengthening (0 .. 2; lower it when the game's own grain gets amplified). In fast mode the legacy passes and the settings of pass 2 on below are ignored.\n"
         "NRFastExtrapolationPasses = %.2f\n"
@@ -788,6 +836,13 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         "; Feedback's and Hybrid's Fine: default 1.00\n"
         "NRFastEditStrength = %.2f\n"
         "; the Edit strength method's strength: 0 .. 4, default 2.00; 1 = the network as it is.\n"
+        "NRFastInterleavedPasses = %u\n"
+        "; Interleaved: 2 .. 8 (default 3) legacy passes, one of them each frame. Every pass more holds two more pictures at the network's size in video memory.\n"
+        "NRFastInterleavedPreset = %u\n"
+        "; Interleaved's processing method: 1 or 2 (default %u).\n"
+        "NRFastInterleavedDepthDisocclusion = %d\n"
+        "; Interleaved also uses the game's depth to find surfaces that just came into view (its depth disocclusion check):\n"
+        "; 1 = on (default); 0 = off, for games where Interleaved shows a grid of light squares (strong upscaling, e.g. Ray Reconstruction).\n"
         "\n"
         "NRPasses = %u\n"
         "; 1 .. 4, default 1; 1 .. 30 with NRUnlockPasses = 1\n"
@@ -801,6 +856,12 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         "\n"
         "NRNoiseEveryFrame = %d\n"
         "; ours. 1 = the network's noise seed changes every frame, as NVIDIA's original does (default); 0 = the same seed every frame\n"
+        "\n"
+        "NRPreHistory = %d\n"
+        "; ours. 1 = the network's input block also reads its previous answer, moved along the motion vectors, as NVIDIA's original (default); 0 = off\n"
+        "NRPostHistory = %.2f\n"
+        "; ours. 0 .. 1: how much the network's output block blends its previous answer into this one; 1 = as NVIDIA's original (default), 0 = off\n"
+        "; Without motion vectors there is no history either way.\n"
         "\n"
         "; settings of passes 2, 3 and 4 (passes after 4 use pass 4's):\n"
         "; Transfer / Color: how strongly this pass is put back, as NRTransferStrength / NRColorStrength, 0 .. 1, default 1;\n"
@@ -1036,9 +1097,11 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         "; 0 .. 500, default 10. Above this many MB a JPEG's quality is lowered (to 85 at the least, the picture is not scaled down); 0 = no limit\n",
         r.enabled ? 1 : 0, v.nr_enabled ? 1 : 0, r.toggle_key.c_str(), v.hook_point, v.intensity, v.style,
         v.local_tone, v.local_structure, v.skin_structure, v.auto_mask ? 1 : 0, v.skin_independent ? 1 : 0, v.passes_mode == 1u ? "fast" : "legacy", v.fast_method,
+        fast::kDefaultMethod == 0u ? " (default)" : "", fast::kDefaultMethod == 1u ? " (default)" : "",
         v.fast_passes[0], v.fast_halo_limit[0] ? 1 : 0, v.fast_fine[0], v.fast_passes[1], v.fast_halo_limit[1] ? 1 : 0,
-        v.fast_fine[1], v.fast_passes[2], v.fast_halo_limit[2] ? 1 : 0, v.fast_fine[2], double(v.fast_edit_strength), v.passes,
-        v.unlock_passes ? 1 : 0, v.chained_history ? 1 : 0, v.noise_every_frame ? 1 : 0, v.pass_transfer[0], v.pass_color[0], v.pass_intensity[0],
+        v.fast_fine[1], v.fast_passes[2], v.fast_halo_limit[2] ? 1 : 0, v.fast_fine[2], double(v.fast_edit_strength), v.fast_interleaved_passes, v.fast_interleaved_preset, fast::kDefaultInterleavedPreset,
+        v.fast_interleaved_depth_disocclusion ? 1 : 0, v.passes,
+        v.unlock_passes ? 1 : 0, v.chained_history ? 1 : 0, v.noise_every_frame ? 1 : 0, v.pre_history ? 1 : 0, double(v.post_history), v.pass_transfer[0], v.pass_color[0], v.pass_intensity[0],
         v.pass_follow[0] ? 1 : 0, v.pass_style[0], v.pass_local_tone[0], v.pass_local_structure[0],
         v.pass_skin_structure[0], v.pass_auto_mask[0] ? 1 : 0, v.pass_transfer[1], v.pass_color[1],
         v.pass_intensity[1], v.pass_follow[1] ? 1 : 0, v.pass_style[1], v.pass_local_tone[1],
@@ -1065,6 +1128,20 @@ void write_renodx(FILE* f, const RenoDXConfig& r) {
         "\nNRPresentFgSource = %u\n"
         "; RenoDX Present layers on the OptiScaler route: how the frame generation factor is found. 0 = DLSSG.MultiFrameCount first, else steady timing (default);\n"
         "; 1 = steady timing; 2 = the old timing rule.\n", v.present_frames, v.present_fg_source);
+    std::fprintf(f,
+        "\nNRSpatialCompression = %d\n"
+        "; peripheral compression (as OptiScaler DLSS-NR's SpatialCompression): 1 = the centre of the picture the network sees (NRSpatialCenterX/Y,\n"
+        "; percent of the picture, default 80) keeps its density and the surround is compressed, into NRSpatialWorkX/Y (percent, default 90); faster,\n"
+        "; less NR at the edges; NRSpatialOffsetX/Y move the centre, NRSpatialShiftX/Y share the compression between the sides (percent, default 0).\n"
+        "; 0 = off (default)\n"
+        "NRSpatialCenterX = %.1f\nNRSpatialCenterY = %.1f\nNRSpatialWorkX = %.1f\nNRSpatialWorkY = %.1f\n"
+        "NRSpatialOffsetX = %.1f\nNRSpatialOffsetY = %.1f\nNRSpatialShiftX = %.1f\nNRSpatialShiftY = %.1f\n"
+        "NRSpatialUpsample = %u\n"
+        "; how NR's change is enlarged back from the compressed picture: 0 = edge-aware (default), it stays on its own side of an\n"
+        "; object's edge; 1 = bilinear, spread evenly across edges as the wilsjo2 style does. With compression on it replaces NRLookUpsample\n",
+        v.spatial ? 1 : 0, double(v.spatial_centre[0]), double(v.spatial_centre[1]), double(v.spatial_work[0]),
+        double(v.spatial_work[1]), double(v.spatial_offset[0]), double(v.spatial_offset[1]), double(v.spatial_shift[0]),
+        double(v.spatial_shift[1]), v.spatial_upsample);
 }
 
 // [wilsjo2] (the OptiScaler route's wilsjo2 style, nr_wilsjo2.hpp Settings): every key at auto, the default.
@@ -1111,8 +1188,12 @@ void write_wilsjo2(FILE* f) {
         "AutoMask = auto\n"
         "; true = automatic mask (Character mask, default); false = off\n"
         "NoiseEveryFrame = auto\n"
-        "; ours. true = on frames without motion vectors the network's noise seed changes every frame (as NVIDIA's original, default); false = a fixed seed.\n"
-        "; On frames with motion vectors the seed always changes every frame\n"
+        "; ours. true = the network's noise seed changes every frame, as NVIDIA's original (default); false = the same seed every frame\n"
+        "PreHistory = auto\n"
+        "; ours. true = the network's input block also reads its previous answer, moved along the motion vectors, as NVIDIA's original (default); false = off\n"
+        "PostHistory = auto\n"
+        "; ours. 0 .. 1: how much the network's output block blends its previous answer into this one; 1 = as NVIDIA's original (default), 0 = off\n"
+        "; Without motion vectors there is no history either way.\n"
         "\n"
         "TransferStrength = auto\n"
         "; 0 .. 2, default 1. How much of the network's detail change is kept\n"
@@ -1208,20 +1289,32 @@ bool NrToggle::frame(const RenoDXConfig& file) {
         if (down && !down_ && focused()) {
             override_ = !(have_override_ ? override_ : file_on_);
             have_override_ = true;
+            by_ = "NRToggleKey";
         }
         down_ = down;
     }
+    // NR Control's switch: a press of the key, wherever the focus is (the click was in the game's window)
+    const uint64_t requests = g_nr_toggle_requests.load();
+    if (requests_ == ~0ull) requests_ = requests;
+    if (requests != requests_) {
+        if ((requests - requests_) % 2) {
+            override_ = !(have_override_ ? override_ : file_on_);
+            have_override_ = true;
+            by_ = g_nr_toggle_keyboard.load() ? "NR Control's switch, keyboard" : "NR Control's switch, mouse";
+        }
+        requests_ = requests;
+    }
     const bool on = have_override_ ? override_ : file_on_;
     if (logged_ && on != last_)
-        nr::pe::events::note(nr::pe::events::kSettings, "RenoDX-style option: NR %s%s", on ? "on" : "off",
-                             have_override_ ? " (NRToggleKey)" : " ([RenoDX] NeuralUplift)");
+        nr::pe::events::note(nr::pe::events::kSettings, "RenoDX-style option: NR %s (%s)", on ? "on" : "off",
+                             have_override_ ? by_ : "[RenoDX] NeuralUplift");
     logged_ = true;
     last_ = on;
     return on;
 }
 
 bool read_renodx(const std::string& path, RenoDXConfig& out) {
-    FILE* file = std::fopen(path.c_str(), "r");
+    FILE* file = nr::u8::fopen(path.c_str(), "r");
     if (!file) return false;
     RenoDXConfig r{};
     std::string name;
@@ -1251,11 +1344,18 @@ const char* placement_name(Placement p) {
     return p == Placement::kBefore ? "before" : p == Placement::kPresent ? "present" : "after";
 }
 
-namespace { uint32_t g_hudfix_default = 1; }
+namespace {
+uint32_t g_hudfix_default = 0;
+// [LayerN] ToggleKey (layer_keys_frame): the keys as the chain was last read, the layers turned round for this run
+std::mutex g_layer_keys_lock;
+std::map<int, std::string> g_layer_key_text;
+std::map<int, bool> g_layer_flipped;
+std::atomic<uint64_t> g_layer_flips{0};
+}  // namespace
 void set_hudfix_default(uint32_t mode) { g_hudfix_default = mode; }
 
 bool read_chain(const std::string& path, ChainConfig& out) {
-    FILE* file = std::fopen(path.c_str(), "r");
+    FILE* file = nr::u8::fopen(path.c_str(), "r");
     if (!file) return false;
     // Every section's keys, as written, in file order.
     std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> sections;
@@ -1315,10 +1415,15 @@ bool read_chain(const std::string& path, ChainConfig& out) {
                 else if (v == "game" || v == "fg" || v == "2") c.hud.mode = 2;
                 else if (v == "captured" || v == "capture" || v == "3") c.hud.mode = 3;
                 else if (v == "estimated" || v == "estimate" || v == "4") c.hud.mode = 4;
+                c.hud.estimated_asked = c.hud.mode == 4 && !nr::control::kHudEstimated;
+                if (c.hud.estimated_asked) c.hud.mode = 0;
             } else if (k == "showmask") {
                 if (auto b = parse_bool(value)) c.hud.show_mask = *b;
             }
         }
+    if (const auto* r = section("antilatency"))
+        for (const auto& [key, value] : *r)
+            if (lower(key) == "enabled") { if (auto b = parse_bool(value)) c.anti_latency.enabled = *b; }
     for (const auto& s : sections) {
         if (s.first.size() < 6 || s.first.compare(0, 5, "layer") != 0) continue;
         const std::string digits = s.first.substr(5);
@@ -1344,6 +1449,8 @@ bool read_chain(const std::string& path, ChainConfig& out) {
                 else log("[nr] dlssnr-amd.ini [Layer%d] Placement = %s not known; after", n, value.c_str());
             } else if (k == "network") {
                 l.network = value;
+            } else if (k == "togglekey") {
+                l.toggle_key = value;
             } else {
                 parse_renodx_key(l.renodx, k, value);
                 l.keys.push_back({key, value});
@@ -1358,7 +1465,24 @@ bool read_chain(const std::string& path, ChainConfig& out) {
     // [Layer3] twice: the later one is the layer (as a key written twice in one section)
     for (size_t i = 0; i + 1 < c.layers.size();)
         if (c.layers[i].number == c.layers[i + 1].number) c.layers.erase(c.layers.begin() + long(i)); else ++i;
+    // [NRControl] Layers (off by default: layers were taken for Passes): off, the first [LayerN] alone; the others stay
+    // in the file and do not run
+    bool many = false;
+    if (const auto* r = section("nrcontrol"))
+        for (const auto& [key, value] : *r)
+            if (lower(key) == "layers")
+                if (auto b = parse_bool(value)) many = *b;
+    if (!many && c.layers.size() > 1) c.layers.erase(c.layers.begin() + 1, c.layers.end());
     c.layered = !c.layers.empty();
+    {   // ToggleKey: the keys for layer_keys_frame, and this run's turns applied
+        std::lock_guard<std::mutex> hold(g_layer_keys_lock);
+        g_layer_key_text.clear();
+        for (LayerConfig& l : c.layers) {
+            if (!l.toggle_key.empty()) g_layer_key_text[l.number] = l.toggle_key;
+            const auto f = g_layer_flipped.find(l.number);
+            if (f != g_layer_flipped.end() && f->second) { l.enabled = !l.enabled; l.flipped = true; }
+        }
+    }
     if (!c.layered) {
         LayerConfig l;
         if (const auto* r = section("renodx"))
@@ -1399,6 +1523,8 @@ Config layer_config(const LayerConfig& l) {
 
 bool ChainFile::poll(const std::string& path, ChainConfig& out) {
     if (const uint64_t e = config_epoch(); e != epoch_) { epoch_ = e; checked_ms_ = 0; }
+    const uint64_t flips = layer_flips();   // a layer's ToggleKey: the chain again at once
+    if (flips != flips_) { flips_ = flips; checked_ms_ = 0; stamp_ = 0; }
     const uint64_t now = GetTickCount64();
     if (stamp_ && now - checked_ms_ < 1000) return false;
     checked_ms_ = now;
@@ -1415,6 +1541,53 @@ namespace {
 std::atomic<uint64_t> g_config_epoch{0};
 }  // namespace
 void touch_config() { g_config_epoch.fetch_add(1); }
+
+void request_nr_toggle(bool keyboard) { g_nr_toggle_keyboard.store(keyboard); g_nr_toggle_requests.fetch_add(1); }
+bool parse_key(const std::string& text, int* vk, int* mods) { return parse_hotkey(text, *vk, *mods); }
+void pause_hotkeys(uint32_t ms) { g_hotkeys_paused_until.store(GetTickCount64() + ms); }
+
+void layer_keys_frame() {
+    struct State { std::string text; int vk = 0, mods = 0; bool down = false; };
+    static std::map<int, State> keys;   // by layer number (one frame-keys caller a route)
+    std::map<int, std::string> now;
+    {
+        std::lock_guard<std::mutex> hold(g_layer_keys_lock);
+        now = g_layer_key_text;
+    }
+    for (auto it = keys.begin(); it != keys.end();) it = now.count(it->first) ? std::next(it) : keys.erase(it);
+    for (const auto& [n, text] : now) {
+        State& k = keys[n];
+        if (k.text != text) {
+            k.text = text;
+            k.vk = 0;
+            if (!parse_hotkey(text, k.vk, k.mods)) {
+                log("[nr] dlssnr-amd.ini [Layer%d] ToggleKey \"%s\" not understood; no hotkey", n, text.c_str());
+                k.vk = 0;
+            }
+            k.down = true;   // held while it was set: not a press
+        }
+        if (!k.vk) continue;
+        const bool down = key_down(k.vk) && ((k.mods & MOD_CONTROL) != 0) == key_down(VK_CONTROL) &&
+                          ((k.mods & MOD_SHIFT) != 0) == key_down(VK_SHIFT) && ((k.mods & MOD_ALT) != 0) == key_down(VK_MENU);
+        if (down && !k.down && focused()) {
+            bool turned;
+            {
+                std::lock_guard<std::mutex> hold(g_layer_keys_lock);
+                turned = g_layer_flipped[n] = !g_layer_flipped[n];
+            }
+            g_layer_flips.fetch_add(1);
+            nr::pe::events::note(nr::pe::events::kSettings, "Layer %d %s (its ToggleKey)", n,
+                                 turned ? "on / off the other way for this run" : "back as dlssnr-amd.ini has it");
+        }
+        k.down = down;
+    }
+}
+bool layer_flipped(int number) {
+    std::lock_guard<std::mutex> hold(g_layer_keys_lock);
+    const auto f = g_layer_flipped.find(number);
+    return f != g_layer_flipped.end() && f->second;
+}
+uint64_t layer_flips() { return g_layer_flips.load(); }
 uint64_t config_epoch() { return g_config_epoch.load(); }
 
 bool RenoDXFile::poll(const std::string& path, RenoDXConfig& out) {
@@ -1459,11 +1632,11 @@ void write_network(FILE* f, const NetworkConfig& n) {
         "\n"
         "Model = %s\n"
         "; CC_SMALL_FP8                  = the default network of NVIDIA 310.9.16\n"
-        "; CC_SMALL_FP8_EXPERIMENTAL     = this project's experimental network: CC_SMALL_FP8 made faster; its weights are\n"
+        "; CC_SMALL_FP8_OPTIMIZED        = this project's network: CC_SMALL_FP8 made faster; its weights are\n"
         ";                                 made from CC_SMALL_FP8's model at install\n"
         "; CC_SILVER_AARDWOLD            = the network of 310.8.0 (also preset 1 of 310.9.16)\n"
-        "; CC_SILVER_AARDWOLD_INT4_MIXED = CC_SILVER_AARDWOLD with part of the work in int4 and other lower precisions;\n"
-        ";                                 faster, the picture differs somewhat; start the game with the INT4 launch options the installer printed\n"
+        "; CC_SILVER_AARDWOLD_OPTIMIZED  = this project's faster CC_SILVER_AARDWOLD, its picture very close to it; its weights\n"
+        ";                                 are made from CC_SILVER_AARDWOLD's model at install\n"
         "; A network that cannot run (e.g. no 310.9.16 model file) is greyed out in the menus with the reason, and the hotkey skips it.\n"
         "\n"
         "Hotkey = %s\n"
@@ -1472,7 +1645,7 @@ void write_network(FILE* f, const NetworkConfig& n) {
         "\n"
         "Sound = %d\n"
         "; A sound when the network changes (hotkey, menu or this file): one note = CC_SMALL_FP8, two notes going down = CC_SILVER_AARDWOLD,\n"
-        "; two notes going up = CC_SILVER_AARDWOLD_INT4_MIXED, one high note = CC_SMALL_FP8_EXPERIMENTAL. 0 = silent\n"
+        "; two notes going up = CC_SILVER_AARDWOLD_OPTIMIZED, one high note = CC_SMALL_FP8_OPTIMIZED. 0 = silent\n"
         "\n"
         "Residency = %s\n"
         "; What is kept of a network that is no longer running. The networks share one activation memory, so what is kept is mainly the weights.\n"
@@ -1504,14 +1677,49 @@ void write_network(FILE* f, const NetworkConfig& n) {
         "; 0 = the picture of 0.0.6 and earlier (without that step after the network). Standard is not affected;\n"
         ";     applied at once\n"
         "\n"
+        "Style Grade Acceleration = %d\n"
+        "; The Style grade's calculation (only with Style Grade = 1):\n"
+        "; 1 = an equivalent formula that takes less GPU time (default)\n"
+        "; 0 = computed step by step; applied at once\n"
+        "\n"
         "OSD = %s\n"
         "; the running network in the corner of the picture:\n"
         "; switch = while a switch builds, its progress; then the new network for 3 s (default)\n"
         "; always = all the time\n"
         "; cost   = all the time, with each layer's GPU time split into the network and its processing, and the sums\n"
         "; off    = never\n"
+        "\n"
+        "Memory Guard = %d\n"
+        "; 1 = a network is built only while the video memory it needs is free (what it needs: measured on your GPU\n"
+        ";     at its first build)\n"
+        "; 0 = no such check: NR builds in whatever video memory is left (default). A game left short of video memory\n"
+        ";     may stutter or fail to load its own data. Applied at once\n"
+        "\n"
+        "History Precision = %d\n"
+        "; The precision of the images NR keeps its previous result in:\n"
+        "; 16 = 16-bit, as NVIDIA's DLL keeps it; half the memory (default)\n"
+        "; 32 = 32-bit, as up to 0.0.8.1 (4K: 133 MB more a network, 66 MB more each further pass)\n"
+        "; With several passes the two can differ in fine detail. Applied at once (the previous result starts afresh)\n"
+        "\n"
+        "[CC_SILVER_AARDWOLD_OPTIMIZED]\n"
+        "Layers = %d\n"
+        "; How many of CC_SILVER_AARDWOLD_OPTIMIZED's layers run in a faster form. It changes only how the network\n"
+        "; computes, not the resolution; every level's picture stays very close to CC_SILVER_AARDWOLD's. 0 = Quality: none\n"
+        "; in int4, every layer at CC_SILVER_AARDWOLD's precision;\n"
+        "; 1 = Balanced: some of them in int4; 2 = Performance: also fixed attention on the first full-resolution\n"
+        "; layers; 3 = Ultra Performance (default): also more int4 layers, the fastest.\n"
+        "; On the ReShade routes 1, 2 and 3 need the INT4 launch options the installer printed (without\n"
+        "; them it runs with 0). Changed in game, the network is built again\n"
+        "\n"
+        "[CC_SMALL_FP8_OPTIMIZED]\n"
+        "Layers = %d\n"
+        "; The same for CC_SMALL_FP8_OPTIMIZED. 0 and 1 = Quality (default); 2 = Performance: fixed attention on\n"
+        "; the first full-resolution layer and, at 4K-class resolutions, fewer keys in some attention heads; 3 = Ultra\n"
+        "; Performance: also int4 layers in the middle of the network, the fastest (on the ReShade routes it needs the INT4\n"
+        "; launch options; without them it runs with 2). Changed in game, the network is built again\n"
         "\n", nr::network_codename(n.model), n.hotkey.c_str(), n.sound ? 1 : 0, residency_name(n.residency),
-        n.motion_without_depth ? 1 : 0, n.resize_history ? 1 : 0, n.style_grade ? 1 : 0, osd_name(n.osd));
+        n.motion_without_depth ? 1 : 0, n.resize_history ? 1 : 0, n.style_grade ? 1 : 0, n.style_grade_accel ? 1 : 0, osd_name(n.osd),
+        n.memory_guard ? 1 : 0, n.history_f16 ? 16 : 32, n.silver_aardwold_layers, n.small_fp8_layers);
 }
 
 void write_preprocess(FILE* f, const PreprocessConfig& p) {
@@ -1621,18 +1829,53 @@ void write_hudfix(FILE* f, const HudFixConfig& h) {
         "; HUD FIX: layers at Present leave the game's HUD (crosshair, health bars, subtitles, menus) as it is. Applies when saved.\n"
         "\n"
         "Mode = %s\n"
-        "; auto = the best of the ones below that can be used (the OptiScaler route's default); off = off (the ReShade route's default);\n"
+        "; off = off (the default); auto = the best of the ones below that can be used;\n"
         "; game = the HUD-less picture the game hands to frame generation (FSR 3.1, XeSS frame generation, DLSS-G through Streamline or NGX; D3D12 games):\n"
         ";        NR runs on the HUD-less picture, the HUD is put back as it was, frame generation gets NR's picture; only when the game runs frame\n"
         ";        generation and hands over a HUD-less picture. OptiScaler's own frame generation gets no such picture; captured serves those games;\n"
         "; captured = the picture taken before the game draws its HUD: NR runs on it, the HUD is put back as it was (games that draw the HUD over\n"
-        ";            the finished picture; not Vulkan or D3D9 games on the ReShade route);\n"
-        "; estimated = an estimate: pixels that stay still while the picture moves are taken as HUD and kept as they are (NR still sees the HUD).\n"
+        ";            the finished picture; not Vulkan or D3D9 games on the ReShade route); where a D3D12 game composes its HUD in its final pass,\n"
+        ";            the picture that pass reads, used where it matches the presented frame outside the HUD.\n"
         "; A method that cannot be used is greyed out in the menu with the reason\n"
         "ShowMask = %s\n"
         "; true = shows the HUD's area (white = HUD, kept as the game drew it), for debugging\n",
         h.mode == 1 ? "auto" : h.mode == 2 ? "game" : h.mode == 3 ? "captured" : h.mode == 4 ? "estimated" : "off",
         h.show_mask ? "true" : "false");
+}
+
+void write_nrcontrol(FILE* f) {
+    std::fprintf(f,
+        "\n[NRControl]\n"
+        "; NR Control, this project's menu (the OptiScaler route).\n"
+        "\n"
+        "MenuKey = End\n"
+        "; The key that opens and closes NR Control (Esc closes it too): one key, with Ctrl, Shift or Alt if wanted,\n"
+        "; e.g. End, F7, Ctrl+M, Alt+Home. Empty = no key: NR Control cannot be opened until a key is set here again.\n"
+        "; A text that names no key leaves End. Applied at once\n"
+        "\n"
+        "PassOptiScalerKey = 0\n"
+        "; 1 = while NR Control is open, OptiScaler's menu key (Insert, or OptiScaler.ini [Menu] ShortcutKey) still reaches\n"
+        "; OptiScaler, so its menu opens and closes over NR Control. 0 (default) = NR Control keeps every key while open\n"
+        "\n"
+        "Language =\n"
+        "; The menus' language (NR Control and the ReShade Add-ons page): the name of a file in the lang folder of\n"
+        "; dlssnr-amd, without .txt; empty = English. The README.txt there says how to make one. Applied at once\n"
+        "\n"
+        "Layers = 0\n"
+        "; 0 = one layer (default): only the first [LayerN] runs (without any [LayerN]: the one layer of [RenoDX] /\n"
+        "; [wilsjo2]); other [LayerN] sections stay in the file and do not run. 1 = several layers (Add a layer on the\n"
+        "; NR chain page), each a whole NR run with its own processing, network, place and settings. For ordinary\n"
+        "; stacking use the layer's Passes, not layers. Applied at once\n");
+}
+
+bool restore_ini(const std::string& folder) {
+    const std::string base = folder.empty() ? std::string(".") : folder;
+    const std::string ini = base + "\\dlssnr-amd.ini", copy = base + "\\dlssnr-amd\\dlssnr-amd.default.ini";
+    if (nr::u8::attributes(ini.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    if (nr::u8::attributes(copy.c_str()) == INVALID_FILE_ATTRIBUTES || !nr::u8::copy_file(copy.c_str(), ini.c_str(), TRUE))
+        return false;
+    log("[nr] dlssnr-amd.ini was missing: put back from dlssnr-amd\\dlssnr-amd.default.ini (the settings as installed)");
+    return true;
 }
 
 void write_log(FILE* f, bool enabled, bool clear) {
@@ -1650,37 +1893,33 @@ void write_log(FILE* f, bool enabled, bool clear) {
         enabled ? 1 : 0, clear ? 1 : 0);
 }
 
-void write_reuse(FILE* f, int every, float gate) {
-    std::fprintf(f,
-        "\n[Reuse]\n"
-        "; Temporal reuse of the network's edit. The network runs on every Every-th frame and the frames between\n"
-        "; carry its last edit forward by the game's motion vectors (or the estimator's, with none), for a fraction\n"
-        "; of the cost. Changing Every from 0 to 2 or more the first time rebuilds the network once.\n"
-        "\n"
-        "Every = %d\n"
-        "; 0 or 1 = the network on every frame (default); 2 = every second frame (about half the cost);\n"
-        "; 3 = every third frame. Up to 8\n"
-        "\n"
-        "Gate = %.1f\n"
-        "; how far the picture may have moved since the network last ran, in pixels of a 1080p-wide frame,\n"
-        "; for a frame to skip it. Past it the network runs; past twice it the stored edit is dropped.\n",
-        every, gate);
-}
-
 bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {
-    const uint64_t stamp = stamp_of(path);
+    uint64_t stamp = stamp_of(path);
+    if (!stamp && !tried_) {   // the installed copy first (restore_ini)
+        const size_t cut = path.find_last_of("\\/");
+        if (restore_ini(cut == std::string::npos ? std::string() : path.substr(0, cut))) stamp = stamp_of(path);
+    }
     if (!stamp) {
         if (tried_) return false;
         tried_ = true;
-        // No file: write one with the defaults, off, so there is something to edit.
-        if (FILE* f = std::fopen(path.c_str(), "w")) {
-            write_network(f, NetworkConfig{});
-            write_preprocess(f, PreprocessConfig{});
-            write_renodx(f, RenoDXConfig{});
+        // No file and no installed copy: the OptiScaler route's file as install.sh writes it without the RenoDX style
+        // (make_ini.py dlssnr-amd-optiscaler.ini: every section, the same functions, the same defaults, the same order),
+        // so everything can be edited and NR Control's settings have their places. (It used to hold [Network],
+        // [Preprocess], [RenoDX], [wilsjo2] and [Log] only, the install's choices lost.)
+        if (FILE* f = nr::u8::fopen(path.c_str(), "w")) {
+            const Config d{};
+            RenoDXConfig renodx = d.renodx;
+            renodx.enabled = false;
+            write_network(f, d.network);
+            write_preprocess(f, d.preprocess);
+            write_renodx(f, renodx);
             write_wilsjo2(f);
-            write_log(f, true, true);
-            write_reuse(f, 0, 40.0f);
+            write_inspect(f, InspectConfig{});
+            write_hudfix(f, HudFixConfig{});
+            write_nrcontrol(f);
+            write_log(f, d.log_enabled, d.log_clear);
             std::fclose(f);
+            log("[nr] dlssnr-amd.ini was missing (and dlssnr-amd\\dlssnr-amd.default.ini too): written with the defaults");
             stamp_ = stamp_of(path);
         }
         out = PreprocessConfig{};
@@ -1690,7 +1929,7 @@ bool PreprocessFile::poll(const std::string& path, PreprocessConfig& out) {
     PreprocessConfig next{};
     if (!parse_preprocess_file(path, next)) return false;
     stamp_ = stamp;
-    tried_ = true;
+    tried_ = false;   // deleted later (the game running): put back again
     out = next;
     return true;
 }
@@ -1730,29 +1969,46 @@ Preprocess PreprocessSwitch::frame(const PreprocessConfig& file) {
     return p;
 }
 
-// The network switch's cue: one note for CC_SMALL_FP8 (a higher one for CC_SMALL_FP8_EXPERIMENTAL), two going down
-// for CC_SILVER_AARDWOLD, two going up for CC_SILVER_AARDWOLD_INT4_MIXED (the int4 mixed cue as before).
+// The network switch's cue: one note for CC_SMALL_FP8 (a higher one for CC_SMALL_FP8_OPTIMIZED), two going down
+// for CC_SILVER_AARDWOLD, two going up for CC_SILVER_AARDWOLD_OPTIMIZED.
 void play_network_cue(int n) {
-    if (n == nr::kSilverAardwoldInt4) play_cue(true);
+    if (nr::network_silver_aardwold_optimized(n)) play_cue(true);
     else if (n == nr::kSilverAardwold) play_cue(false);
-    else play_note(n == nr::kSmallFp8Experimental ? 1320.0f : 880.0f);
+    else play_note(nr::network_small_fp8_optimized(n) ? 1320.0f : 880.0f);
 }
 
-// What runs instead of a network that cannot: the same model's other network first (int4 mixed -> CC_SILVER_AARDWOLD),
-// else the other model.
+// What runs instead of a network that cannot: the same model's other network first (an optimized network at a lower
+// level - Ultra Performance, Performance, Balanced, Quality - before its model), else the other model.
 int NetworkSwitch::fallback(int n) const {
-    static const int order[nr::kNetworkChoices][2] = {{nr::kSilverAardwold, nr::kSilverAardwoldInt4},
-                                                      {nr::kSmallFp8, nr::kSilverAardwoldInt4},
-                                                      {nr::kSilverAardwold, nr::kSmallFp8},
-                                                      {nr::kSmallFp8, nr::kSilverAardwold}};
+    static const int order[nr::kNetworkChoices][4] = {
+        {nr::kSilverAardwold, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwoldOptimized, nr::kSilverAardwoldOptimizedFp8},  // kSmallFp8
+        {nr::kSmallFp8, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwoldOptimized, nr::kSmallFp8},          // kSilverAardwold
+        {nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwold, nr::kSmallFp8, nr::kSmallFp8},                  // kSilverAardwoldOptimized
+        {nr::kSmallFp8, nr::kSilverAardwold, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwoldOptimized},   // kSmallFp8Optimized
+        {nr::kSilverAardwold, nr::kSmallFp8, nr::kSmallFp8, nr::kSmallFp8},                                    // kSilverAardwoldOptimizedFp8
+        {nr::kSilverAardwoldOptimized, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwold, nr::kSmallFp8},   // kSilverAardwoldOptimizedPerformance
+        {nr::kSilverAardwoldOptimizedPerformance, nr::kSilverAardwoldOptimized, nr::kSilverAardwoldOptimizedFp8, nr::kSilverAardwold},  // kSilverAardwoldOptimizedUltra
+        {nr::kSmallFp8Optimized, nr::kSmallFp8, nr::kSilverAardwold, nr::kSilverAardwoldOptimizedFp8},        // kSmallFp8OptimizedPerformance
+        {nr::kSmallFp8OptimizedPerformance, nr::kSmallFp8Optimized, nr::kSmallFp8, nr::kSilverAardwold}};     // kSmallFp8OptimizedUltra
     for (int c : order[n]) if (available(c)) return c;
     return n;
 }
 
-int NetworkSwitch::next_available(int from) const {   // in the order they are listed (nr::kNetworkOrder)
+// A list entry as it runs now: an optimized network as its Layers key picks it (a lower level when that one cannot
+// run here).
+int NetworkSwitch::listed(int c) const {
+    int n = nr::network_with_levels(c, file_.silver_aardwold_layers, file_.small_fp8_layers);
+    if (n == nr::kSmallFp8OptimizedUltra && !available(n)) n = nr::kSmallFp8OptimizedPerformance;
+    if (n == nr::kSmallFp8OptimizedPerformance && !available(n)) return nr::kSmallFp8Optimized;
+    if (n == nr::kSilverAardwoldOptimizedUltra && !available(n)) n = nr::kSilverAardwoldOptimizedPerformance;
+    if (n == nr::kSilverAardwoldOptimizedPerformance && !available(n)) n = nr::kSilverAardwoldOptimized;
+    return n == nr::kSilverAardwoldOptimized && !available(n) ? nr::kSilverAardwoldOptimizedFp8 : n;
+}
+
+int NetworkSwitch::next_available(int from) const {   // in the order they are listed (nr::kNetworkList)
     const int at = nr::network_rank(from);
-    for (int k = 1; k <= nr::kNetworkChoices; ++k) {
-        const int c = nr::kNetworkOrder[(at + k) % nr::kNetworkChoices];
+    for (int k = 1; k <= nr::kNetworkListed; ++k) {
+        const int c = listed(nr::kNetworkList[(at + k) % nr::kNetworkListed]);
         if (available(c)) return c;
     }
     return from;
@@ -1762,24 +2018,25 @@ void NetworkSwitch::unavailable(int n, const std::string& why) {
     if (n < 0 || n >= nr::kNetworkChoices || reason_[n] == why) return;
     reason_[n] = why;
     if (!why.empty()) {
-        log("[nr] %s is not available in this run: %s", nr::network_codename(n), why.c_str());
+        log("[nr] %s is not available in this run: %s", nr::network_label(n), why.c_str());
         if (want_ == n) {
             want_ = fallback(n);
-            log("[nr] running %s instead", nr::network_codename(want_));
+            log("[nr] running %s instead", nr::network_label(want_));
         }
     }
 }
 
-// Model in the file, everything else as it was (the line rewritten in place, or added to [Network]).
-void NetworkSwitch::write(int n) {
+// One key of section `section_name` in the file, everything else as it was (the line rewritten in place, or added to the
+// section; the section added at the end when the file has none).
+void NetworkSwitch::write_key(const char* section_name, const char* key, const std::string& value) {
     if (ini_.empty()) return;
     std::string text;
-    if (FILE* f = std::fopen(ini_.c_str(), "rb")) {
+    if (FILE* f = nr::u8::fopen(ini_.c_str(), "rb")) {
         char buf[4096]; size_t got;
         while ((got = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, got);
         std::fclose(f);
     }
-    const std::string value = nr::network_codename(n);
+    const std::string lkey = lower(key), lsection = lower(section_name);
     std::string out, section;
     bool done = false;
     size_t at = 0;
@@ -1789,25 +2046,36 @@ void NetworkSwitch::write(int n) {
         at = eol == std::string::npos ? text.size() : eol + 1;
         std::string t = trim(line.substr(0, line.find_first_of(";#")));
         if (!t.empty() && t.front() == '[') {
-            if (!done && lower(section) == "network") { out += "Model = " + value + "\n"; done = true; }
+            if (!done && lower(section) == lsection) { out += std::string(key) + " = " + value + "\n"; done = true; }
             const auto e = t.find(']');
             section = trim(t.substr(1, e == std::string::npos ? std::string::npos : e - 1));
-        } else if (!done && lower(section) == "network") {
+        } else if (!done && lower(section) == lsection) {
             const auto eq = t.find('=');
-            if (eq != std::string::npos && lower(trim(t.substr(0, eq))) == "model") {
-                out += "Model = " + value + (line.size() && line.back() == '\n' ? "\n" : "");
+            if (eq != std::string::npos && lower(trim(t.substr(0, eq))) == lkey) {
+                out += std::string(key) + " = " + value + (line.size() && line.back() == '\n' ? "\n" : "");
                 done = true;
                 continue;
             }
         }
         out += line;
     }
-    if (!done) out += (lower(section) == "network" ? "" : "\n[Network]\n") + std::string("Model = ") + value + "\n";
-    if (FILE* f = std::fopen(ini_.c_str(), "wb")) {
+    if (!done) out += (lower(section) == lsection ? "" : "\n[" + std::string(section_name) + "]\n") + std::string(key) + " = " + value + "\n";
+    if (FILE* f = nr::u8::fopen(ini_.c_str(), "wb")) {
         std::fwrite(out.data(), 1, out.size(), f);
         std::fclose(f);
     }
     stamp_ = stamp_of(ini_);
+}
+
+// Model in the file (and an optimized network's level: Layers in the section of its codename; a level that stands for
+// two values - CC_SMALL_FP8_OPTIMIZED's Quality - leaves the key as it is when it already picks it).
+void NetworkSwitch::write(int n) {
+    write_key("Network", "Model", nr::network_codename(n));
+    if (nr::network_levelled(n) && nr::network_with_levels(n, file_.silver_aardwold_layers, file_.small_fp8_layers) != n) {
+        const bool small_fp8 = nr::network_small_fp8_optimized(n);
+        write_key(nr::network_codename(n), "Layers", std::to_string(nr::network_layers(n)));
+        (small_fp8 ? file_.small_fp8_layers : file_.silver_aardwold_layers) = nr::network_layers(n);
+    }
     file_.model = n;
 }
 
@@ -1816,7 +2084,7 @@ void NetworkSwitch::set(int n) {
     write(n);
     if (want_ == n) return;
     want_ = n;
-    log("[nr] network %s (menu)", nr::network_codename(n));
+    log("[nr] network %s (menu)", nr::network_label(n));
     if (file_.sound) play_network_cue(n);
 }
 
@@ -1832,24 +2100,24 @@ int NetworkSwitch::frame(const std::string& ini) {
         Config c;
         bool legacy = false;
         parse(ini, c, legacy);
-        const bool changed = c.network.model != file_.model;
+        const bool changed = c.network.model != file_.model;   // (the Layers keys included: they pick the optimized ones' levels)
         file_ = c.network;
         if (want_ < 0) {
             char e[48] = {};
             const unsigned long n = GetEnvironmentVariableA("DLSSNR_MODEL", e, sizeof e);
-            const int env = n && n < sizeof e ? nr::network_choice(e) : -1;
+            const int env = n && n < sizeof e ? nr::network_with_levels(nr::network_choice(e), file_.silver_aardwold_layers, file_.small_fp8_layers) : -1;
             want_ = env >= 0 ? env : file_.model;
             if (!available(want_)) want_ = fallback(want_);
-            log("[nr] network %s at start (%s)%s", nr::network_codename(want_), env >= 0 ? "DLSSNR_MODEL" : "dlssnr-amd.ini",
+            log("[nr] network %s at start (%s)%s", nr::network_label(want_), env >= 0 ? "DLSSNR_MODEL" : "dlssnr-amd.ini",
                 file_.hotkey.empty() ? "" : (", Hotkey " + file_.hotkey + " cycles through the networks").c_str());
         } else if (changed && file_.model != want_) {
             // Model changed in the file while the game runs (NR Control, or edited): switch as the hotkey does
             if (available(file_.model)) {
                 want_ = file_.model;
-                log("[nr] network %s (dlssnr-amd.ini)", nr::network_codename(want_));
+                log("[nr] network %s (dlssnr-amd.ini)", nr::network_label(want_));
                 if (file_.sound) play_network_cue(want_);
             } else {
-                log("[nr] dlssnr-amd.ini asks for %s, not available in this run: %s", nr::network_codename(file_.model),
+                log("[nr] dlssnr-amd.ini asks for %s, not available in this run: %s", nr::network_label(file_.model),
                     reason_[file_.model].c_str());
             }
         }
@@ -1871,7 +2139,7 @@ int NetworkSwitch::frame(const std::string& ini) {
             if (n != want_) {
                 want_ = n;
                 write(n);
-                log("[nr] network %s (hotkey)", nr::network_codename(n));
+                log("[nr] network %s (hotkey)", nr::network_label(n));
                 if (file_.sound) play_network_cue(n);
             }
         }
@@ -1906,7 +2174,7 @@ void Config::load(const std::string& path) {
     if (!parse(path, next, legacy)) {
         *this = Config{};
         resolve();
-        save(path);
+        save(path, true);   // the installed file (make_ini.py dlssnr-amd-addon.ini) as it comes
         return;
     }
     *this = next;
@@ -1927,8 +2195,8 @@ bool Config::reload(const std::string& path) {
 
 static const char* const kClassicScalers[] = {"bilinear", "catmullrom", "lanczos3", "fsr1"};
 
-void Config::save(const std::string& path) {
-    FILE* f = std::fopen(path.c_str(), "w");
+void Config::save(const std::string& path, bool whole) {
+    FILE* f = nr::u8::fopen(path.c_str(), "w");
     if (!f) return;
     auto flag = [](bool b) { return b ? "true" : "false"; };
     const auto& k = controls;
@@ -2015,24 +2283,31 @@ void Config::save(const std::string& path) {
     }
     std::fprintf(f,
         "\n; This project's own settings\n"
-        "; How strongly the previous frame's result is blended into this one, 0..1\n"
-        "History=%.3f\n"
+        "; 0..1: how much the network's output block blends its previous answer into this one; 1 = as NVIDIA's original (default), 0 = off\n"
+        "PostHistory=%.3f\n"
         "; White point of linear-light input\n"
         "WhitePoint=%.3f\n"
-        "; Frames without motion vectors (DLSS5_MV not bound): the network's noise seed changes every frame, as in\n"
-        "; NVIDIA's original. With no previous frame to average the noise, a still picture shimmers slightly. false (default): a fixed seed\n"
+        "; true (default): the network's noise seed changes every frame, as in NVIDIA's original; false: the same seed every frame\n"
         "NoiseEveryFrame=%s\n"
+        "; true (default): the network's input block also reads its previous answer, moved along the motion vectors, as\n"
+        "; NVIDIA's original; false: off. Without motion vectors there is no history either way\n"
+        "PreHistory=%s\n"
         "; Where the ReShade routes' motion vectors come from: vort (in this package) or lumenite (LumeniteFX Kernel by\n"
         "; Afzaal, installed from its author's GitHub with install.sh --lumenite; when it is missing or cannot be used,\n"
         "; vort runs and dlssnr-amd.log says why)\n"
         "MotionVectors=%s\n",
-        history, white_point, flag(k.noise_every_frame), motion_vectors == 1 ? "lumenite" : "vort");
+        history, white_point, flag(k.noise_every_frame), flag(k.pre_history), motion_vectors == 1 ? "lumenite" : "vort");
     std::fputs("\n", f);
     write_network(f, network);
     write_preprocess(f, preprocess);
     write_renodx(f, renodx);
+    if (whole) {
+        write_inspect(f, InspectConfig{});
+        HudFixConfig hud{};
+        hud.mode = 0;   // HUD FIX off on the ReShade route
+        write_hudfix(f, hud);
+    }
     write_log(f, log_enabled, log_clear);
-    write_reuse(f, controls.reuse_every, controls.reuse_gate);
     std::fclose(f);
     stamp_ = stamp_of(path);
 }

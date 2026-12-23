@@ -4,6 +4,7 @@
 // specification by one of our OptiScaler fixes (nr_pe_optifix.cpp), the fix is what is followed, and said so below.
 #include "nr_asi_wilsjo2.hpp"
 
+#include "nr_frame_pair.hpp"
 #include "nr_pe_config.hpp"
 #include "nr_pe_log.hpp"
 #include "nr_pe_renodx_route.hpp"
@@ -16,7 +17,9 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -155,9 +158,16 @@ void wilsjo2_abandon_at_exit() { (void)g_stage.release(); }
 struct Wilsjo2Owner {
     bool capture_layer = false;
     bool at_present = false;   // wilsjo2_owner_at_present
+    // FrameReuse on an SDR frame: the flow inside the model's session through this feature (run_in_session); else the
+    // flow here (own_flow: its state is there to let go of when the other runs)
+    nr::dlssnr::Feature* session = nullptr;
+    uint32_t session_w = 0, session_h = 0;
+    bool own_flow = false, reuse_hdr_said = false;
     w2::FlowState flow;
     std::vector<nr::dlssnr::Feature*> models;      // pass k's at [k]
     std::map<ID3D12Resource*, bool> colour;        // our surfaces: colour-family (else read as a single-channel image)
+    // (a dynamic resolution) our surfaces made larger than the picture they hold: its size (FlowIo::resize)
+    std::map<ID3D12Resource*, std::pair<uint32_t, uint32_t>> picture;
 };
 
 Wilsjo2Owner* wilsjo2_owner() { return new Wilsjo2Owner(); }
@@ -201,6 +211,7 @@ DXGI_FORMAT dxgi_of(w2::Fmt f, DXGI_FORMAT frame) {
         case w2::Fmt::kRG32F: return DXGI_FORMAT_R32G32_FLOAT;
         case w2::Fmt::kF32: return DXGI_FORMAT_R32G32B32A32_FLOAT;
         case w2::Fmt::kRG16F: return DXGI_FORMAT_R16G16_FLOAT;
+        case w2::Fmt::kR16F: return DXGI_FORMAT_R16_FLOAT;
     }
     return frame;
 }
@@ -209,7 +220,7 @@ class D3d12Io final : public w2::FlowIo {
 public:
     D3d12Io(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame* f,
             ID3D12Resource* target, bool before_upscale, uint32_t w, uint32_t h)
-        : cmd_(cmd), device_(device), o_(o), f_(f), before_(before_upscale), w_(w), h_(h) {
+        : cmd_(cmd), device_(device), o_(o), f_(f), before_(before_upscale), w_(w), h_(h), target_(target) {
         if (target) { frame_ = target->GetDesc().Format; track(target, kUav, true); }
         if (f) {
             if (f->depth) track(f->depth, f->depth_state, false);
@@ -225,9 +236,18 @@ public:
     }
     void retire(w2::Surf& s) override {
         auto* r = static_cast<ID3D12Resource*>(s.h);
-        if (r) { o_.colour.erase(r); states_.erase(r); }
+        if (r) { o_.colour.erase(r); o_.picture.erase(r); states_.erase(r); }
         ::nr::asi::retire(r);
         s = {};
+    }
+    // (a dynamic resolution) our surfaces may be larger than their pictures
+    bool sized() const override { return true; }
+    void resize(w2::Surf s, uint32_t w, uint32_t h) override {
+        auto* r = static_cast<ID3D12Resource*>(s.h);
+        if (!r) return;
+        const D3D12_RESOURCE_DESC d = r->GetDesc();
+        if (uint64_t(w) < d.Width || h < d.Height) o_.picture[r] = {w, h};
+        else o_.picture.erase(r);
     }
     void use(w2::Surf s, w2::Access a) override {
         auto* r = static_cast<ID3D12Resource*>(s.h);
@@ -258,7 +278,16 @@ public:
                     auto* r = static_cast<ID3D12Resource*>(s.h);
                     if (!r) return w2::Image{};
                     const auto& st = state(r);
-                    return ::nr::asi::image_of(lookup(r, st.now, st.colour));
+                    w2::Image i = ::nr::asi::image_of(lookup(r, st.now, st.colour));
+                    // (a dynamic resolution) a surface larger than its picture - ours, or the frame in the .asi's copy made
+                    // for a range of sizes: the picture's size, the surface's as its extent
+                    uint32_t pw = 0, ph = 0;
+                    if (const auto p = o_.picture.find(r); p != o_.picture.end()) { pw = p->second.first; ph = p->second.second; }
+                    else if (r == target_ && w_ && h_) { pw = w_; ph = h_; }
+                    if (pw && ph && (i.width > pw || i.height > ph)) {
+                        i.extent_w = i.width; i.extent_h = i.height; i.width = pw; i.height = ph;
+                    }
+                    return i;
                 };
                 return fn(vk, *g_stage, image_of);
             });
@@ -269,6 +298,18 @@ public:
     }
     bool has(w2::Mode mode) const override { return g_stage && g_stage->has(mode); }
     bool has_fast() const override { return !g_stage || g_stage->has_fast(); }
+    bool has_il() const override { return !g_stage || g_stage->has_il(); }
+    bool stage_made() const override { return g_stage != nullptr; }
+    bool style_graded() const override {
+        bool on = false;
+        nr::dlssnr::with_d3d12_session([&](nr::pe::Session& s) { on = s.style_grade_active(); });
+        return on;
+    }
+    bool style_grade_accelerated() const override {
+        bool on = false;
+        nr::dlssnr::with_d3d12_session([&](nr::pe::Session& s) { on = s.style_grade_accelerated(); });
+        return on;
+    }
     bool stage_failed() const override { return g_stage_retry.blocked(); }
     w2::PassReady pass(uint32_t k, const w2::PassControls& pc, uint32_t mw, uint32_t mh) override {
         if (k < o_.models.size() && o_.models[k]) return w2::PassReady::kReady;
@@ -290,8 +331,19 @@ public:
     }
     int network(const w2::NetCall& c) override {
         namespace route = nr::pe::renodx_route;
-        route::begin_run(rf_);
+        {   // (a dynamic resolution) its input larger than the picture (our surfaces made for a range of sizes): the picture's extent
+            route::Frame rf = rf_;
+            if (auto* in = static_cast<ID3D12Resource*>(c.input.h)) {
+                const D3D12_RESOURCE_DESC d = in->GetDesc();
+                if (uint64_t(c.width) < d.Width || c.height < d.Height) { rf.picture_width = c.width; rf.picture_height = c.height; }
+            }
+            route::begin_run(rf);
+        }
         const auto rect = [](const w2::Rect& r) { nr::dlssnr::Rect o; o.x = r.x; o.y = r.y; o.width = r.width; o.height = r.height; return o; };
+        route::HistoryRef hist;
+        hist.d3d12 = c.history.h;   // (Interleaved: our resource, in UNORDERED_ACCESS)
+        hist.raw = c.raw;
+        route::CallHistory history(hist);
         const int result = nr::dlssnr::evaluate_d3d12(
             cmd_, o_.models[c.pass], nullptr, static_cast<ID3D12Resource*>(c.input.h), static_cast<ID3D12Resource*>(c.depth.h),
             static_cast<ID3D12Resource*>(c.motion.h), static_cast<ID3D12Resource*>(c.output.h), c.width, c.height,
@@ -305,10 +357,15 @@ public:
         style_.emplace(false);
         facts_.hdr = x.hdr; facts_.exposure = int(x.exposure); facts_.asked = x.asked; facts_.white = x.white;
         facts_.history = x.history; facts_.mode = x.mode; facts_.passes = x.passes;
+        facts_.pre_history = x.pre_history; facts_.noise_every_frame = x.noise_every_frame;
         facts_.prep_outside = x.prep_outside; facts_.prep_missing = x.prep_missing;
-        facts_.fast_passes = x.fast_passes; facts_.fast_fallback = x.fast_fallback;
+        facts_.fast_passes = x.fast_passes; facts_.fast_fallback = x.fast_fallback; facts_.fast_fallback_spatial = x.fast_fallback_spatial; facts_.il_missing = x.il_missing;
+        facts_.spatial_missing = x.spatial_missing;
         told_.emplace(&facts_);
-        route::note_pass(f_->flags, 1.0f, f_->depth_rect.width, f_->depth_rect.height, w_, h_);
+        // the output NR Control shows: before the upscaler the upscaler's (the frame is the render's; "No upscaling" was
+        // shown), else the frame
+        route::note_pass(f_->flags, 1.0f, f_->depth_rect.width, f_->depth_rect.height, f_->out_w ? f_->out_w : w_,
+                         f_->out_h ? f_->out_h : h_);
         rf_.before_upscale = before_;
         rf_.pre_exposure = f_->pre_exposure;
         rf_.exposure = f_->exposure;
@@ -319,6 +376,8 @@ public:
         session_->set_call_layer(nr::pe::renodx_route::call_layer());   // the run's whole time, for NR Control
         session_->outer_begin(vk);
         // F5 (nr_screenshot.hpp): the frame before this layer's NR, while a capture is armed
+        // (a Present whose screenshot pairs the frame that frame reuse shows with its input takes the pair itself)
+        if (!nr::frame_pair::Observation::current)
         o_.capture_layer = session_->capture_begin(vk, frame.image, frame.format, w_, h_, frame.layout, hdr ? 1 : 0,
                                o_.at_present ? "present" : before_ ? "nr-before-upscaler" : "nr-after-upscaler");
     }
@@ -355,6 +414,7 @@ private:
     const Wilsjo2Frame* f_;
     bool before_;
     uint32_t w_, h_;
+    ID3D12Resource* target_ = nullptr;   // the frame (its texture may be larger: the .asi's copy made for a range of sizes)
     DXGI_FORMAT frame_ = DXGI_FORMAT_UNKNOWN;
     std::map<ID3D12Resource*, State> states_;
     nr::pe::Session* session_ = nullptr;
@@ -362,13 +422,97 @@ private:
     nr::pe::renodx_route::Wilsjo2Facts facts_;
     std::optional<nr::pe::renodx_route::CallWilsjo2> told_;
     nr::pe::renodx_route::Frame rf_;
+public:
 };
+
+// FrameReuse on an SDR frame: the layer's flow inside the model's session, frame reuse around it (nr_pe_session.cpp
+// record_wilsjo2; the route marker renodx_route::CallW2Present), through the owner's own NR feature at the frame's extent.
+// The owner's flow here (its surfaces, its passes' features) goes first: one of the two runs the layer at a time.
+bool run_in_session(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame& f,
+                    const w2::Settings& s, ID3D12Resource* target, uint32_t w, uint32_t h, bool before_upscale) {
+    namespace route = nr::pe::renodx_route;
+    if (!target || !f.motion || !device) return false;   // (as the flow here: both guides, or no run)
+    if (o.own_flow) {   // (its sizes too: a later run of the flow here allocates afresh)
+        D3d12Io io(nullptr, nullptr, o, nullptr, nullptr, false, 0, 0);
+        w2::flow_release(io, o.flow);
+        o.flow = w2::FlowState{};
+        o.own_flow = false;
+    }
+    // (its NR feature kept across sizes: each evaluate carries its own - a dynamic resolution keeps the layer's state)
+    if (o.session) { o.session_w = w; o.session_h = h; }
+    if (!o.session) {
+        int rc = 0;
+        o.session = nr::dlssnr::create_d3d12(device, cmd, nullptr, w, h, 0, 1, nr::dlssnr::Controls6{}, &rc);
+        if (!o.session) {
+            log("[nr] wilsjo2 style: the frame reuse's NR feature could not be made (0x%08X): %s", unsigned(rc),
+                nr::dlssnr::last_error());
+            return false;
+        }
+        o.session_w = w; o.session_h = h;
+    }
+    route::W2Present wp;
+    wp.settings = &s; wp.hdr = f.hdr;
+    wp.at_present = o.at_present; wp.before_upscale = before_upscale; wp.pre_exposure = f.pre_exposure;
+    wp.exposure = f.exposure; wp.exposure_state = uint32_t(f.exposure_state);   // (as the flow here reads it)
+    route::CallW2Present present(&wp);
+    route::CallStyle style(false);
+    // what the flow here tells the route of its frame (D3d12Io::passes_begin / network)
+    route::note_pass(f.flags, 1.0f, f.depth_rect.width, f.depth_rect.height, f.out_w ? f.out_w : w, f.out_h ? f.out_h : h);
+    route::Frame rf;
+    rf.before_upscale = before_upscale;
+    rf.pre_exposure = f.pre_exposure;
+    {   // (a dynamic resolution) the .asi's copy made for a range of sizes: the picture's extent in it
+        const D3D12_RESOURCE_DESC td = target->GetDesc();
+        if (uint64_t(w) < td.Width || h < td.Height) { rf.picture_width = w; rf.picture_height = h; }
+    }
+    route::begin_run(rf);
+    // the guides in the state the model reads them in (as the .asi's RenoDX layers hand them)
+    transition(cmd, f.depth, f.depth_state, kSrv);
+    if (f.motion != f.depth) transition(cmd, f.motion, f.motion_state, kSrv);
+    const auto sane = [](float v) { return std::isfinite(v) && v != 0.0f ? v : 1.0f; };   // (as the flow reads it)
+    nr::dlssnr::evaluate_d3d12(cmd, o.session, nullptr, target, f.depth, f.motion, target, w, h, f.depth_rect, f.motion_rect,
+                               (f.flags & (1u << 3)) ? 1 : 0, f.reset ? 1 : 0, nr::dlssnr::Controls6{}, sane(f.mv_x),
+                               sane(f.mv_y));
+    cmd = nr::pe::present_tail(cmd);   // (its network in the Present host's parts: the guides go back in the last one)
+    if (f.motion != f.depth) transition(cmd, f.motion, kSrv, f.motion_state);
+    transition(cmd, f.depth, kSrv, f.depth_state);
+    route::end_run();
+    if (wp.ran)   // peripheral compression's outlines in NR Control, as the flow here notes them (spatial_ran)
+        nr::dlssnr::with_d3d12_session([&](nr::pe::Session& session) {
+            if (session.spatial_active()) wilsjo2_note_spatial(route::call_layer(), session.spatial_layout());
+        });
+    return wp.ran;
+}
+// A frame of display codes (frame reuse's rules are in them): the Present's resolved SDR (the caller's `hdr` false), else
+// an 8 / 10-bit UNORM frame - a float frame at the upscaler is scene light (as a RenoDX layer's frame_units: mode 1)
+bool float_frame(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_TYPELESS:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+            return true;
+        default:
+            return false;
+    }
+}
+// Tests (gates only): NR_TEST_W2_SESSION=1 runs every SDR frame's flow inside the session, frame reuse on or off - the
+// session's flow byte-compared with the flow here
+bool test_session() {
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && (e[0] == '1' || e[0] == '2'); }();
+    return on;
+}
+bool test_session_any() {   // (NR_TEST_W2_SESSION=2: every frame, float frames too - gates only)
+    static const bool on = [] { const char* e = std::getenv("NR_TEST_W2_SESSION"); return e && e[0] == '2'; }();
+    return on;
+}
 }  // namespace
 
 void wilsjo2_release(Wilsjo2Owner* o) {
     if (!o) return;
     D3d12Io io(nullptr, nullptr, *o, nullptr, nullptr, false, 0, 0);
     w2::flow_release(io, o->flow);
+    if (o->session) nr::dlssnr::release_d3d12(o->session);
     delete o;
 }
 
@@ -389,15 +533,30 @@ w2::Settings wilsjo2_settings(const nr::pe::LayerConfig& layer) {
     return s;
 }
 
-bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame& f,
+bool wilsjo2_run(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, Wilsjo2Owner& o, const Wilsjo2Frame& f_in,
                  const w2::Settings& s, ID3D12Resource* target, uint32_t w, uint32_t h, bool before_upscale) {
+    // the image processed decides HDR (4.4: IsHDR and its format) - before the upscaler the colour, after it the output
+    Wilsjo2Frame processed = f_in;
+    processed.hdr = before_upscale ? f_in.hdr_before : f_in.hdr;
+    const Wilsjo2Frame& f = processed;
     gpu_uses.touch();
     o.capture_layer = false;
+    // (IsHDR on a non-float frame is not HDR: the project's rule, wilsjo2_frame / RenoDX's encode)
+    const bool sdr = !f.hdr && target && (o.at_present || !float_frame(target->GetDesc().Format));
+    if ((s.frame_reuse || (nr::frame_pair::PresentAge::active && nr::frame_pair::PresentAge::active->gathering()) || (test_session() && (sdr || test_session_any())))) return run_in_session(cmd, device, o, f, s, target, w, h, before_upscale);
+    if (o.session) { nr::dlssnr::release_d3d12(o.session); o.session = nullptr; }
+    // this Present's frames on time (a frame reuse of this layer's that delayed them is not running now)
+    if (o.at_present) nr::pe::Session::note_frames_delayed(0);
     if (!target || !f.depth || !f.motion) return false;
     D3d12Io io(cmd, device, o, &f, target, before_upscale, w, h);
+    o.own_flow = true;
     w2::FlowFrame ff;
     ff.target = {target};
     ff.width = w; ff.height = h;
+    {   // (a dynamic resolution) the most the frame may be: its texture's allocation (the .asi's copy made for a range of sizes)
+        const D3D12_RESOURCE_DESC td = target->GetDesc();
+        ff.cap_w = uint32_t(td.Width); ff.cap_h = td.Height;
+    }
     const DXGI_FORMAT format = io.frame_format();
     switch (format) {
         case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM:
@@ -475,8 +634,8 @@ bool wilsjo2_convert(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D1
     return recorded;
 }
 
-bool wilsjo2_hudfix(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const HudFixD3D12& r, uint32_t w, uint32_t h,
-                    uint32_t source, bool show_mask, bool fresh, uint32_t parity, bool estimate_too) {
+bool hudfix_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const HudFixD3D12& r, uint32_t w, uint32_t h,
+                  uint32_t source, bool show_mask) {
     if (g_stage_retry.blocked()) return false;
     bool recorded = false;
     nr::dlssnr::with_d3d12_session([&](nr::pe::Session& session) {
@@ -494,15 +653,10 @@ bool wilsjo2_hudfix(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
                 }
             }
             const w2::Image back = image_of(lookup(r.back, kUav, true)), frame = image_of(lookup(r.frame, kUav, true)),
-                            alpha = image_of(lookup(r.alpha, kUav, true)), stats = image_of(lookup(r.stats, kUav, true));
-            const w2::Image ref = source == 4 ? image_of(lookup(r.previous, kUav, true))
-                                  : r.hudless ? image_of(lookup(r.hudless, kUav, true)) : back;
-            const bool warm = estimate_too && source == 2 && r.previous;
-            const w2::Image motion = r.motion ? image_of(lookup(r.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false))
-                                              : w2::Image{};
-            const w2::Image prev = warm ? image_of(lookup(r.previous, kUav, true)) : ref;
-            if (!back.format || !frame.format || !alpha.format || !stats.format || !ref.format || !prev.format) return false;
-            uint32_t src = source;
+                            stats = image_of(lookup(r.stats, kUav, true));
+            const w2::Image alpha = r.alpha ? image_of(lookup(r.alpha, kUav, true)) : back;
+            const w2::Image ref = r.hudless ? image_of(lookup(r.hudless, kUav, true)) : back;
+            if (!back.format || !frame.format || !alpha.format || !stats.format || !ref.format) return false;
             const auto run = [&](uint32_t mode, const w2::Image& t0, const w2::Image* t1, const w2::Image* t2,
                                  const w2::Image* t3, const w2::Image& u0, uint32_t width, uint32_t height) {
                 w2::Dispatch d;
@@ -512,27 +666,102 @@ bool wilsjo2_hudfix(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, const 
                 if (t3) d.t3 = *t3;
                 d.u0 = u0;
                 d.u1 = stats;
-                d.constants = w2::hudfix_constants(mode, width, height, src, show_mask, fresh, parity);
-                if (mode == w2::kHudEstimate && motion.format) {   // the estimate with the game's motion vectors
-                    d.t2 = motion;
-                    w2::hudfix_motion(d.constants, r.motion_scale_x, r.motion_scale_y, r.motion_x, r.motion_y,
-                                      r.motion_step_x, r.motion_step_y);
-                }
+                d.constants = w2::hudfix_constants(mode, width, height, source, show_mask);
                 g_stage->record(vk, d);
             };
             try {
                 run(w2::kHudClear, back, nullptr, nullptr, nullptr, frame, 1, 1);
-                if (warm) {   // the estimate's state, this frame against the last
-                    src = 4;
-                    run(w2::kHudCount, back, &prev, nullptr, nullptr, frame, w, h);
-                    run(w2::kHudEstimate, back, &prev, nullptr, nullptr, alpha, w, h);
-                    src = source;
-                }
-                if (source == 2 || source == 4) run(w2::kHudCount, back, &ref, nullptr, nullptr, frame, w, h);
-                if (source == 4) run(w2::kHudEstimate, back, &ref, nullptr, nullptr, alpha, w, h);
+                if (source == 2 || source == 5) run(w2::kHudCount, back, &ref, nullptr, nullptr, frame, w, h);
                 run(w2::kHudCompose, back, &ref, &frame, &alpha, frame, w, h);
             } catch (const std::exception& x) {
                 log("[nr] HUD FIX: %s", x.what());
+                return false;
+            }
+            return true;
+        });
+        if (g_stage) g_stage->end_recording();
+    });
+    return recorded;
+}
+
+bool hudfix_select_d3d12(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* frame,
+                         ID3D12Resource* hudless, ID3D12Resource* stats, ID3D12Resource* out, uint32_t w, uint32_t h) {
+    if (g_stage_retry.blocked()) return false;
+    bool recorded = false;
+    nr::dlssnr::with_d3d12_session([&](nr::pe::Session& session) {
+        recorded = session.record_raw(device, cmd, [&](VkCommandBuffer vk, const HostDevice& host,
+                                                       const nr::pe::Session::RawLookup& lookup) {
+            if (!g_stage) {
+                try {
+                    if (stage_fail_test()) throw std::runtime_error("NR_TEST_STAGE_FAIL");
+                    g_stage = std::make_unique<w2::Stage>(host, std::string(nr::pe::module_folder()) +
+                                                                    "\\dlssnr-amd\\shaders\\wilsjo2");
+                    g_stage_retry.made();
+                } catch (const std::exception& x) {
+                    g_stage_retry.fail(x.what());
+                    return false;
+                }
+            }
+            const w2::Image f = image_of(lookup(frame, kUav, true)), hl = image_of(lookup(hudless, kUav, true)),
+                            st = image_of(lookup(stats, kUav, true)), o = image_of(lookup(out, kUav, true));
+            if (!f.format || !hl.format || !st.format || !o.format) return false;
+            const auto run = [&](uint32_t mode, uint32_t source, const w2::Image* t1, const w2::Image& u0, uint32_t width,
+                                 uint32_t height) {
+                w2::Dispatch d;
+                d.t0 = f;
+                if (t1) d.t1 = *t1;
+                d.u0 = u0;
+                d.u1 = st;
+                d.constants = w2::hudfix_constants(mode, width, height, source, false);
+                g_stage->record(vk, d);
+            };
+            try {
+                run(w2::kHudClear, 2, nullptr, o, 1, 1);
+                run(w2::kHudCount, 2, &hl, o, w, h);
+                run(w2::kHudCompose, 6, &hl, o, w, h);
+            } catch (const std::exception& x) {
+                log("[nr] HUD FIX: %s", x.what());
+                return false;
+            }
+            return true;
+        });
+        if (g_stage) g_stage->end_recording();
+    });
+    return recorded;
+}
+
+bool wilsjo2_fg_delta(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* hudless, ID3D12Resource* before,
+                      ID3D12Resource* after, ID3D12Resource* zero, ID3D12Resource* stats, ID3D12Resource* out, uint32_t w,
+                      uint32_t h) {
+    if (g_stage_retry.blocked()) return false;
+    bool recorded = false;
+    nr::dlssnr::with_d3d12_session([&](nr::pe::Session& session) {
+        recorded = session.record_raw(device, cmd, [&](VkCommandBuffer vk, const HostDevice& host,
+                                                       const nr::pe::Session::RawLookup& lookup) {
+            if (!g_stage) {
+                try {
+                    if (stage_fail_test()) throw std::runtime_error("NR_TEST_STAGE_FAIL");
+                    g_stage = std::make_unique<w2::Stage>(host, std::string(nr::pe::module_folder()) +
+                                                                    "\\dlssnr-amd\\shaders\\wilsjo2");
+                    g_stage_retry.made();
+                } catch (const std::exception& x) {
+                    g_stage_retry.fail(x.what());
+                    return false;
+                }
+            }
+            w2::Dispatch d;
+            d.t0 = image_of(lookup(hudless, kUav, true));   // Back: the HUD-less frame
+            d.t1 = image_of(lookup(before, kUav, true));    // Hudless: the frame before the layers
+            d.t2 = image_of(lookup(after, kUav, true));     // Enhanced: the frame after them
+            d.t3 = image_of(lookup(zero, kUav, true));      // a = 0
+            d.u0 = image_of(lookup(out, kUav, true));
+            d.u1 = image_of(lookup(stats, kUav, true));
+            if (!d.t0.format || !d.t1.format || !d.t2.format || !d.t3.format || !d.u0.format || !d.u1.format) return false;
+            d.constants = w2::hudfix_constants(w2::kHudCompose, w, h, 0u, false);   // HudMode 0: a = t3.r
+            try {
+                g_stage->record(vk, d);
+            } catch (const std::exception& x) {
+                log("[nr] frame generation's HUD-less frame: %s", x.what());
                 return false;
             }
             return true;
@@ -566,6 +795,8 @@ bool wilsjo2_inspect(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D1
             d.t1 = image_of(lookup(after, kSrv, true));
             d.u0 = image_of(lookup(target, kUav, true));
             if (!d.t0.format || !d.t1.format || !d.u0.format) return false;
+            for (w2::Image* i : {&d.t0, &d.t1})   // (a dynamic resolution: the region of a larger copy - Stage::record says so)
+                if (i->width > w || i->height > h) { i->extent_w = i->width; i->extent_h = i->height; i->width = w; i->height = h; }
             d.constants.mode = w2::kInspect;
             d.constants.width = w;
             d.constants.height = h;

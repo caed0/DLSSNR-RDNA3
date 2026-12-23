@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Make the model files from NVIDIA's nvngx_dlssnr.dll, written into <output folder>:
-#   310.9.16: dlssnr.bin (the old model, the DLL's preset 1) and dlssnr-small.bin (the new model, the DLL's default)
-#   310.8.0:  dlssnr.bin only
+#   310.9.16: CC_SILVER_AARDWOLD.bin (the DLL's preset 1) and CC_SMALL_FP8.bin (the DLL's default)
+#   310.8.0:  CC_SILVER_AARDWOLD.bin only
 #
 #   bash extract_model.sh <nvngx_dlssnr.dll or a .zip containing it> <output folder>
 #
 # Only reads the weight data in the DLL; never loads or runs it. Every entry is checked against
-# model-files.sha256 / model-files-small.sha256, and a file is written only if it matches the tested
+# model-files-CC_SILVER_AARDWOLD.sha256 / model-files-CC_SMALL_FP8.sha256, and a file is written only if it matches the tested
 # model byte for byte.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -16,6 +16,8 @@ out=${2:?usage: extract_model.sh <nvngx_dlssnr.dll or .zip> <output folder>}
 [[ -d "$out" ]] || { echo "no such output folder: $out" >&2; exit 1; }
 out=$(cd -- "$out" && pwd)
 command -v python3 >/dev/null || { echo "python3 is required" >&2; exit 1; }
+# The package folder stays as shipped: no bytecode cache beside the scripts (one imports another).
+export PYTHONDONTWRITEBYTECODE=1
 
 sha_3108=e16bcf15e16e13f527491cdf7845b2fe6521a738d8f7c9c721866a8496e1fc8e
 sha_3109=2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f
@@ -47,10 +49,10 @@ fi
 got=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dll_sha256"])' "$work/probe.json")
 case "$got" in
     "$sha_3109")
-        one WEIGHTS_HT descriptor.json block70.layer0.layer model-files.txt model-files.sha256 "$out/dlssnr.bin"
-        one WEIGHTS_CC_SMALL_FP8 descriptor-small.json block30.layer0.layer model-files-small.txt model-files-small.sha256 "$out/dlssnr-small.bin";;
+        one WEIGHTS_HT descriptor-CC_SILVER_AARDWOLD.json block70.layer0.layer model-files-CC_SILVER_AARDWOLD.txt model-files-CC_SILVER_AARDWOLD.sha256 "$out/CC_SILVER_AARDWOLD.bin"
+        one WEIGHTS_CC_SMALL_FP8 descriptor-CC_SMALL_FP8.json block30.layer0.layer model-files-CC_SMALL_FP8.txt model-files-CC_SMALL_FP8.sha256 "$out/CC_SMALL_FP8.bin";;
     "$sha_3108")
-        one WEIGHTS_HT descriptor.json block70.layer0.layer model-files.txt model-files.sha256 "$out/dlssnr.bin";;
+        one WEIGHTS_HT descriptor-CC_SILVER_AARDWOLD.json block70.layer0.layer model-files-CC_SILVER_AARDWOLD.txt model-files-CC_SILVER_AARDWOLD.sha256 "$out/CC_SILVER_AARDWOLD.bin";;
     *)
         echo "This is not nvngx_dlssnr 310.9.16 or 310.8.0 (SHA256 $got). One of these two DLL versions is required." >&2
         exit 1;;

@@ -469,7 +469,7 @@ ResourceHandle d3d11_image(IUnknown* texture, IUnknown* device) {
         if (trace)
             log("[nr] d3d11_image: description 0x%08lx, %ux%u format %u usage 0x%x", long(described),
                 info.extent.width, info.extent.height, unsigned(info.format), unsigned(info.usage));
-        if (SUCCEEDED(described) && info.extent.width && info.format != VK_FORMAT_UNDEFINED) {
+        if (SUCCEEDED(described) && info.extent.width && info.extent.height && info.format != VK_FORMAT_UNDEFINED) {
             out.format = info.format;
             out.width = info.extent.width;
             out.height = info.extent.height;
@@ -509,7 +509,9 @@ ResourceHandle d3d11_image(IUnknown* texture, IUnknown* device) {
             out.width = desc.Width; out.height = desc.Height;
             out.format = vulkan_format(desc.Format);
             out.dxgi = desc.Format;
-            out.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            out.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        ((desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u) |
+                        ((desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
             if (trace)
                 log("[nr] d3d11_image: using the D3D11 description instead: %ux%u DXGI %u -> VkFormat %u",
                     out.width, out.height, unsigned(desc.Format), unsigned(out.format));

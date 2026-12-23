@@ -7,6 +7,7 @@ Writes (default build/windows/<arch>/network):
     g_<name>.spv + the four marker files   the network, what --spv-dir points at
     runtime/                                 the passes around it (windows/shaders/passes)
     g_<name>_grade.spv                      style_grade: the post block with the Natural/Cinematic grade
+    g_<name>_grade_accel.spv                the same grade in closed form ([Network] Style Grade Acceleration)
     temporal/                                the temporal variants (+ their _grade twins) and the motion estimator
 
 LLPC leaves the large per-fragment loops of fswin_t.comp rolled and spills the arrays they
@@ -22,16 +23,17 @@ lists the differences (exit 1 if any).
 """
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 R = Path(__file__).resolve().parents[2]
-RUNTIME = ['runtime_alpha', 'runtime_encode', 'runtime_transfer', 'runtime_upscale', 'runtime_prep', 'runtime_depth', 'cascade_lograt', 'cascade_blur', 'cascade_feed',
-           'runtime_downscale', 'runtime_taps']
-# runtime passes built from another pass's source with defines: name -> (source, defines)
-RUNTIME_VARIANTS = {'runtime_transfer_store': ('runtime_transfer', ['NR_STORE_NATIVE'])}
+# the runtime's own passes around the network (it runs the network only: the composition is RenoDX's stage's and the
+# wilsjo2 flow's): the alpha restore, the depth guide's copy and the blit for compute-only command buffers
+RUNTIME = ['runtime_alpha', 'runtime_depth', 'runtime_blit']
 MOTION = ['motion_luma', 'motion_estimate']
 
 
@@ -41,8 +43,31 @@ QUAD = True   # --no-quad: the pair loops as written (A/B)
 # loop variable.
 UNROLLED = {'fswin_t.comp', 'ffwd3_t.comp', 'attn.comp', 'vit_attn.comp'}
 
+# Every glslang run of this build is queued (glslang) and run at the end (run_queued), NR_SHADER_JOBS at a time - by
+# default the CPUs shared with the steps windows/build/parallel.sh runs beside this one (CPUs / its NR_JOBS); each run
+# writes a file of its own, so the outputs do not depend on the order. A failure stops the build with that compiler's
+# messages (the first failure in queue order).
+_queue = []
 
-def glslang(arch, src, defines, out, unroll=False, network=False):
+
+def _jobs():
+    if os.environ.get('NR_SHADER_JOBS'):
+        return max(1, int(os.environ['NR_SHADER_JOBS']))
+    return max(1, (os.cpu_count() or 1) // max(1, int(os.environ.get('NR_JOBS') or 1)))
+
+
+def run_queued():
+    work, _queue[:] = list(_queue), []
+    with ThreadPoolExecutor(_jobs()) as pool:
+        for f in [pool.submit(_compile, *a, **k) for a, k in work]:
+            f.result()
+
+
+def glslang(*a, **k):
+    _queue.append((a, k))
+
+
+def _compile(arch, src, defines, out, unroll=False, network=False):
     if unroll or (network and QUAD):
         pre = out.with_suffix('.pre.comp')
         r = subprocess.run([str(R / 'toolchain/glslang/bin/glslang'), '-E', '-I' + str(R / 'windows/shaders' / arch / 'include'),
@@ -87,6 +112,11 @@ def main():
     out.mkdir(parents=True)
 
     pipelines = table['pipelines']
+    # post_no_out1 in the manifest tells the host that the post kernels never write their second output (it makes
+    # that image 1x1): it has to say what they are built with.
+    consts = dict(r.split() for r in table['markers']['shader-constants.txt'][1:])
+    if consts.get('post_no_out1') == '1' and 'NR_POST_NO_OUT1=1' not in pipelines['fswinimagepost32']['defines']:
+        sys.exit('pipelines.json: post_no_out1 1, but fswinimagepost32 is built without NR_POST_NO_OUT1=1')
     for name, e in pipelines.items():
         glslang(a.arch, R / 'windows/shaders' / a.arch / e['source'], e['defines'] + a.define, out / f'g_{name}.spv',
                 unroll=e['source'] in UNROLLED, network=True)
@@ -99,27 +129,26 @@ def main():
         glslang(a.arch, R / 'windows/shaders' / a.arch / base['source'], base['defines'] + v['add'],
                 out / 'temporal' / f'{name}.spv', unroll=base['source'] in UNROLLED, network=True)
     grade = table['style_grade']
-    for name in grade['pipelines']:
-        e = pipelines[name]
-        glslang(a.arch, R / 'windows/shaders' / a.arch / e['source'], e['defines'] + a.define + grade['add'],
-                out / f'g_{name}_grade.spv', unroll=e['source'] in UNROLLED, network=True)
-    for name in grade['variants']:
-        base = pipelines[table['variants'][name]['base']]
-        glslang(a.arch, R / 'windows/shaders' / a.arch / base['source'],
-                base['defines'] + table['variants'][name]['add'] + grade['add'], out / 'temporal' / f'{name}_grade.spv',
-                unroll=base['source'] in UNROLLED, network=True)
+    # _grade: the table form; _grade_accel: the same grade in closed form ([Network] Style Grade Acceleration)
+    for suffix, add in (('_grade', grade['add']), ('_grade_accel', grade['accel_add'])):
+        for name in grade['pipelines']:
+            e = pipelines[name]
+            glslang(a.arch, R / 'windows/shaders' / a.arch / e['source'], e['defines'] + a.define + add,
+                    out / f'g_{name}{suffix}.spv', unroll=e['source'] in UNROLLED, network=True)
+        for name in grade['variants']:
+            base = pipelines[table['variants'][name]['base']]
+            glslang(a.arch, R / 'windows/shaders' / a.arch / base['source'],
+                    base['defines'] + table['variants'][name]['add'] + add, out / 'temporal' / f'{name}{suffix}.spv',
+                    unroll=base['source'] in UNROLLED, network=True)
     for k in MOTION:
         glslang(a.arch, R / 'windows/shaders/passes' / f'{k}.comp', [], out / 'temporal' / f'{k}.spv')
     shutil.copy2(out / 'shader-constants.txt', out / 'temporal' / 'shader-constants.txt')
     for k in RUNTIME:
         glslang(a.arch, R / 'windows/shaders/passes' / f'{k}.comp', [], out / 'runtime' / f'{k}.spv')
-    for k, (src, defines) in RUNTIME_VARIANTS.items():
-        glslang(a.arch, R / 'windows/shaders/passes' / f'{src}.comp', defines, out / 'runtime' / f'{k}.spv')
-    # runtime_upscale.spv carries AMD FidelityFX Super Resolution 1 (MIT): its notice goes with it
-    shutil.copy2(R / 'windows/shaders/passes/include/fsr1/LICENSE.txt', out / 'runtime' / 'FidelityFX-FSR1-LICENSE.txt')
+    run_queued()
     print(f'{out}: {len(pipelines) + len(grade["pipelines"])} network pipelines, '
           f'{len(table["variants"]) + len(grade["variants"]) + len(MOTION)} temporal, '
-          f'{len(RUNTIME) + len(RUNTIME_VARIANTS)} runtime')
+          f'{len(RUNTIME)} runtime')
 
     if a.check:
         bad = [p.name for p in sorted(out.iterdir()) if p.is_file()

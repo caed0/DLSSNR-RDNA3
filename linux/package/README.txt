@@ -7,8 +7,8 @@ runtime is neither needed nor called.
 
 Requirements
 ------------
-- RX 9000 series (RDNA4) graphics card; or RX 7000 series (RDNA3) with the package whose name ends in -rdna3
-  (about 2.6 times slower than RDNA4: see README-RDNA3.md in the source tree)
+- RDNA4 graphics card; or RDNA3 with the package whose name ends in -rdna3 (2.5 to 3 times slower than RDNA4:
+  see README-RDNA3.md in the source tree)
 - Mesa 26.2 or newer (RADV driver)
 - Proton: tested on GE-Proton 11-11
 - python3 (the installer and the model extraction use it)
@@ -25,12 +25,14 @@ the routes; you can also name one after the folder:
                            frame generation (the original OptiScaler, its files unchanged); this project's
                            NR runs as an OptiScaler plugin, on D3D12, D3D11 and Vulkan games. 64-bit package
                            only.
-    optiscaler-renodx      the earlier name, now the same as optiscaler (the RenoDX style is the default).
     reshade-feeder         for D3D10/11/12 games without a usable upscaler. ReShade + VORT (or the
                            optional LumeniteFX) provide the motion vectors.
     reshade-feeder-vulkan  Vulkan games, or D3D9 games (under Proton, DXVK turns D3D9 into Vulkan).
     reshade-feeder-dx9     as reshade-feeder-vulkan, plus the depth direction for old D3D9 games.
     remove                 uninstall.
+    logs                   when something goes wrong: packs the logs, the settings and a description of the
+                           system into ~/dlssnr-amd-logs-<date>-<time>.tar.gz to attach to a bug report.
+                           In game, NR Control's Diagnostics has "Save a diagnostic package" for the same.
 
 The earlier route names reshade, vulkan and dx9 are now reshade-feeder, reshade-feeder-vulkan and
 reshade-feeder-dx9.
@@ -44,27 +46,40 @@ Control itself).
 
 Use the i686 package for 32-bit games and the x86_64 package for 64-bit games.
 
-Networks: all four are installed, named as in NVIDIA's DLL (CC_SMALL_FP8_EXPERIMENTAL is this project's):
+Networks: all four are installed, named as in NVIDIA's DLL (CC_SMALL_FP8_OPTIMIZED and
+CC_SILVER_AARDWOLD_OPTIMIZED are this project's):
     CC_SMALL_FP8                   the default network of 310.9.16 (default)
-    CC_SMALL_FP8_EXPERIMENTAL      experimental: CC_SMALL_FP8 made faster
+    CC_SMALL_FP8_OPTIMIZED         CC_SMALL_FP8 made faster
     CC_SILVER_AARDWOLD             the network of 310.8.0 (also preset 1 of 310.9.16)
-    CC_SILVER_AARDWOLD_INT4_MIXED  CC_SILVER_AARDWOLD with part of the work in int4 and other lower
-                                   precisions; faster, the picture differs somewhat
+    CC_SILVER_AARDWOLD_OPTIMIZED   CC_SILVER_AARDWOLD made faster, its picture very close to it
 The installer asks once which one a game starts with (Enter = CC_SMALL_FP8; not asked when not run in
-a terminal), or give --model <name> (the earlier --new-model, --old-model and --int4 still work;
---no-int4 is no longer needed). This only sets [Network] Model in dlssnr-amd.ini; the network can be
+a terminal), or give --model <name>. This only sets [Network] Model in dlssnr-amd.ini; the network can be
 switched in game at any time: the drop-down in NR Control (End) or on the Add-ons page, or Ctrl+F11 to
 cycle. The new network is prepared in the background, and the current one keeps running until it is
 ready. A network that cannot run is greyed out in the drop-down with the reason.
-CC_SILVER_AARDWOLD_INT4_MIXED needs a Vulkan layer on the reshade-feeder routes: besides the main
-launch line the installer always prints a second one with that layer (VK_ADD_LAYER_PATH and
-VK_INSTANCE_LAYERS added); use that line to use it, and copy the whole line. When games start with it,
-the main line is that one. The optiscaler route needs no layer (the NR plugin adds the device
-extensions it needs). Its weights are made at install; if that fails the other networks are installed
-and it is greyed out in the menus. The first time it is used its network takes longer to build, and
-until then the picture goes without NR.
-CC_SMALL_FP8_EXPERIMENTAL's weights are made at install too (from CC_SMALL_FP8's model), so it also
-needs the 310.9.16 nvngx_dlssnr.dll; without it, it is greyed out in the menus.
+CC_SILVER_AARDWOLD_OPTIMIZED replaces CC_SILVER_AARDWOLD_INT4_MIXED of earlier versions. Optimized
+layers (in NR Control under the network, [CC_SILVER_AARDWOLD_OPTIMIZED] Layers) sets how many of its layers run in a faster form;
+it changes only how the network computes, not the resolution, and every level's picture stays very
+close to CC_SILVER_AARDWOLD's. Quality: none of them in int4, a little slower. Balanced: some of them
+in int4. Performance: also fixed attention on the first full-resolution layers. Ultra Performance
+(default): also more int4 layers, the fastest. Its weights are made at install (from
+CC_SILVER_AARDWOLD's model); if that fails the other networks are installed and it is greyed out in
+the menus.
+Balanced, Performance and Ultra Performance (the levels with int4 layers) need a Vulkan layer on the
+reshade-feeder routes: besides the main launch line the installer prints a second one with that layer
+(VK_ADD_LAYER_PATH and VK_INSTANCE_LAYERS added); use that line for them, and copy the whole line.
+When games start with CC_SILVER_AARDWOLD_OPTIMIZED, the main line is that one. Without the layer it
+runs at Quality. The optiscaler route needs no layer (the NR plugin adds the device extensions they
+need). The first time a level is used the network takes longer to build, and until then the picture
+goes without NR.
+CC_SMALL_FP8_OPTIMIZED replaces CC_SMALL_FP8_EXPERIMENTAL of earlier versions. Its Optimized layers
+(in NR Control under the network, [CC_SMALL_FP8_OPTIMIZED] Layers) has three levels: Quality (default; also for Balanced); Performance:
+fixed attention on the first full-resolution layer and, at 4K-class resolutions, fewer keys in some
+attention heads; Ultra Performance: also int4 layers in the middle of the network. Its weights are
+made at install too (from
+CC_SMALL_FP8's model), so it also needs the 310.9.16 nvngx_dlssnr.dll; without it, it is greyed out
+in the menus. Ultra Performance needs the same Vulkan layer line as CC_SILVER_AARDWOLD_OPTIMIZED's
+int4 levels.
 
 LumeniteFX (optional, reshade-feeder routes only): motion vectors from LumeniteFX Kernel (by Afzaal
 (Kaidō), https://github.com/umar-afzaal/LumeniteFX, AGNYA licence). It is not part of this project and
@@ -85,14 +100,14 @@ The model
 The weights are NVIDIA's and are not distributed with this project. They are extracted from your
 own copy of nvngx_dlssnr.dll, version 310.9.16 or 310.8.0:
 
-    dlssnr-amd/dlssnr-small.bin  CC_SMALL_FP8 (the default network of 310.9.16), also the source of
-                                 CC_SMALL_FP8_EXPERIMENTAL
-    dlssnr-amd/dlssnr.bin        CC_SILVER_AARDWOLD (the network of 310.8.0; 310.9.16 has it too), also
-                                 the source of CC_SILVER_AARDWOLD_INT4_MIXED
+    dlssnr-amd/CC_SMALL_FP8.bin        CC_SMALL_FP8 (the default network of 310.9.16), also the source
+                                       of CC_SMALL_FP8_OPTIMIZED
+    dlssnr-amd/CC_SILVER_AARDWOLD.bin  CC_SILVER_AARDWOLD (the network of 310.8.0; 310.9.16 has it too),
+                                       also the source of CC_SILVER_AARDWOLD_OPTIMIZED
 
 - use 310.9.16 when you can: it already contains the 310.8.0 network, so with it both models are
   extracted and installed; 310.8.0 gives CC_SILVER_AARDWOLD only (CC_SMALL_FP8 and
-  CC_SMALL_FP8_EXPERIMENTAL are then greyed out in the menus);
+  CC_SMALL_FP8_OPTIMIZED are then greyed out in the menus);
 - give --dll either the DLL itself or a zip that contains exactly one nvngx_dlssnr.dll
   (it may sit in a subfolder of the zip);
 - a DLL of any other version is refused before anything is installed;
@@ -100,7 +115,7 @@ own copy of nvngx_dlssnr.dll, version 310.9.16 or 310.8.0:
   hashes, and a model file is written only if all of them match. This takes about 40 seconds for
   310.9.16 and 20 seconds for 310.8.0.
 
-The result is dlssnr-amd/dlssnr-small.bin (113,917,248 bytes) and dlssnr-amd/dlssnr.bin
+The result is dlssnr-amd/CC_SMALL_FP8.bin (113,917,248 bytes) and dlssnr-amd/CC_SILVER_AARDWOLD.bin
 (147,756,560 bytes) in the game folder.
 
 This is needed only once: the extracted models are also kept in this package's dlssnr-amd/,
@@ -111,8 +126,8 @@ To make the model files without installing anything (into an existing folder):
 
     bash model-tools/extract_model.sh /path/to/nvngx_dlssnr_2026_10_16.zip <folder>
 
-It prints "599 entries, 140.9 MiB" for dlssnr.bin and "255 entries, 108.6 MiB" for
-dlssnr-small.bin when it succeeds. The files can then be copied to <game folder>/dlssnr-amd/ by hand.
+It prints "599 entries, 140.9 MiB" for CC_SILVER_AARDWOLD.bin and "255 entries, 108.6 MiB" for
+CC_SMALL_FP8.bin when it succeeds. The files can then be copied to <game folder>/dlssnr-amd/ by hand.
 
 After installation the game folder has
 --------------------------------------
@@ -124,39 +139,51 @@ After installation the game folder has
 plus the route's own files: on the OptiScaler route dxgi.dll (that is OptiScaler.dll), OptiScaler.ini
 and OptiScaler/ (the NR plugin is OptiScaler/plugins/dlssnr-amd.asi, OptiScaler's licences are in
 OptiScaler/Licenses/); on the ReShade routes ReShade's DLL, ini files and shaders.
+Files of the same name already in the game folder are first moved to dlssnr-amd-backup/ and put
+back on uninstall. Other OptiScaler plugins in OptiScaler/plugins/ (OpenRR's, for example) stay
+where they are.
 Screenshots of the RenoDX style go to NR Screenshots/ (made at the first screenshot, not removed by
 uninstall).
 
 Installing again (another route, another package) first uninstalls by
 the installation record, and dlssnr-amd.ini is replaced by a fresh default file: earlier settings are
-not kept, back the file up if you need them.
+not kept, back the file up if you need them. To go back to an earlier package, uninstall with this one
+first (remove), then install the earlier one.
 
 Use
 ---
 optiscaler: turn on DLSS, FSR or XeSS in the game; Insert opens the OptiScaler menu (upscaling and
             frame generation only).
-            End opens NR Control, this project's NR menu, which holds every NR setting:
-            - At the top, what NR is doing: one line a layer (processing, where it runs, network, size,
-              passes, cost - split into the network itself and the processing around it; the column
-              headers explain on hover), then the sums; video memory (this project's by network and
-              use, and what the whole process uses); Video memory, in detail opens the breakdown.
-            - NR chain: NR is one or more layers, each with its own processing (the RenoDX or the
-              wilsjo2 style, see below), network ([Network] Model or one of its own) and place (after
-              the upscaler, before it, Present); the layers' settings are independent. Layers at one
-              place run in layer order; the places run before the upscaler, after it, then at Present.
-              Every layer runs the network once more.
-            - Each layer's page: all its settings, and Engine data (what the layer gets, see below).
-            - Global: first Preprocess (open by default, see Preprocess below; coloured text hints at it
-              when layers run before or after the upscaler or the game hands over no exposure), then the
-              NR switch (F6), screenshots (F5), menu size and colours; Copy a report under Diagnostics
-              copies the layers' state, video memory, dlssnr-amd.ini and the log's last lines to the
-              clipboard and saves them as dlssnr-amd\nr-report.txt (nothing is sent anywhere).
+            End opens NR Control, this project's NR menu, which holds every NR setting (another key: the
+            Hotkeys page, [NRControl] MenuKey in dlssnr-amd.ini):
+            - The sidebar's pages: NR settings - the processing (the RenoDX or the wilsjo2 style, see below),
+              the network ([Network] Model or one of its own), the place (Present, after the upscaler,
+              before it), all its settings and Engine data (what NR gets, see below); Network - the
+              networks and their options (see below), and at its foot the Layers switch ([NRControl]
+              Layers, off by default); Preprocess (see below); HUD FIX; Hotkeys (every key NR reads: click
+              a key, then press the new one); Screenshot (F5); Compare; Diagnostics; NR Control (menu size,
+              text size, colours, language); Status.
+            - The header: API, graphics card, driver and the Neural Rendering switch (F6: NR off or on for
+              this run, not saved). The footer: NR's cost and the upscaling.
+            - Status: what NR is doing - one line a layer (processing, where it runs, network, size,
+              passes, cost split into the network itself and the processing around it; the column headers
+              explain on hover), then the sums; video memory (this project's by network and use, and what
+              the whole process uses), with Video memory, in detail for the breakdown.
+            - Layers (only for special cases; for ordinary stacking use Passes): with the switch on, NR
+              can be several layers on the NR chain page, each with its own processing, network, place and
+              settings and its own page. Layers at one place run in layer order; the places run before
+              the upscaler, after it, then at Present. Every layer runs the network once more.
+            - Diagnostics: Copy a report copies the layers' state, video memory, dlssnr-amd.ini and the
+              log's last lines to the clipboard and saves them as dlssnr-amd\nr-report.txt (nothing is
+              sent anywhere); the residency and an event timeline.
             - Compare ([Inspect] in dlssnr-amd.ini): NR off against NR on, on the screen - side by side
               or with a split line (sides can be swapped, NR off / NR on tags), on the final picture or
               one layer; with Apply NR off the layers run as usual but their result is not shown. For a
               chosen layer also: the network's input, its output, its change x20 (Debug view), the skin
               weight (wilsjo2 layers), a held frame (the layer keeps processing one frame, for tuning),
               the spatial compression's work area and centre band (wilsjo2 layers).
+            - Language: the menus' texts come from a language file in dlssnr-amd\lang (see the
+              README.txt there); English.txt is made from the program.
             Changes are written to dlssnr-amd.ini at once and apply in the game within about a second
             (except those marked as applied after a game restart). While the menu is open it takes the
             keyboard and mouse; End or Esc closes it. Not yet tested on Wayland
@@ -171,24 +198,20 @@ optiscaler: turn on DLSS, FSR or XeSS in the game; Insert opens the OptiScaler m
             Present, never moved before or after the upscaler; when Present cannot serve it (for example
             a screen colour format it does not support), the layer does not run and its line in the menu
             says why.
-reshade-feeder routes: Home opens ReShade; the NR settings are on the Add-ons page, laid out as in NR
+reshade-feeder routes: Home opens ReShade; the NR settings are on the Add-ons page, laid out as NR
             Control:
-            - At the top, what NR is doing: one line a layer (processing, network, size, passes, cost -
-              split into the network itself and the processing around it; the column headers explain on
-              hover), then the sums; whether DLSS5_Feed and its motion vectors and depth were found;
-              video memory, with Video memory, in detail for the breakdown.
-            - NR chain: NR is one or more layers, each with its own processing (the wilsjo2 style = these
-              routes' original processing, or the RenoDX style, see below), network ([Network] Model or
-              one of its own) and settings, run on the picture in layer order (on these routes every
-              layer runs at Present); the format is that of the optiscaler route's NR chain. Every layer
-              runs the network once more; layers with different settings each take their own network
-              memory.
-            - Each layer's page: all its settings, and Engine data (what the layer gets, see below).
-            - Global: Preprocess (first, open by default), the NR switch (F6), screenshots (F5, taken by
-              the RenoDX style's layers), Diagnostics (Copy a report, as in NR Control), the network and
-              other settings, Motion vectors (VORT or LumeniteFX Kernel), Log.
-            - Compare: as NR Control's Compare (side by side can be zoomed; Debug view works on layers
-              of both styles, Skin mask on wilsjo2 layers).
+            - The same pages as NR Control (NR settings, Network with the Layers switch, Preprocess, HUD FIX,
+              Hotkeys, Screenshot, Compare, Diagnostics, Status), plus Motion vectors (VORT or LumeniteFX
+              Kernel) and Language (with Text size); the menu's size and font are ReShade's own settings.
+            - NR settings: the processing (the wilsjo2 style = these routes' original processing, or the
+              RenoDX style, see below), the network and all its settings; on these routes NR always runs
+              at Present.
+            - Status: one line a layer, then the sums; whether DLSS5_Feed and its motion vectors and depth
+              were found; video memory, with Video memory, in detail for the breakdown.
+            - Layers (switch on): several layers, run on the picture in layer order; every layer runs the
+              network once more, and layers with different settings each take their own network memory.
+            - Compare and Diagnostics: as in NR Control (screenshots, F5, are taken by the RenoDX style's
+              layers).
             Changes are written to dlssnr-amd.ini in the game folder at once and apply (except those
             marked as applied after a game restart). A dlssnr-amd.ini without [LayerN] sections (as the
             installer writes it) has one layer: the RenoDX style with [RenoDX] Enabled = 1 (the [RenoDX]
@@ -200,14 +223,15 @@ reshade-feeder routes: Home opens ReShade; the NR settings are on the Add-ons pa
             more also rebuilds in the background; until it is done NR keeps running with the previous
             number of passes.
             New noise every frame: the network's noise seed changes every frame, as in NVIDIA's original.
-            Every layer on both routes has it. RenoDX layers (NRNoiseEveryFrame): on by default; off
-            uses the same seed every frame. wilsjo2 layers (NoiseEveryFrame): only on frames without
-            motion vectors (for example on the ReShade route while DLSS5_MV is not bound); on frames with
-            motion vectors the seed always changes every frame; on by default on the OptiScaler route,
-            off on the ReShade routes (as these routes always had it).
+            Every layer on both routes has it (RenoDX layers NRNoiseEveryFrame, wilsjo2 layers
+            NoiseEveryFrame): on by default; off uses the same seed every frame.
             Without motion vectors there is no previous result to average the noise, so with it on a
             still picture shimmers slightly. With Apply model off the network runs as usual (same cost)
             but its result is not shown, to compare.
+            Pre history and Post history (diagnostic; RenoDX layers NRPreHistory / NRPostHistory,
+            wilsjo2 layers PreHistory / PostHistory): the network's own use of its previous frame - Pre,
+            its input also reads the previous answer; Post (0..1, 0 = off), the previous answer is
+            blended into the new one. Both default to NVIDIA's behaviour (on / 1).
             Below 100% Model resolution, Enlargement (Transfer) chooses how the model's result is
             enlarged back to full resolution: Matched residual (default) and Edge-aware lighting +
             colour enlarge the model's change and apply it to the full-resolution picture; Classic
@@ -224,7 +248,7 @@ reshade-feeder routes: Home opens ReShade; the NR settings are on the Add-ons pa
             HDR: scRGB (linear) and HDR10 (PQ) are supported; HLG pictures are not handled on these
             routes, set the game to SDR, scRGB or HDR10.
 
-Networks and other settings ([Network] in dlssnr-amd.ini; in NR Control and on the Add-ons page under
+Networks and other settings ([Network], [CC_SILVER_AARDWOLD_OPTIMIZED] and [CC_SMALL_FP8_OPTIMIZED] in dlssnr-amd.ini; in NR Control and on the Add-ons page under
 Network model and options):
   - Residency: what is kept of a network that is no longer running. The networks share one activation
     memory, so what is kept is mainly the weights.
@@ -250,24 +274,69 @@ Network model and options):
   - Style Grade (default 1): the grade of the Natural and Cinematic styles. 1 = as NVIDIA's DLL, the
     picture is graded for the style after the network; 0 = the picture of 0.0.6 and earlier (without
     that step), for those who prefer it. Standard is not affected; applied at once.
+  - Style Grade Acceleration (default 1): 1 = the Natural / Cinematic grade with an equivalent formula
+    that takes less GPU time; 0 = computed
+    step by step. Only with Style Grade 1; applied at once.
   - Motion Without Depth (default 1): 1 = the network fetches the previous frame with the pixel's own
     motion vector, depth not used, as NVIDIA's DLL does; 0 = with depth, the motion vector of whichever
     of the pixel and its four diagonal neighbours is nearest the camera. Only the edges of moving
     objects change; applied after a game restart.
+  - [CC_SILVER_AARDWOLD_OPTIMIZED] Layers (default 3): its level, 0 = Quality, 1 = Balanced,
+    2 = Performance, 3 = Ultra Performance (see the networks above).
+  - [CC_SMALL_FP8_OPTIMIZED] Layers (default 0): its level, 0 and 1 = Quality, 2 = Performance,
+    3 = Ultra Performance (see the networks above).
+  - History Precision (default 16): the images NR keeps its previous result in. 16 = 16-bit, as
+    NVIDIA's DLL keeps it, half the memory; 32 = 32-bit, as up to 0.0.8.1. With several passes the two
+    can differ in fine detail. Applied at once (the previous result starts afresh).
   - Hotkey, Sound: the hotkey that cycles the networks (default Ctrl+F11) and its sound.
+  - Memory Guard (default 0): 1 = a network is built only while the video memory it needs is free
+    (measured on your GPU when the network is first built).
+    0 = no such check: NR builds in whatever video memory is left (a game left short of video memory
+    may stutter or fail to load its own data). Applied at once.
   - [Log]: whether dlssnr-amd.log is written and whether it is cleared at every start; applied after a
     game restart.
 Dynamic resolution: with NR before the upscaler and a render size that keeps changing, every new
 size is prepared in the frame it appears in (except the first range of sizes seen), so NR is no
 longer skipped for stretches of frames; its video memory is bounded.
-Engine data (each layer's page in NR Control and the Add-ons page): what the network actually gets,
-for troubleshooting - the colour format and HDR, the encoding the network sees, the exposure (who
+Engine data (on the NR settings page in NR Control and on the Add-ons page; with layers on, each layer's
+page): what the network actually gets, for troubleshooting -
+the colour format and HDR, the encoding the network sees, the exposure (who
 computes it, the white point or divisor), the motion vectors (size, sampling, scale), size changes,
 resets. What the game does not hand over but something else covers says who covers it; with no
 exposure from anywhere, a hint says to try Preprocess with Exposure = auto if the picture looks wrong.
 Depth is shown only with Motion Without Depth = 0 (NVIDIA's DLL does not use depth). The name at the
 start of each line has a colour: green = from the game, yellow = not from the game but filled in (what
 fills it in is on the line), orange = not from the game and nothing fills it in.
+
+Frame reuse (optional, off by default; optiscaler and reshade-feeder routes, its own group in the NR settings, NRFrameReuse
+for RenoDX layers, FrameReuse for wilsjo2 layers, switchable in game): NR's network runs on part of the
+frames and the frames in between are rebuilt along the game's motion vectors. Mode (NRFrameReuseMode /
+FrameReuseMode): Bidirectional (the default) runs the network on every other frame, split over the two
+frames, and rebuilds the frame in between from the NR frames before and after it; every frame is shown
+two frames later. Bidirectional, unsplit runs the network whole on one frame; every frame is shown one
+frame later. Unidirectional adds no picture delay: each frame in between is rebuilt from the earlier NR
+frames only, less accurately in fast motion, newly revealed areas and translucent HUDs; Reused frames
+(NRFrameReuseFrames / FrameReuseFrames, 1-7) sets how many frames follow each NR frame. Unidirectional, split spreads
+the network's work over those frames; Unidirectional, unsplit runs it whole on one frame and shows the
+result at once. Even frame pacing (NRFrameReusePacing / FrameReusePacing, on by default, shown for both
+unsplit modes) holds the lighter frames so every frame reaches the screen at the same interval (best with
+Anti-Latency on). With several passes, Unidirectional, split reuses pass
+1 only and runs the passes after it on every frame, with one more network working memory (about 0.2 GB
+at 1080p, 0.7 GB at 4K); the other modes reuse the whole stack. Bidirectional runs at the Present only,
+Unidirectional also before or after the upscaler. Frame reuse needs the game's motion vectors; it does
+not run on a layer with Passes (fast) Interleaved, and Bidirectional does not run beside an Interleaved
+layer. On the reshade-feeder routes it runs at the Present on DLSS5_Feed's motion vectors.
+
+Anti-Latency (optional, off by default; optiscaler and reshade-feeder routes, its own page in NR Control,
+[AntiLatency] Enabled, switchable in game): each frame starts just in time for the GPU, so finished frames no
+longer wait in a queue - lower latency whenever the GPU is the limit, with any NR setting and with NR off,
+about 1-2 % fewer frames per second; no effect when the CPU or a frame cap is the limit. Not recommended
+together with the game's or OptiScaler's own latency reduction (Reflex, XeLL, Anti-Lag 2, LatencyFleX).
+
+Interleaved (Passes (fast)): Depth disocclusion check (NRFastInterleavedDepthDisocclusion /
+FastInterleavedDepthDisocclusion, on by default) finds surfaces that have just come into view from the
+game's depth; if a grid of light squares appears (strong upscaling, for example Ray Reconstruction),
+turn it off and they are found from the motion vectors and colours only.
 
 Preprocess (optional, off by default): [Preprocess] in dlssnr-amd.ini in the game folder (written
 at install; the ReShade routes also show it on the Add-ons page). It changes the picture the
@@ -281,8 +350,8 @@ RenoDX style: the processing around NR (how the picture is handed to NR and how 
 back into the picture) follows RenoDX's DLSS5 add-on v8.5.0-rc10, with RenoDX's own shaders (MIT,
 licence in dlssnr-amd/shaders/renodx/RenoDX-LICENSE.txt). The NR network itself is the same.
   - optiscaler route: the default processing (the installer can choose the wilsjo2 style instead,
-    --wilsjo2); every layer of the NR chain can choose it. Its settings are on the layer's page in NR
-    Control. A dlssnr-amd.ini without [LayerN] sections (as the installer writes it) has one layer,
+    --wilsjo2); the NR settings page chooses it (with layers on, each layer). Its settings are on that
+    page in NR Control. A dlssnr-amd.ini without [LayerN] sections (as the installer writes it) has one layer,
     with the [RenoDX] settings (Enabled = 1: the RenoDX style; 0: the wilsjo2 style); the first change
     of the chain in NR Control turns it into a [Layer1] section.
   - reshade-feeder routes: the default processing too (the installer can choose the wilsjo2 style,
@@ -327,7 +396,7 @@ manual, automatic metering), the HDR curve (ReversibleMode), detail and colour s
 guard, skin and environment protection, passes and each pass's own settings, the model resolution
 (WorkingScale, 0.25..2, above 1 is supersampling, ScalingDownscaler chooses the filter) and the
 enlargement (Transfer), spatial compression (Spatial*).
-  - optiscaler route: on the layer's page in NR Control (without [LayerN] sections, the [wilsjo2]
+  - optiscaler route: on the NR settings page in NR Control (without [LayerN] sections, the [wilsjo2]
     section of dlssnr-amd.ini). On this project's test pictures its output was compared with
     OptiScaler-NR v0.8.91's, case by case; the differences are within the last rounding step.
   - reshade-feeder routes: these routes' original settings ([DlssNr], or wilsjo2 layers of the NR
@@ -360,5 +429,5 @@ Uninstall
     bash install.sh "/path/to/<game folder>" remove
 
 Only the files in the installation record are deleted (dlssnr-amd.ini and the logs included). A file
-of the game folder that the installation overwrote (for example another mod's dxgi.dll) is not
-brought back.
+of the game folder that the installation replaced (for example another mod's dxgi.dll) is put back
+from dlssnr-amd-backup/.

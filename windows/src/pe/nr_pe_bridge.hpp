@@ -13,6 +13,7 @@
 // features the network is measured with (nrvk::Context::create) plus the external-memory pair and
 // timeline semaphores.
 #include "nr_pe_interop.hpp"
+#include "nr_gpu_arch_ids.hpp"
 
 #include <windows.h>
 #include <d3d10.h>
@@ -42,6 +43,7 @@ struct Image {
     VkImageUsageFlags usage{};
     uint32_t width{}, height{};
     bool storage{};   // created with unordered access / STORAGE (the format allows it)
+    bool keyed{};   // created with SHARED_KEYEDMUTEX (requires DXGI 1.1+)
     const void* device{};   // the D3D device that created the D3D side (its resources are not another's)
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
     bool matches(uint32_t w, uint32_t h, DXGI_FORMAT f, const void* d) const {
@@ -54,6 +56,9 @@ struct Image {
 // otherwise. DXGI_FORMAT_UNKNOWN for what the bridge does not carry.
 DXGI_FORMAT shared_format(DXGI_FORMAT format);
 
+// Wait budget for a keyed-mutex handover on either API (matches the 2 s D3D11 fence waits and Windows TDR).
+inline constexpr uint32_t kKeyedTimeoutMs = 2000;
+
 // A recording of the network for one frame. Made with Device::begin, finished with Device::end, then
 // either submitted (run_between / submit) or discarded.
 struct Job;
@@ -64,19 +69,28 @@ class Device {
     // Null with `why` set when the GPU or driver cannot carry the bridge; that answer is kept and
     // repeated for that adapter.
     static Device* get(const LUID& luid, std::string* why);
+    // The process is ending (DllMain's DLL_PROCESS_DETACH with `reserved`): the devices are left as they are, not
+    // destroyed by the static destructors - an implicit layer in front of them (Steam's overlay) has finished by then,
+    // and destroying through it crashed every game exit (SteamOverlayVulkanLayer64.dll, PBZ). The process's end frees
+    // them.
+    static void abandon_at_exit();
     const LUID& luid() const { return luid_; }
+    // The GPU's architecture (nr_gpu_arch.hpp), whose network the bridge's device was made for (RDNA4 or RDNA3).
+    nr::arch::GpuArch arch() const { return arch_; }
 
     DeviceHandles handles() const { return handles_; }
     VkQueue queue() const { return queue_; }
     uint32_t family() const { return family_; }
+    bool pipeline_robustness_enabled() const { return pipeline_robustness_; }
     // Taken around every submit on our queue (the network's weight upload included).
     void lock() { queue_mutex_.lock(); }
     void unlock() { queue_mutex_.unlock(); }
 
     bool create_d3d12(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                      std::string* why);
+                      std::string* why, bool require_storage = false);
     bool create_d3d11(ID3D11Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format, Image* out,
-                      std::string* why);
+                      std::string* why, bool require_storage = false);
+    bool d3d11_keyed_handover(ID3D11Device* device = nullptr) const;
     // D3D10 has no fences: its shared textures carry a keyed mutex (legacy shared handle), and the
     // hand-over is the mutex - the D3D10 side releases key 1, our submit acquires 1 and releases 2,
     // the D3D10 side acquires 2. Needs VK_KHR_win32_keyed_mutex.
@@ -85,7 +99,7 @@ class Device {
                       std::string* why);
     // Submits `job` acquiring every image in `images` at `acquire_key` and releasing it at `release_key`.
     bool submit_keyed(Job* job, uint64_t generation, const std::vector<const Image*>& images, uint64_t acquire_key,
-                      uint64_t release_key);
+                      uint64_t release_key, VkResult* submitted = nullptr);
     // Frees both sides. The caller has made sure neither API is still using it.
     void destroy(Image& image);
     // Frees the Vulkan side now (no job of ours can use it) and releases the D3D side once the hand-over
@@ -102,6 +116,13 @@ class Device {
     // later run_between/discard that holds an old pointer that the job has been handed out again since.
     Job* begin(std::string* why, const void* owner);
     VkCommandBuffer command_buffer(Job* job) const;
+    // A further command buffer of the job (between begin and end), begun, for an unsplit frame reuse network run's next
+    // part (nr::frame_reuse::Stage::Config::next_piece): submitted after the ones before it, each in a vkQueueSubmit of
+    // its own - its own GPU job - the last with the job's signal and fence; `end` records the images' release in it. Null
+    // when it could not be made or begun (said once): the run's parts so far take the rest of it.
+    VkCommandBuffer piece(Job* job);
+    // What the recording turned out to use (begin may not know yet): busy(owner) answers for it from now on.
+    void set_owner(Job* job, const void* owner);
     uint64_t generation(const Job* job) const;
     // Called (once, on whatever thread) when a recorded job is never run as recorded: discarded,
     // refused, submitted out of recording order. The owner's history then cannot be trusted.
@@ -160,10 +181,19 @@ class Device {
     void drop_locked(Job* job, std::vector<std::function<void()>>& calls);
     bool done(Job* job);   // jobs_mutex_ held: submitted and its fence signalled
     LUID luid_{};
-    struct Buried { IUnknown* d3d; uint64_t mark; };
+    nr::arch::GpuArch arch_{nr::arch::GpuArch::unknown};
+    bool unidentified_ = false;   // refused only because AMD's driver could not be asked yet (Device::get asks again)
+    struct Buried { IUnknown* d3d; uint64_t mark; IUnknown* queue; };   // `mark` on `queue`'s shared fence
     std::vector<Buried> buried_;   // under sync_mutex_
-    void sweep_buried_locked(uint64_t completed);
-    IUnknown* hand_over_queue_{};   // the one D3D12 queue (or D3D11 context) the hand-overs run on
+    void sweep_buried_locked();
+    IUnknown* hand_over_queue_{};   // the one D3D12 queue (or D3D11 context) the hand-overs run on now
+    // Every hand-over queue so far, one an epoch (the top 16 bits of hand_over_mark), and the queue frames have been
+    // arriving on instead (run_between moves the hand-over there after enough of them in a row).
+    std::vector<IUnknown*> epochs_;
+    IUnknown* moving_to_{};
+    uint32_t moving_count_{};
+    void bind_hand_over_locked(IUnknown* queue);
+    uint64_t completed_locked(IUnknown* queue, bool* known);   // its shared fence's completed value (UINT64_MAX: gone)
     bool lost_{};
     bool import_image(HANDLE handle, VkExternalMemoryHandleTypeFlagBits type, uint32_t width, uint32_t height,
                       VkFormat format, bool storage, Image* out, std::string* why);
@@ -171,6 +201,10 @@ class Device {
                      bool* dedicated);
     bool submit(Job* job, uint64_t generation, VkSemaphore wait, uint64_t wait_value, VkSemaphore signal,
                 uint64_t signal_value);
+    // (queue_mutex_ held) A job's parts (piece) after its first command buffer went: each in a vkQueueSubmit of its own,
+    // the last with `last` (its pNext and signals, no command buffer of its own) and the job's fence. A part that cannot
+    // be submitted (tried twice) leaves the later ones unrun: `last` then goes alone, `abandoned` set (said once).
+    VkResult submit_parts_locked(Job* job, const VkSubmitInfo& last, bool* abandoned);
     VkSemaphore import_fence(HANDLE handle, std::string* why);
     bool initial_layout(VkImage image, std::string* why);
 
@@ -185,12 +219,16 @@ class Device {
     PFN_vkGetMemoryWin32HandlePropertiesKHR get_handle_properties_{};
     PFN_vkImportSemaphoreWin32HandleKHR import_semaphore_{};
     bool keyed_mutex_{};
+    bool pipeline_robustness_{};
 
     std::mutex jobs_mutex_;
     // The command pool is externally synchronised: held from begin() to end()/abort(), across the
     // caller's recording, and by anything else that allocates from the pool.
     std::mutex record_mutex_;
     VkCommandPool pool_{};
+    // initial_layout's own pool: a recording creates the twins it looks up while it holds record_mutex_.
+    std::mutex layout_mutex_;
+    VkCommandPool layout_pool_{};
     std::vector<std::unique_ptr<Job>> jobs_;
 
     // One shared fence per D3D queue (or D3D11 context), imported once. Values only grow: every signal

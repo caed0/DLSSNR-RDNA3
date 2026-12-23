@@ -8,6 +8,12 @@
 #include <string>
 #include <vector>
 
+// A text the menus show as it comes and translate there (nr_lang.hpp tr_text): make_lang.py takes the literal into
+// the language file.
+#ifndef NR_N
+#define NR_N(text) text
+#endif
+
 namespace nr::control { struct Shared; }
 
 namespace nr::pe::control {
@@ -29,7 +35,14 @@ struct Status {
     int layer = 0;                         // the .asi's NR-chain layer this run was (its row), 0 none
     float fast_passes = 0.f;
     bool motion = false, fast_fallback = false;
+    uint8_t il_missing = 0;                // Passes (fast) Interleaved chosen and not run: why (nr::control::il_missing_note)
+    bool spatial_missing = false;          // a wilsjo2 layer's peripheral compression could not run (kSpatialMissingNote)
+    bool fast_fallback_spatial = false;    // Feedback / Hybrid not run because of peripheral compression
+    uint32_t reuse = 0;                    // frame reuse: as nr::control::LayerStatus::reuse
+    float reuse_share = -1.f;
+    std::string reuse_note;
     bool waiting = false;                  // the run passed its frame through, not building (`waiting_why`)
+    bool ran = false;                      // this run's network ran (a switch builds behind the network before)
     std::string waiting_why;
     bool vram_known = false;               // the process's device-local heap: use, budget, size (Session::video_memory)
     uint64_t vram_usage = 0, vram_budget = 0, vram_heap = 0;
@@ -48,6 +61,8 @@ void chain_layers(const std::vector<int>& numbers);
 void layer_ran(int number, uint32_t processing, uint32_t placement, uint32_t state, const char* note);
 // A layer's setup changed (processing, placement, network): its row's readings (sizes, passes, network, costs, engine
 // data) go until it runs as it is now.
+void layer_reuse_group(int number,bool ready,float share,const char* reason);
+void layer_reuse_failed(int number, const char* reason);
 void layer_changed(int number);
 void present_layers(); // clear running rows with no recording since the preceding presentation
 // The .asi's build and its frame-generation line, for NR Control (and its report).
@@ -55,5 +70,8 @@ void asi_facts(const char* build, const char* frame_gen);
 // HUD FIX's line for NR Control: what it does now (null: unchanged) and why Mode 2 / 3 / 4 cannot run (null: unchanged,
 // "" it can).
 void hud_facts(const char* now, const char* why_game, const char* why_captured, const char* why_estimated);
+// Anti-Latency and even frame pacing for NR Control (nr::control::Shared al_state ... pace_presents)
+void latency_facts(uint32_t al_state, float period_ms, float latency_ms, uint32_t pace_state, float hold_ms, float hold_frames,
+                   uint32_t presents_per_frame);
 
 }  // namespace nr::pe::control

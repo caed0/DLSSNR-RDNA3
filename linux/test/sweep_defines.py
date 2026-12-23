@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Rebuild some pipelines of the RDNA3 network with other defines and time them, without the full check.
 
-    python3 linux/test/sweep_defines.py --model dlssnr.bin fswinpds64,fswinpup64 NR_EXPAND_KLOOP=[[dont_unroll]]
-    python3 linux/test/sweep_defines.py --model dlssnr.bin fswin32nh NR_FWAVES=4 --resolution 1080p
+    python3 linux/test/sweep_defines.py --model CC_SILVER_AARDWOLD.bin fswinpds64,fswinpup64 NR_EXPAND_KLOOP=[[dont_unroll]]
+    python3 linux/test/sweep_defines.py --model CC_SILVER_AARDWOLD.bin fswin32nh NR_FWAVES=4 --resolution 1080p
 
 The named pipelines of pipelines.json are compiled with the extra defines (an extra define replaces the
-table's define of the same name), copied over a copy of the built network, and nr_graph --per-layer prints
-the time of those kernels at one resolution next to the unchanged build, run back to back. The picture is
+table's define of the same name), copied over a copy of the network check_rdna3.py built, and nr_graph --per-layer prints
+the time of those kernels at one resolution next to the unchanged build, run back to back. CC_SILVER_AARDWOLD only. The picture is
 not checked: a change that is worth keeping goes through check_rdna3.py. check_rdna3.py must have been run
 once (it builds nr_graph, the plan and the input). Run it with the GPU otherwise idle.
 """
@@ -20,9 +20,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build" / "test"
-NETWORK = ROOT / "build" / "linux" / "rdna3" / "network"
+NETWORK = BUILD / "inst" / "dlssnr-amd" / "shaders"
 SWEEP = BUILD / "sweep" / "network"
-PLANS = {"1080p": "plan_1080p.txt", "1440p": "plan_1440p.txt", "4k": "plan_4k.txt"}
+PLANS = {"1080p": "plan_silver_1080p.txt", "1440p": "plan_silver_1440p.txt", "4k": "plan_silver_4k.txt"}
 EXTENT = {"1080p": (1920, 1080), "1440p": (2560, 1440), "4k": (3840, 2160)}
 
 
@@ -33,7 +33,7 @@ def per_layer(model, resolution, spv_dir):
         plan.write_text(subprocess.run([str(BUILD / "mkplan"), str(w), str(h)], capture_output=True, text=True, check=True).stdout)
     blob = BUILD / f"in_{resolution}.f32"
     if not blob.exists():
-        sys.exit(f"{blob} is missing: run check_rdna3.py --profile {resolution} once first")
+        sys.exit(f"{blob} is missing: run check_rdna3.py --network CC_SILVER_AARDWOLD --profile {resolution} once first")
     r = subprocess.run([str(BUILD / "nr_graph"), "--plan", str(plan), "--model-pack", str(model), "--spv-dir", str(spv_dir),
                         "--host-boundary", "--reuse", "--source-width", str(w), "--source-height", str(h),
                         "--in-image", str(blob), "--warmup", "3", "--repeats", "10", "--per-layer"],

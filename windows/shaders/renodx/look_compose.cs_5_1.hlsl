@@ -30,13 +30,14 @@ float4 BandValues(int2 pixel, out Edit x, out float peak, out float trough,
   return float4(aB, aD, x.c.r, x.c.b);
 }
 
-float4 LoadHistory(uint2 pixel, out float history_i, out float history_m) {
+// DLSSNR-AMD: `width` the history's own row (a dynamic resolution: the NR size it was written at)
+float4 LoadHistory(uint2 pixel, uint width, out float history_i, out float history_m) {
 #if defined(RENODX_VULKAN) && defined(DLSSNR_HISTORY_SPLIT)
   const uint3 words = uint3(HistoryIn[pixel], HistoryInZ[pixel]);
 #elif defined(RENODX_VULKAN)
   const uint3 words = HistoryIn[pixel].xyz;
 #else
-  const uint3 words = HistoryIn.Load3(HistoryAddress(pixel));
+  const uint3 words = HistoryIn.Load3((pixel.y * width + pixel.x) * 12u);
 #endif
   history_i = f16tof32(words.z);
   history_m = f16tof32(words.z >> 16);
@@ -46,7 +47,9 @@ float4 LoadHistory(uint2 pixel, out float history_i, out float history_m) {
 
 // The 3x3 clip's neighbour values, computed once per pixel for the group's 16x16 tile and its 1-pixel border
 // (DLSSNR-AMD addition: the same BandValues of the same clamped pixels the loop below read, which it used to
-// recompute for each of the 9 windows a pixel is in).
+// recompute for each of the 9 windows a pixel is in). DLSSNR-AMD: a thread's own entry is its own
+// pixel's values (computed once, for the tile and for the pixel: the same BandValues of the same clamped pixel), the
+// 68 border entries by the first 68 threads.
 groupshared float4 g_value[18][18];
 groupshared float g_m[18][18];
 groupshared float g_i[18][18];
@@ -55,10 +58,19 @@ groupshared float g_i[18][18];
 void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
   const int2 pixel = int2(dispatch_id.xy);
   const bool clip = (Flags & kFlagTemporal) != 0u && (Flags & kFlagHistoryValid) != 0u;
+  Edit x;
+  float peak;
+  float trough;
+  float aM;
+  float4 current = BandValues(clamp(pixel, 0, int2(NrSize) - 1), x, peak, trough, aM);
   if (clip) {   // uniform: every thread of the group gets here
-    const int2 origin = int2(group.xy) * 16 - 1;
-    for (uint k = group_thread.y * 16u + group_thread.x; k < 18u * 18u; k += 256u) {
-      const int2 at = int2(k % 18u, k / 18u);
+    g_value[group_thread.y + 1u][group_thread.x + 1u] = current;
+    g_m[group_thread.y + 1u][group_thread.x + 1u] = aM;
+    g_i[group_thread.y + 1u][group_thread.x + 1u] = x.I;
+    const uint k = group_thread.y * 16u + group_thread.x;
+    if (k < 68u) {   // the ring: rows 0 and 17 (18 each), then columns 0 and 17 of rows 1..16
+      const int2 at = k < 18u ? int2(k, 0) : k < 36u ? int2(k - 18u, 17) : k < 52u ? int2(0, k - 35u) : int2(17, k - 51u);
+      const int2 origin = int2(group.xy) * 16 - 1;
       const int2 neighbour = clamp(origin + at, 0, int2(NrSize) - 1);
       Edit around;
       float unused_peak;
@@ -71,11 +83,6 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_thread : SV_Group
     GroupMemoryBarrierWithGroupSync();
   }
   if (any(dispatch_id.xy >= NrSize)) return;
-  Edit x;
-  float peak;
-  float trough;
-  float aM;
-  float4 current = BandValues(pixel, x, peak, trough, aM);
   float3 c = x.c;
 
   if ((Flags & kFlagTemporal) != 0u) {
@@ -91,18 +98,25 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_thread : SV_Group
                   MotionGrid - 1u);
         previous += Motion.Load(int3(texel, 0)).xy * MotionScale;
       }
-      const float2 limit = float2(NrSize) - 0.5;
+      // DLSSNR-AMD (a dynamic resolution): the history written at another NR size - Padding = that size (w | h << 16; 0:
+      // this frame's, the production arithmetic): the position in its grid
+      uint2 hist_size = NrSize;
+      if (Padding != 0u) {
+        hist_size = uint2(Padding & 0xFFFFu, Padding >> 16);
+        previous = (previous + 0.5) * float2(hist_size) / float2(NrSize) - 0.5;
+      }
+      const float2 limit = float2(hist_size) - 0.5;
       const bool onscreen = all(previous >= -0.5) && all(previous <= limit);
-      const float2 pos = clamp(previous, 0.0, float2(NrSize - 1u));
+      const float2 pos = clamp(previous, 0.0, float2(hist_size - 1u));
       const uint2 h0 = uint2(floor(pos));
-      const uint2 h1 = min(h0 + 1u, NrSize - 1u);
+      const uint2 h1 = min(h0 + 1u, hist_size - 1u);
       const float2 f = pos - float2(h0);
       float i00, i10, i01, i11;
       float m00, m10, m01, m11;
-      const float4 q00 = LoadHistory(h0, i00, m00);
-      const float4 q10 = LoadHistory(uint2(h1.x, h0.y), i10, m10);
-      const float4 q01 = LoadHistory(uint2(h0.x, h1.y), i01, m01);
-      const float4 q11 = LoadHistory(h1, i11, m11);
+      const float4 q00 = LoadHistory(h0, hist_size.x, i00, m00);
+      const float4 q10 = LoadHistory(uint2(h1.x, h0.y), hist_size.x, i10, m10);
+      const float4 q01 = LoadHistory(uint2(h0.x, h1.y), hist_size.x, i01, m01);
+      const float4 q11 = LoadHistory(h1, hist_size.x, i11, m11);
       const float4 history = q00 * (1.0 - f.x) * (1.0 - f.y) + q10 * f.x * (1.0 - f.y)
           + q01 * (1.0 - f.x) * f.y + q11 * f.x * f.y;
       const float history_i = i00 * (1.0 - f.x) * (1.0 - f.y) + i10 * f.x * (1.0 - f.y)
@@ -180,9 +194,15 @@ void main(uint3 dispatch_id : SV_DispatchThreadID, uint3 group_thread : SV_Group
   float guide = 1.0;
   if ((Flags & kFlagTransport) != 0u) {
     // v6_encode's area footprint over the reference.
+#ifdef NR_FOVEATE
+    // DLSSNR-AMD: the packed grid's footprint (fov_map.hlsli), as v6_encode's
+    const float2 footprint_min = max(FovToFrame(float2(pixel)), 0.0);
+    const float2 footprint_max = min(FovToFrame(float2(pixel) + 1.0), float2(FullSize));
+#else
     const float2 scale = float2(FullSize) / float2(NrSize);
     const float2 footprint_min = float2(pixel) * scale;
     const float2 footprint_max = min(footprint_min + scale, float2(FullSize));
+#endif
     const int2 first = int2(floor(footprint_min));
     const int2 last = int2(ceil(footprint_max));
     float3 sum = 0.0;

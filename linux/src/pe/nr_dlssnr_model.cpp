@@ -1,3 +1,5 @@
+#include "nr_frame_reuse_policy.hpp"
+#include "nr_frame_pair.hpp"
 // The DLSS-NR model behind both doors; see nr_dlssnr_model.hpp for which two and why.
 //
 // Everything here was linux/src/pe/nr_dlssnr_forwarder.cpp's anonymous namespace and the bodies of its
@@ -22,6 +24,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include "nr_path_win.hpp"
 #include "nr_dlssnr_model.hpp"
 #include "nr_pe_config.hpp"
 #include "nr_pe_interop.hpp"
@@ -42,6 +45,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <string>
 #include <utility>
@@ -92,6 +96,13 @@ std::mutex g_lock;
 // forwarder module is already there.
 std::unique_ptr<nr::pe::Session> g_d3d12_session;
 std::unique_ptr<nr::pe::Session> g_vk_session;
+// A nonterminal delayed network keeps its intermediate activations until the
+// next Present. Its session owns that scratch while the ordinary layers run.
+std::unique_ptr<nr::pe::Session> g_split_d3d12, g_split_vk;
+nr::pe::DeviceHandles g_split_handles;
+VkQueue g_split_queue{};
+uint32_t g_split_family{};
+std::function<void()> g_split_lock,g_split_unlock;
 bool g_keep_caller_state = false;   // keep_caller_state()
 
 // The processing around the model (the RenoDX-style stage, the wilsjo2 flow) runs its own resolve, as OptiScaler does
@@ -107,6 +118,8 @@ void start_idle_clock() {
                 std::lock_guard<std::mutex> guard(g_lock);
                 if (g_d3d12_session) g_d3d12_session->idle();
                 if (g_vk_session) g_vk_session->idle();
+                if (g_split_d3d12) g_split_d3d12->idle();
+                if (g_split_vk) g_split_vk->idle();
             }
         }).detach();
     });
@@ -138,12 +151,28 @@ nr::pe::Session& vk_session() {
     return *g_vk_session;
 }
 
+nr::pe::Session& recording_session(bool vulkan) {
+    if (!nr::frame_pair::PresentAge::isolated()) return vulkan?vk_session():d3d12_session();
+    auto& private_session=vulkan?g_split_vk:g_split_d3d12;
+    if (!private_session) {
+        private_session=std::make_unique<nr::pe::Session>(std::string());
+        private_session->set_motion_point(motion_point());
+        if (vulkan) {
+            private_session->set_vulkan_queue(g_split_queue,g_split_family);
+            private_session->set_vulkan_handles(g_split_handles);
+            private_session->set_queue_lock(g_split_lock,g_split_unlock);
+        } else private_session->set_keep_caller_state(g_keep_caller_state);
+    }
+    return *private_session;
+}
+
 // [Preprocess] in dlssnr-amd.ini beside this module: the file re-read at most once a second, the
 // hotkey every evaluate. Written with the defaults (off) when absent. OptiScaler knows nothing of it:
 // the change is made on the proxy it hands us and taken back out of the answer before it gets it back.
-const nr::pe::PreprocessConfig& ini_config() {
+nr::Preprocess preprocess_now() {
     static nr::pe::PreprocessFile file;
     static nr::pe::PreprocessConfig config;
+    static nr::pe::PreprocessSwitch toggle;
     static ULONGLONG next = 0;
     static uint64_t epoch = 0;
     const ULONGLONG now = GetTickCount64();
@@ -153,21 +182,6 @@ const nr::pe::PreprocessConfig& ini_config() {
         const char* folder = nr::pe::module_folder();
         if (*folder) file.poll(std::string(folder) + "\\dlssnr-amd.ini", config);
     }
-    return config;
-}
-
-// [Reuse] in the same file: the network on every Every-th frame, the frames between carrying its edit
-// forward by the game's motion vectors (nr::Controls::reuse_every). Zero or one: the network every frame.
-void reuse_now(nr::Controls& c) {
-    const auto& ini = ini_config();
-    c.reuse_every = ini.reuse_every;
-    c.reuse_gate = ini.reuse_gate;
-}
-
-nr::Preprocess preprocess_now() {
-    static nr::pe::PreprocessConfig config;
-    static nr::pe::PreprocessSwitch toggle;
-    config = ini_config();
     return toggle.frame(config);
 }
 
@@ -197,6 +211,7 @@ bool frame_keys() {
     static nr::pe::KeyPress screenshot_key;
     const nr::pe::RenoDXConfig cfg = renodx_now();
     g_nr_on = toggle.frame(cfg);
+    nr::pe::layer_keys_frame();   // [LayerN] ToggleKey
     // RenoDX's NR screenshot: NRScreenshotKey (the menu's button comes through control.bin, nr_pe_control.cpp)
     nr::pe::screenshot::configure({cfg.screenshot_source, cfg.screenshot_format, cfg.screenshot_layout,
                                    cfg.screenshot_jpeg_quality, cfg.screenshot_max_mb});
@@ -236,10 +251,10 @@ int optiscaler_white_point_source() {
     const ULONGLONG now = GetTickCount64();
     if (read && now - read < 5000) return value;
     read = now;
-    char path[MAX_PATH + 32];
+    char path[MAX_PATH * 4 + 32];
     std::snprintf(path, sizeof path, "%s\\OptiScaler.ini", nr::pe::module_folder());
     char v[16] = {};
-    GetPrivateProfileStringA("DlssNr", "WhitePointSource", "", v, sizeof v, path);
+    nr::u8::profile("DlssNr", "WhitePointSource", "", v, sizeof v, path);
     value = v[0] >= '0' && v[0] <= '9' ? std::atoi(v) : -1;
     return value;
 }
@@ -285,7 +300,6 @@ void report_control(nr::pe::Session& session, const Feature* f, uint32_t route, 
     st.renodx = rs != nullptr;
     st.nr_on = rs ? rs->nr_enabled : true;
     st.preprocess = f->controls.preprocess.active() || f->prep_by_layer;
-    st.building = session.building() && !ran;
     st.gpu_ms = session.gpu_ms();
     st.network_ms = session.network_ms();
     st.width = w; st.height = h;
@@ -303,9 +317,14 @@ void report_control(nr::pe::Session& session, const Feature* f, uint32_t route, 
     st.passes = rs ? nr::renodx::stack_passes(*rs) : uint32_t(std::max<size_t>(live, 1));
     const auto ss = session.state();
     st.motion = guides.motion;
+    // frame reuse: a RenoDX layer's, or a wilsjo2 Present layer's run inside the session (renodx_route::call_w2_present)
+    if (rs ? ss.renodx_known : nr::pe::renodx_route::call_w2_present() != nullptr) {
+        st.reuse = ss.reuse; st.reuse_share = ss.reuse_share; st.reuse_note = ss.reuse_note;
+    }
     if (rs && ss.renodx_known && ran) {
         st.fast_passes = ss.renodx.fast_passes;
         st.fast_fallback = ss.renodx.fast_fallback;
+        st.il_missing = ss.renodx.il_missing;
     }
     // The engine-data panel
     {
@@ -358,7 +377,9 @@ void report_control(nr::pe::Session& session, const Feature* f, uint32_t route, 
         if (const auto* w = nr::pe::renodx_route::call_wilsjo2()) {
             // its passes on one runtime: the network's time is one pass's average times the passes
             st.passes = w->passes;
-            if (ran && w->fast_passes > 0.f) { st.fast_passes = w->fast_passes; st.fast_fallback = w->fast_fallback; }
+            if (w->reuse) { st.reuse = w->reuse; st.reuse_share = w->reuse_share; st.reuse_note = w->reuse_note ? w->reuse_note : ""; }
+            if (ran && w->fast_passes > 0.f) { st.fast_passes = w->fast_passes; st.fast_fallback = w->fast_fallback; st.fast_fallback_spatial = w->fast_fallback_spatial; }
+            if (ran) { st.il_missing = w->il_missing; st.spatial_missing = w->spatial_missing; }
             // the layer's whole run, timed around all its passes (Session::outer_begin); until that reading is there,
             // nothing (a one-pass runtime average times the passes would mix two layers' and two configurations' times)
             if (!session.network_ms_whole_run()) st.network_ms = st.gpu_ms = 0.f;
@@ -374,8 +395,11 @@ void report_control(nr::pe::Session& session, const Feature* f, uint32_t route, 
         st.panel = nr::pe::panel::lines(pf);
     }
     st.net_running = ss.running_net; st.net_want = ss.want_net;
+    // a network being built (a plan is none) while this layer still runs the one before: a switch, the OSD's bar
+    st.building = ss.building;
+    st.ran = ran;
     st.waiting = !ran && !ss.building;
-    if (st.waiting) st.waiting_why = ss.status.empty() ? "this frame passed through" : ss.status;
+    if (st.waiting) st.waiting_why = ss.status.empty() ? NR_N("this frame passed through") : ss.status;
     // a frame passed through ran nothing: no time on its row (the session's averages are an earlier run's - another
     // placement's, feature's or configuration's)
     if (!ran) st.gpu_ms = st.network_ms = 0.f;
@@ -419,6 +443,13 @@ void note_renodx_extent(const nr::pe::renodx_route::Encode& encode, unsigned int
 // without a debugger, and a user reporting that a control does nothing is asking exactly that.
 void log_evaluate(Feature* f, const char* api, unsigned int w, unsigned int h, const void* in,
                   const void* out, bool reset, bool ran, const char* why, float gpu_ms, float network_ms) {
+    // frame reuse chosen and unable to run: the frame went through without NR (nr::frame_reuse::last_blocked, taken here)
+    std::string blocked;
+    if (nr::frame_reuse::last_blocked[0]) {
+        blocked = std::string("frame reuse: ") + nr::frame_reuse::last_blocked;
+        nr::frame_reuse::last_blocked[0] = 0;
+        ran = false; why = blocked.c_str();
+    }
     const uint64_t n = ++f->evaluates;
     if (n > 3 && n % 300 != 0) return;
     // owner is always 1 now: every feature owns its own temporal history.
@@ -443,6 +474,23 @@ void log_evaluate(Feature* f, const char* api, unsigned int w, unsigned int h, c
 //   - `colour`  : OptiScaler applies its own ColourStrength in its resolve shader, after us.
 //   - `passes`  : OptiScaler runs its own passes as separate features; see the multipass note.
 //   - `apply_model`: there is no "run but discard" in the NGX surface.
+// A wilsjo2 Present layer's run inside the session: what its flow did, as the .asi's own route tells report_control
+// (nr_asi_wilsjo2*.cpp passes_begin); and [Preprocess] taken out of the network when the flow ran it.
+nr::pe::renodx_route::Wilsjo2Facts w2_present_facts(const nr::pe::Session& session, Feature* f) {
+    nr::pe::renodx_route::Wilsjo2Facts x;
+    const auto ss = session.state();
+    if (ss.wilsjo2_known) {
+        x.hdr = ss.wilsjo2_hdr; x.exposure = int(ss.wilsjo2_exposure); x.asked = ss.wilsjo2_asked; x.white = ss.wilsjo2_white;
+        x.history = ss.wilsjo2_history; x.mode = ss.wilsjo2_mode; x.passes = std::max(1u, ss.wilsjo2_passes);
+        x.prep_outside = ss.wilsjo2_prep_outside; x.prep_missing = ss.wilsjo2_prep_missing;
+        x.fast_passes = ss.wilsjo2_fast_passes; x.fast_fallback = ss.wilsjo2_fast_fallback;
+        x.fast_fallback_spatial = ss.wilsjo2_fast_fallback_spatial; x.il_missing = ss.wilsjo2_il_missing; x.spatial_missing = ss.wilsjo2_spatial_missing;
+    }
+    f->prep_by_layer = x.prep_outside && f->controls.preprocess.active() && !x.prep_missing;
+    if (x.prep_outside) f->controls.preprocess = nr::Preprocess{};
+    return x;
+}
+
 nr::Controls controls_from(const Controls6& in) {
     nr::Controls c;
     c.enabled = true;
@@ -988,7 +1036,7 @@ void dump_ppm(const DebugReadback& rb, const uint8_t* base, uint64_t feature_id,
     std::snprintf(name, sizeof name, "dlssnr-amd-f%u-e%u-%s.ppm", static_cast<unsigned>(feature_id),
                   static_cast<unsigned>(rb.pending_n), which);
     path += name;
-    FILE* fp = std::fopen(path.c_str(), "wb");
+    FILE* fp = nr::u8::fopen(path.c_str(), "wb");
     if (!fp) { log("[nr] dump: cannot write %s", path.c_str()); return; }
     const UINT w = rb.fp.Footprint.Width, h = rb.fp.Footprint.Height;
     const size_t pitch = rb.fp.Footprint.RowPitch;
@@ -1292,9 +1340,12 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
     }
 
     f->controls = controls_from(controls);
-    if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2()) f->controls.history_strength = w2->history;
+    if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2()) {
+        f->controls.history_strength = w2->history;
+        f->controls.pre_history = w2->pre_history;
+        f->controls.seed_fixed = !w2->noise_every_frame;   // (a wilsjo2 layer's NoiseEveryFrame off: the same seed always)
+    }
     f->controls.preprocess = preprocess_now();
-    reuse_now(f->controls);
     // a wilsjo2 layer that runs [Preprocess] itself (nr_asi_wilsjo2*.cpp, from the frame's light): not again here
     f->prep_by_layer = false;
     if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2(); w2 && w2->prep_outside) {
@@ -1327,6 +1378,12 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
     resources.depth_inverted = (depth_inverted != 0) != (debug_depth() == DebugDepth::Flip);
     // The caller's flag and nothing else: every feature has its own history now.
     resources.reset = reset != 0;
+    // a wilsjo2 layer's Passes (fast) Interleaved pass: the history it made for this call
+    resources.history = static_cast<ID3D12Resource*>(nr::pe::renodx_route::call_history().d3d12);
+    // (the .asi, a dynamic resolution) its textures made for a range of sizes: the picture's extent in them
+    if (const auto cf = nr::pe::renodx_route::current_frame(); cf.known && cf.picture_width && cf.picture_height) {
+        resources.picture_width = cf.picture_width; resources.picture_height = cf.picture_height;
+    }
     // Diagnostic (2026-09-16): NR_DEBUG_ALWAYS_RESET=1 suppresses history on every evaluate, to
     // separate "the second pass's history is wrong" from "the second pass's output is lost".
     {
@@ -1358,8 +1415,14 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
 
     write_evaluate_keys(params, controls, resources.reset, depth_inverted);
 
-    auto& session = d3d12_session();
+    auto& session = recording_session(false);
     session.set_call_network(nr::pe::renodx_route::call_network());   // an NR-chain layer's own network, else -1
+    // a wilsjo2 layer's Interleaved pass with a Style or an Intensity: the network plain (Intensity 1, no Style grade);
+    // the layer composes them (the pass's history must be the network's own output, or the grade comes round again)
+    const bool raw_call = nr::pe::renodx_route::call_history().raw;
+    if (raw_call) f->controls.intensity = 1.0f;
+    session.set_raw_call(raw_call);
+    struct RawEnd { nr::pe::Session& s; ~RawEnd() { s.set_raw_call(false); } } raw_end{session};
     session.set_call_layer(nr::pe::renodx_route::call_layer());
     // NR_DEBUG_SKIP_PASS: this feature's pass number is its rank among the live features.
     const int pass_number = pass_number_of(g_live_d3d12, f);
@@ -1370,6 +1433,38 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
     // as before. NR_SEED_COPY=1 keeps the old order for comparisons.
     static const bool seed_always = [] { const char* e = std::getenv("NR_SEED_COPY"); return e && std::atoi(e); }();
     bool ran = false;
+    // The .asi's wilsjo2 Present layer with FrameReuse: the layer's whole flow inside the session, frame reuse around it
+    // (nr_pe_session.cpp record_wilsjo2), in place on the output (the Present's own copy of the frame). Not run: the
+    // frame stays as it came.
+    if (const auto* wp = nr::pe::renodx_route::call_w2_present()) {
+        nr::pe::Session::Wilsjo2Frame wf;
+        wf.settings = wp->settings;
+        wf.hdr = wp->hdr;
+        wf.preprocess = f->controls.preprocess;
+        wf.asi = true;
+        wf.at_present = wp->at_present; wf.before_upscale = wp->before_upscale; wf.pre_exposure = wp->pre_exposure;
+        wf.exposure = static_cast<ID3D12Resource*>(wp->exposure);
+        wf.exposure_state = static_cast<D3D12_RESOURCE_STATES>(wp->exposure_state);
+        resources.wilsjo2 = &wf;
+        D3D12_RESOURCE_BARRIER uav{};   // (as run_after's other callers below: vkd3d-proton's batched transfers first)
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = nullptr;
+        cmd->ResourceBarrier(1, &uav);
+        if (!skipped) ran = session.run_after(device, cmd, output, kOutputState, resources, f->controls);
+        wp->ran = ran;
+        const nr::pe::renodx_route::Wilsjo2Facts facts = w2_present_facts(session, f);
+        log_evaluate(f, "D3D12", width, height, static_cast<const void*>(color), static_cast<const void*>(output),
+                     resources.reset, ran, ran ? nullptr : skipped ? "skipped(NR_DEBUG_SKIP_PASS)" : session.failed() ? "failed"
+                     : session.building() ? "building" : "declined", session.gpu_ms(), session.network_ms());
+        {
+            nr::pe::renodx_route::CallWilsjo2 told(&facts);
+            report_control(session, f, 1, width, height, nullptr, g_live_d3d12.size(), render_w, render_h,
+                           panel_guides_d3d12(color, motion, depth, motion_rect, resources.reset, mv_scale_x, mv_scale_y), ran);
+        }
+        device->Release();
+        if (!ran && session.failed()) return static_cast<int>(NVSDK_NGX_Result_FAIL_UnableToInitializeFeature);
+        return static_cast<int>(NVSDK_NGX_Result_Success);
+    }
     // The RenoDX-style option: OptiScaler has handed the frame over as it is (its hook), so the model runs
     // RenoDX's processing around the network, or - while it cannot - copies the frame over, which OptiScaler
     // then outputs unchanged. It never runs the network on the raw frame.
@@ -1411,11 +1506,14 @@ int evaluate_d3d12(ID3D12GraphicsCommandList* cmd, Feature* f, void* params, ID3
         } else {
             if (!skipped && encode.count)
                 ran = session.run_renodx(device, cmd, output, kOutputState, resources, f->controls, color, kColorState, rf);
+            // (an unsplit frame reuse run in the Present host's lists - PresentPieces: what follows goes into its last)
+            cmd = nr::pe::present_tail(cmd);
             if (!ran) seed();
         }
+        const bool nr_ran = ran && rf.settings.nr_enabled;   // (NR off: the stage copied the colour - not NR run)
         log_evaluate(f, "D3D12", width, height, static_cast<const void*>(color), static_cast<const void*>(output),
-                     resources.reset, ran, ran ? nullptr : session.failed() ? "failed" : session.building() ? "building"
-                     : "declined", session.gpu_ms(), session.network_ms());
+                     resources.reset, nr_ran, nr_ran ? nullptr : ran ? "NR is off" : session.failed() ? "failed"
+                     : session.building() ? "building" : "declined", session.gpu_ms(), session.network_ms());
         report_control(session, f, 1, width, height, &rf.settings, g_live_d3d12.size(), render_w, render_h,
                        panel_guides_d3d12(color, motion, depth, motion_rect, resources.reset, mv_scale_x, mv_scale_y), ran);
         device->Release();
@@ -1496,7 +1594,7 @@ void keep_caller_state() {
 
 void with_d3d12_session(const std::function<void(nr::pe::Session&)>& fn) {
     std::lock_guard<std::mutex> guard(g_lock);
-    fn(d3d12_session());
+    fn(recording_session(false));
 }
 
 void release_d3d12(Feature* f) {
@@ -1509,6 +1607,7 @@ void release_d3d12(Feature* f) {
     // (DlssNr_Dx12.cpp ParkNrFeature) before releasing it, and the runtime retires the feature's
     // images for a further 64 recordings before destroying them.
     if (f && g_d3d12_session) g_d3d12_session->release_feature(f->id);
+    if (f && g_split_d3d12) g_split_d3d12->release_feature(f->id);
     g_live_d3d12.erase(std::remove(g_live_d3d12.begin(), g_live_d3d12.end(), f), g_live_d3d12.end());
     // The readback pair goes the same way and for the same reason: a copy into it may still be in a
     // list the GPU has not reached, so it is retired for 64 further evaluates rather than released
@@ -1561,6 +1660,8 @@ int vk_init(void* instance, void* physical_device, void* device) {
         return static_cast<int>(NVSDK_NGX_Result_FAIL_UnableToInitializeFeature);
     }
 
+    g_split_handles=g_vk_handles; g_split_queue=queue; g_split_family=family;
+    if (g_split_vk) { g_split_vk->set_vulkan_queue(queue,family); g_split_vk->set_vulkan_handles(g_split_handles); }
     vk_session().set_vulkan_queue(queue, family);
     vk_session().set_vulkan_handles(g_vk_handles);
     log("[nr] Vulkan model init: device %p, queue family %u", device, family);
@@ -1569,11 +1670,13 @@ int vk_init(void* instance, void* physical_device, void* device) {
 
 void vk_queue_lock(const std::function<void()>& lock, const std::function<void()>& unlock) {
     std::lock_guard<std::mutex> guard(g_lock);
+    g_split_lock=lock; g_split_unlock=unlock;
+    if (g_split_vk) g_split_vk->set_queue_lock(lock,unlock);
     vk_session().set_queue_lock(lock, unlock);
 }
 
 void abandon_at_exit() {
-    for (std::unique_ptr<nr::pe::Session>* s : {&g_d3d12_session, &g_vk_session})
+    for (std::unique_ptr<nr::pe::Session>* s : {&g_d3d12_session, &g_vk_session, &g_split_d3d12, &g_split_vk})
         if (*s) {
             (*s)->log_totals();
             (void)s->release();
@@ -1585,6 +1688,8 @@ void vk_device_destroyed() {    std::lock_guard<std::mutex> guard(g_lock);
         g_vk_session->wait_idle();
         g_vk_session.reset();
     }
+    if (g_split_vk) { g_split_vk->wait_idle(); g_split_vk.reset(); }
+    g_split_handles={}; g_split_queue={}; g_split_lock={}; g_split_unlock={};
     g_vk_handles = nr::pe::DeviceHandles{};
     g_vk_queue_known = false;
     log("[nr] Vulkan model: the game destroys its device; the session made on it is gone");
@@ -1700,9 +1805,12 @@ int evaluate_vk(void* cmd_buffer, Feature* f, void* params, const void* color, c
         mv_scale_y, motion_rect.height ? motion_rect.height : frame.motion_height ? frame.motion_height : frame.height);
 
     f->controls = controls_from(controls);
-    if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2()) f->controls.history_strength = w2->history;
+    if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2()) {
+        f->controls.history_strength = w2->history;
+        f->controls.pre_history = w2->pre_history;
+        f->controls.seed_fixed = !w2->noise_every_frame;   // (a wilsjo2 layer's NoiseEveryFrame off: the same seed always)
+    }
     f->controls.preprocess = preprocess_now();
-    reuse_now(f->controls);
     // a wilsjo2 layer that runs [Preprocess] itself (nr_asi_wilsjo2*.cpp, from the frame's light): not again here
     f->prep_by_layer = false;
     if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2(); w2 && w2->prep_outside) {
@@ -1711,7 +1819,7 @@ int evaluate_vk(void* cmd_buffer, Feature* f, void* params, const void* color, c
     }
     write_evaluate_keys(params, controls, frame.reset, depth_inverted);
 
-    auto& session = vk_session();
+    auto& session = recording_session(true);
     // The RenoDX-style option (nr_pe_renodx_route.hpp): OptiScaler hands the frame over as it is; RenoDX's
     // processing runs around the network, or the frame is copied over unchanged. The network never runs raw.
     nr::pe::Session::RenoDXFrame rf;
@@ -1753,13 +1861,14 @@ int evaluate_vk(void* cmd_buffer, Feature* f, void* params, const void* color, c
     }
     // As the D3D12 path: building is not failing, and a frame that carries the input unchanged is a
     // complete frame. See the note there.
-    const char* why = ran ? nullptr
+    const bool nr_off = ran && frame.renodx && !frame.renodx->settings.nr_enabled;   // (the stage copied the colour)
+    const char* why = ran ? (nr_off ? "NR is off" : nullptr)
                       : session.failed() ? "failed"
                       : session.building() ? "building" : "declined";
     // A C-style cast through uintptr_t: VkImage is a pointer on x86_64 and a
     // uint64_t on i686, and static_cast is legal for only one of them.
     log_evaluate(f, "Vulkan", frame.width, frame.height, (const void*)(uintptr_t)(frame.colour),
-                 (const void*)(uintptr_t)(out_image), frame.reset, ran, why, session.gpu_ms(), session.network_ms());
+                 (const void*)(uintptr_t)(out_image), frame.reset, ran && !nr_off, why, session.gpu_ms(), session.network_ms());
     {
         PanelGuides g;
         g.format = nr::pe::panel::vk_format_name(uint32_t(frame.colour_format));
@@ -1790,6 +1899,7 @@ int evaluate_vk(void* cmd_buffer, Feature* f, void* params, const void* color, c
 void release_vk(Feature* f) {
     std::lock_guard<std::mutex> guard(g_lock);
     if (f && g_vk_session) g_vk_session->release_feature(f->id);
+    if (f && g_split_vk) g_split_vk->release_feature(f->id);
     g_live_vk.erase(std::remove(g_live_vk.begin(), g_live_vk.end(), f), g_live_vk.end());
     delete f;
     // The session outlives the feature on purpose; see the comment on g_vk_session.
@@ -1832,6 +1942,9 @@ int evaluate_vk_asi(void* cmd_buffer, Feature* f, const VkImageRef& colour, cons
     frame.colour_format = VkFormat(colour.format);
     frame.width = width ? width : colour.width;
     frame.height = height ? height : colour.height;
+    // (the .asi, a dynamic resolution) its images made for a range of sizes: their own extent (the refs'), larger than the picture
+    if (colour.width > frame.width || colour.height > frame.height) { frame.colour_image_width = colour.width; frame.colour_image_height = colour.height; }
+    if (output.width > frame.width || output.height > frame.height) { frame.output_image_width = output.width; frame.output_image_height = output.height; }
     frame.colour_layout = VkImageLayout(colour.layout);
     frame.colour_usage = colour.usage;
     frame.in_place = in_place;
@@ -1860,14 +1973,26 @@ int evaluate_vk_asi(void* cmd_buffer, Feature* f, const VkImageRef& colour, cons
     frame.depth_inverted = (depth_inverted != 0) != (debug_depth() == DebugDepth::Flip);
     frame.feature = f->id;
     frame.reset = reset != 0;
+    if (const auto& h = nr::pe::renodx_route::call_history(); h.vk_image) {   // a wilsjo2 Interleaved pass's history
+        frame.history = (VkImage)(uintptr_t)h.vk_image;
+        frame.history_format = VkFormat(h.vk_format);
+        frame.history_width = h.width; frame.history_height = h.height;
+        if (h.width > frame.width || h.height > frame.height) {   // (a dynamic resolution: the network's size is the picture's)
+            frame.history_image_width = h.width; frame.history_image_height = h.height;
+            frame.history_width = frame.width; frame.history_height = frame.height;
+        }
+    }
     frame.motion_scale_x = normalized_mv_scale(
         mv_scale_x, motion_rect.width ? motion_rect.width : frame.motion_width ? frame.motion_width : frame.width);
     frame.motion_scale_y = normalized_mv_scale(
         mv_scale_y, motion_rect.height ? motion_rect.height : frame.motion_height ? frame.motion_height : frame.height);
     f->controls = controls_from(controls);
-    if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2()) f->controls.history_strength = w2->history;
+    if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2()) {
+        f->controls.history_strength = w2->history;
+        f->controls.pre_history = w2->pre_history;
+        f->controls.seed_fixed = !w2->noise_every_frame;   // (a wilsjo2 layer's NoiseEveryFrame off: the same seed always)
+    }
     f->controls.preprocess = preprocess_now();
-    reuse_now(f->controls);
     // a wilsjo2 layer that runs [Preprocess] itself (nr_asi_wilsjo2*.cpp, from the frame's light): not again here
     f->prep_by_layer = false;
     if (const auto* w2 = nr::pe::renodx_route::call_wilsjo2(); w2 && w2->prep_outside) {
@@ -1875,12 +2000,36 @@ int evaluate_vk_asi(void* cmd_buffer, Feature* f, const VkImageRef& colour, cons
         f->controls.preprocess = nr::Preprocess{};
     }
 
-    auto& session = vk_session();
+    auto& session = recording_session(true);
     session.set_call_network(nr::pe::renodx_route::call_network());   // an NR-chain layer's own network, else -1
+    // a wilsjo2 layer's Interleaved pass with a Style or an Intensity: the network plain (Intensity 1, no Style grade);
+    // the layer composes them (the pass's history must be the network's own output, or the grade comes round again)
+    const bool raw_call = nr::pe::renodx_route::call_history().raw;
+    if (raw_call) f->controls.intensity = 1.0f;
+    session.set_raw_call(raw_call);
+    struct RawEnd { nr::pe::Session& s; ~RawEnd() { s.set_raw_call(false); } } raw_end{session};
     session.set_call_layer(nr::pe::renodx_route::call_layer());
     // The RenoDX style, as the D3D12 route's direct path runs it: what the .asi told renodx_route of the frame.
     nr::pe::Session::RenoDXFrame rf;
-    const bool renodx = nr::pe::renodx_route::installed();
+    // the .asi's wilsjo2 Present layer with FrameReuse: its whole flow inside the session, frame reuse around it, in place
+    const auto* wp = nr::pe::renodx_route::call_w2_present();
+    nr::pe::Session::Wilsjo2Frame w2f;
+    if (wp) {
+        w2f.settings = wp->settings;
+        w2f.hdr = wp->hdr;
+        w2f.preprocess = f->controls.preprocess;
+        w2f.asi = true;
+        w2f.at_present = wp->at_present; w2f.before_upscale = wp->before_upscale; w2f.pre_exposure = wp->pre_exposure;
+        if (wp->vk_exposure) {   // (the game's exposure image, as the .asi's own flow reads it)
+            w2f.exposure_frame.image = (VkImage)(uintptr_t)wp->vk_exposure;
+            w2f.exposure_frame.format = VkFormat(wp->vk_exposure_format);
+            w2f.exposure_frame.width = wp->vk_exposure_width; w2f.exposure_frame.height = wp->vk_exposure_height;
+            w2f.exposure_frame.before = w2f.exposure_frame.after = VkImageLayout(wp->vk_exposure_layout);
+            w2f.exposure_frame.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        }
+        frame.wilsjo2 = &w2f;
+    }
+    const bool renodx = !wp && nr::pe::renodx_route::installed();
     if (renodx) {
         const auto encode = nr::pe::renodx_route::last_encode();
         note_renodx_extent(encode, frame.width, frame.height);
@@ -1911,16 +2060,19 @@ int evaluate_vk_asi(void* cmd_buffer, Feature* f, const VkImageRef& colour, cons
         frame.renodx = &rf;
     }
     const VkImage answer = session.run_vulkan(g_vk_handles, cmd, frame, f->controls);
+    cmd = nr::pe::present_tail(cmd);   // (an unsplit frame reuse run in the Present host's parts: what follows, in its last)
     const bool ran = answer != VK_NULL_HANDLE;
     if (ran_out) *ran_out = ran;
+    if (wp) wp->ran = ran;
     if (ran && answer != output_image && !in_place)
         copy_into_output(cmd, answer, answer == frame.colour ? frame.colour_layout : VK_IMAGE_LAYOUT_GENERAL, output_image,
                          frame.width, frame.height);
     else if (!ran && !in_place)
         copy_into_output(cmd, frame.colour, frame.colour_layout, output_image, frame.width, frame.height);
-    const char* why = ran ? nullptr : session.failed() ? "failed" : session.building() ? "building" : "declined";
+    const bool nr_off = ran && !rf.settings.nr_enabled;   // (the stage copied the colour)
+    const char* why = ran ? (nr_off ? "NR is off" : nullptr) : session.failed() ? "failed" : session.building() ? "building" : "declined";
     log_evaluate(f, "Vulkan", frame.width, frame.height, (const void*)(uintptr_t)(frame.colour),
-                 (const void*)(uintptr_t)(output_image), frame.reset, ran, why, session.gpu_ms(), session.network_ms());
+                 (const void*)(uintptr_t)(output_image), frame.reset, ran && !nr_off, why, session.gpu_ms(), session.network_ms());
     {
         PanelGuides g;
         g.format = nr::pe::panel::vk_format_name(uint32_t(frame.colour_format));
@@ -1931,6 +2083,9 @@ int evaluate_vk_asi(void* cmd_buffer, Feature* f, const VkImageRef& colour, cons
         g.depth = frame.depth != VK_NULL_HANDLE;
         g.mv_scale_x = mv_scale_x; g.mv_scale_y = mv_scale_y;
         g.reset = frame.reset;
+        nr::pe::renodx_route::Wilsjo2Facts facts;
+        std::optional<nr::pe::renodx_route::CallWilsjo2> told;
+        if (wp) { facts = w2_present_facts(session, f); told.emplace(&facts); }
         report_control(session, f, 2, frame.width, frame.height, renodx ? &rf.settings : nullptr, g_live_vk.size(),
                        frame.depth_subrect.width ? frame.depth_subrect.width : frame.depth_width,
                        frame.depth_subrect.height ? frame.depth_subrect.height : frame.depth_height, g, ran);
@@ -1949,7 +2104,7 @@ int evaluate_vk_asi(void* cmd_buffer, Feature* f, const VkImageRef& colour, cons
 
 void with_vk_session(const std::function<void(nr::pe::Session&)>& fn) {
     std::lock_guard<std::mutex> guard(g_lock);
-    fn(vk_session());
+    fn(recording_session(true));
 }
 
 void discard_vk_timing() {

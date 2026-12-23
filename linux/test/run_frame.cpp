@@ -2,7 +2,8 @@
 //
 // One network pass through nr::Runtime on the first discrete GPU, the way a game calls it: an
 // 8-bit RGBA frame in, the defaults of nr::Controls, an 8-bit frame out. <root> holds
-// dlssnr-amd/{shaders,dlssnr.bin} (the installed layout). The saved output is the second pass,
+// dlssnr-amd/ in the installed layout. DLSSNR_MODEL names the network (nr_ini_network.hpp), RUN_FRAME_LAYERS its level
+// of optimized layers (0 Quality .. 3 Ultra Performance), RUN_FRAME_STYLE the Style. The saved output is the second pass,
 // on a re-uploaded input, so the cold first pass (pipeline compilation) is never compared.
 // With timed passes, prints the mean wall time of a submitted pass over them.
 // RUN_FRAME_FORMAT=fp16 hands the runtime the frame as R16G16B16A16_SFLOAT with sampled and storage
@@ -74,9 +75,11 @@ int main(int argc, char** argv) try {
     nr::RuntimeConfig config;
     config.root = argv[1]; config.width = width; config.height = height;
     config.colour_format = format;
+    if (const char* layers = std::getenv("RUN_FRAME_LAYERS")) config.layers = std::atoi(layers);
     nr::TemporalConfig temporal;
     temporal.enable = engine;
-    temporal.shaders = std::string(argv[1]) + "/dlssnr-amd/shaders/temporal";
+    const char* variants = std::getenv("RUN_FRAME_TEMPORAL");   // the network's own folder of temporal variants
+    temporal.shaders = variants ? variants : std::string(argv[1]) + "/dlssnr-amd/shaders/temporal";
     nr::Runtime runtime(host, config, nr::ControlMaskConfig{}, temporal);
 
     nr::ColourFrame frame;
@@ -84,7 +87,8 @@ int main(int argc, char** argv) try {
     frame.before = image.layout; frame.after = image.layout;
     frame.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                   (fp16 ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT : 0);
-    const nr::Controls controls;
+    nr::Controls controls;
+    if (const char* style = std::getenv("RUN_FRAME_STYLE")) controls.style = std::atoi(style);
     nrvk::Context::Image motion_image{};
     nr::EngineFrame engine_frame;
     if (engine) {

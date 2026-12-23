@@ -8,10 +8,13 @@
 // MakeConstants / RecordCompose / RecordUpsample, ChainActive, and the dispatch order of its D3D12 after path
 // (ProcessInline: the stack loop, RunLookStage, the write-back). codec_gain.hpp is
 // included as it is. The shaders are RenoDX's, compiled for Vulkan as RenoDX compiles them.
+#include "nr_path_u8.hpp"
 #include "nr_renodx.hpp"
+#include "nrvk.hpp"   // nrvk::blit
 #include "nr_gpu_completion.hpp"
 #include "nr_log.hpp"
 #include "nr_vram_tag.hpp"
+#include "nr_wilsjo2.hpp"   // spatial_detail: the peripheral compression's layout (inline)
 #include "renodx/codec_gain.hpp"
 
 #include <algorithm>
@@ -49,6 +52,7 @@ uint8_t infer_hdr_mode(VkFormat f) {
         case VK_FORMAT_R16G16B16A16_SFLOAT:
         case VK_FORMAT_R32G32B32A32_SFLOAT:
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
             return 1;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
         case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
@@ -102,6 +106,7 @@ bool frame_display_codec(const Settings& s, uint8_t hdr_mode, const codec::Sourc
 }
 
 bool frame_pedestal_removal(const Settings& s, uint8_t hdr_mode, const codec::SourceUnits& u) {
+    if (s.display_pedestal == 0u) return false;   // NRDisplayPedestal Off (the default): never, whatever the codec
     if (!frame_display_codec(s, hdr_mode, u)) return true;
     if (s.display_pedestal == 1u) return true;
     return u.absolute && u.unit_nits > 0.f;
@@ -242,7 +247,7 @@ V6Constants make_v6(const Settings& s, const Frame6& f, uint32_t w, uint32_t h, 
     c.chroma_clamp_stops = chroma;
     c.transfer_mode = s.transfer_mode;
     c.highlight_guard_stops = s.style_highlight_guard;
-    c.dark_gate_mode = s.display_pedestal;
+    c.dark_gate_mode = s.display_pedestal == 3u ? 0u : s.display_pedestal;   // the shaders' modes: 0 auto, 1 always, 2 smooth
     return c;
 }
 
@@ -322,6 +327,11 @@ struct PrepPush {
     float dt;
     float divisor;   // kPrepNormalise: RenoDX's divisor, 0 = its 1x1 scale texel
 };
+// renodx_prep_fused.spv's push block (RenoDX's SDR encode and decode folded into Preprocess's passes)
+struct PrepFusedPush {
+    PrepPush p;
+    float color_strength;   // legacy_decode's ColorStrength
+};
 enum : uint32_t { kPrepAuto = 1, kPrepRestore = 4, kPrepReset = 8, kPrepLinear = 16, kPrepNormalise = 32, kPrepRatio = 64,
                   kPrepApart = 128, kPrepRecompute = 256 };
 // nr_runtime.cpp kPrepAnchor: each curve's input scale that leaves mid grey where it was.
@@ -332,6 +342,8 @@ namespace look {
 constexpr uint32_t kFlagBands = 1u << 0, kFlagTemporal = 1u << 1, kFlagMotion = 1u << 2,
                    kFlagTemporalDetail = 1u << 3, kFlagTransport = 1u << 4, kFlagRefLinear = 1u << 5,
                    kFlagHistoryValid = 1u << 6, kFlagRangeConfidence = 1u << 7;
+// (ours, the _fov programs' transport: NRLookUpsample Classic on the packed grid - bilinear, no guide)
+constexpr uint32_t kFlagFovBilinear = 1u << 16;
 constexpr float kHistoryMaxGapSeconds = 0.25f;
 constexpr uint32_t kUpsampleAuto = 0, kUpsampleEdgeAware = 1, kUpsampleClassic = 2, kUpsampleAreaInput = 3;
 constexpr float kAreaEncode = 1.f;   // legacy_encode's Padding.x: the area footprint instead of a point
@@ -453,6 +465,7 @@ struct Image {
 // A program: one RenoDX shader, its descriptor layout read from the SPIR-V (binding -> sampled or
 // storage image), its push range.
 struct Program {
+    VkPipeline steps[8]{};   // (Interleaved: a pipeline per step, specialization constant 0)
     VkShaderModule module{};
     VkDescriptorSetLayout dsl{};
     VkPipelineLayout layout{};
@@ -460,10 +473,13 @@ struct Program {
     std::map<uint32_t, VkDescriptorType> bindings;
     uint32_t push_bytes{};
     std::string name;
+    // NRSpatialCompression's build of the program (renodx_<name>_fov.spv): the packed layout's 96 bytes at this offset
+    // of its push constants, after the program's own (0: not one)
+    uint32_t fov_at{};
 };
 
 std::vector<uint32_t> read_spirv(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream f(nr::u8::path(path), std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("RenoDX stage: cannot open " + path);
     const std::streamoff n = f.tellg();
     std::vector<uint32_t> code(size_t(n) / 4);
@@ -549,6 +565,14 @@ struct Stage::Impl {
              kDecodeReduceL,   // legacy_decode + the black-level reduce in one pass (the SDR frame in place)
              kComposeDecode,   // look_compose + legacy_decode + the reduce (SDR, the network at the frame's extent)
              kStFbIn, kStPrep, kStBox, kStApply,
+             kDecodeUpL,   // look_upsample + legacy_decode (SDR, the network below the frame's extent)
+             kResolveCommit6Up,   // look_upsample + v6_resolve_commit (HDR, the same)
+             kPrepFused,   // Preprocess with RenoDX's SDR encode (mode 3) and decode (mode 4) folded in
+             kIl, kIlMv,   // Passes (fast) Interleaved: the slots' increments, the vectors for a slot's older history
+             kIl0, kIlPp,   // Interleaved preset 1 (0.0.8.4's method): its own program, its fill's pyramid
+             kIlGa, kIl0Ga,   // kIl / kIl0 with the Style grade in closed form ([Network] Style Grade Acceleration)
+             kFovGuides,   // NRSpatialCompression: the game's motion vectors and depth on the packed grid
+             kIlCarry16, kIlCarry32, kIlCarryR32,   // (a dynamic resolution) last frame's state into a new size (il_carry.comp)
              kCount };
     Program programs[kCount];
 
@@ -556,6 +580,19 @@ struct Stage::Impl {
     // decoded / decoded_alt. The second of each is made when a stack first needs it.
     Image original, work0, work_a, work_b, proxy, neural, look_out, decoded, decoded_alt, block_mean, scale, commit;
     Image up_proxy, up_neural;     // look_upsample's P_up and N'_up at the frame's extent (network below it)
+    // original, decoded, look_out, work0, work_a and up_proxy / up_neural are made when a frame first needs them
+    // (sticky): reading the frame in place, storing into the output, no look shaping and the frame standing in for work0
+    // never touch them. Their formats are kept from the start (in_ok / out_ok compare against them). ph16: a 1x1 RGBA16F
+    // stand-in for the binding slots of images not made, slots their programs do not read in that configuration.
+    VkFormat frame_fmt = VK_FORMAT_UNDEFINED, decoded_fmt = VK_FORMAT_UNDEFINED;
+    // (a dynamic resolution) the extents every image of the stage is made at (StageConfig::cap_*); cfg's are this frame's
+    uint32_t capW = 0, capH = 0, capNW = 0, capNH = 0;
+    Image ph16;
+    void ensure(VkCommandBuffer cmd, Image& im, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage) {
+        if (im.handle) return;
+        im = make_image(w, h, f, usage);
+        init_fresh(cmd);
+    }
     Image band_a, band_b, band_max_a, band_max_b;   // the look's bands at half the network's extent, when wanted
     // Preprocess: what the network is shown, made from the pass's running image (HDR) or the kept proxy (SDR),
     // and its meter's state.
@@ -577,18 +614,127 @@ struct Stage::Impl {
     // its RequestHistoryReset (every history from the start) and the reset-epoch snap of the governor.
     bool recreate = false;
     // Each pass of the stack has its own look history (RenoDX's slot.look_history).
-    struct History { uint32_t written = 0; bool valid = false, whole_edit = false; int64_t last_ns = 0; };
+    // (w / h: the NR size it was written at - read through it at another, look_compose's Padding)
+    struct History { uint32_t written = 0; bool valid = false, whole_edit = false; int64_t last_ns = 0; uint32_t w = 0, h = 0; };
     // The history's three words a texel: RG32_UINT + R32_UINT (look_common.hlsli DLSSNR_HISTORY_SPLIT).
     struct PassLook { Image history[2], history_z[2]; History hist; };
     std::vector<PassLook> looks;
     uint32_t logged_passes = 1;
     Image motion;                  // the game's motion vectors, copied (region at the origin)
+    // NRSpatialCompression: the game's motion vectors (normalised units of the packed grid) and depth on the packed grid,
+    // made every frame (renodx_fov_guides.comp); the game's depth copied first when it cannot be sampled where it is
+    Image fov_motion, fov_depth, fov_depth_src;
+    bool fov_said = false;
     Image st_fineh, st_fbadd, st_d0, st_d1, st_t0, st_t1, st_g0, st_g1, st_f0[2], st_f1[2];
     uint32_t st_cur = 0; bool st_valid = false;
+    uint32_t st_lw = 0, st_lh = 0;   // (the logical NR size its history holds; another restarts it)
+    // Passes (fast) Interleaved: the encoded frame (Base), every slot's increment (ping-pong: moved from one into the
+    // other each frame), the last three frames' vectors at the network's size (pixels) and the composed vector for a
+    // slot's history; when each slot last ran.
+    static constexpr uint32_t kIlSlots = 8;
+    // Both presets keep the usable-increment and depth pyramids. Preset2 also
+    // owns the low-frequency display state below; switching presets restarts it.
+    Image il_pyr[6], il_dpyr[6];
+    uint32_t il_pyr_slots = 0, il_preset = 0;
+    // the shown picture's low-frequency correction on the 1/8 grid (il.comp): this frame's (step 6 writes it, step 1 adds
+    // it to the answer) and last frame's (step 6 reads it, moved along the vectors); il_lf_valid: last frame's holds one
+    Image il_lf[2];
+    uint32_t il_lfcur = 0;
+    bool il_lf_valid = false;
+    Image il_depth[2];   // the game's nearness at the network's size, this frame's and last frame's
+    uint32_t il_dcur = 0;
+    bool il_graded_last = false;
+    int il_grade_form = 0;   // the Style grade's form last said in the log (1 step by step, 2 closed form)
+    Image il_tdbg;   // (research NR_IL_DEBUG=2: each test's own answer; 1 x 1 unless that view is on)
+    Image il_base, il_base2, il_trust, il_inc[2][kIlSlots], il_ring[3], il_comp, il_hist;
+    uint32_t il_cur = 0, il_frame = 0, il_ring_cur = 0, il_last[kIlSlots] = {}, il_slots = 0, il_bcur = 0;
+    bool il_valid = false;
+    uint32_t il_lw = 0, il_lh = 0;   // (the logical NR size its state holds; another: carried - il_carry)
+    uint64_t il_carried = 0, st_carried = 0;
+    bool il_depth_const = false;   // (il_depth[il_dcur] holds the constant nearness of a frame without the game's depth)
+    Stage::NetworkMotion network_motion;   // what Stage::network_motion() reports inside a Network call
+    void ensure_il(VkCommandBuffer cmd, uint32_t lnw, uint32_t lnh, uint32_t slots, uint32_t preset) {
+        const uint32_t nw = capNW, nh = capNH;   // (made at the capacity; the logical size below)
+        if (preset == 1u) { if (!programs[kIl0].pipeline) load(programs[kIl0], "il0", 96, 0x3Bu); }
+        else if (!programs[kIl].pipeline) load(programs[kIl], "il", 96, 0x7Bu);
+        if (!programs[kIlPp].pipeline) load(programs[kIlPp], "il_pp", 28);
+        if (!programs[kIlMv].pipeline) load(programs[kIlMv], "il_mv", 44);
+        const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        if (il_base.w != nw || il_base.h != nh || il_preset != preset) {
+            retire_il(); il_preset = preset;
+            il_base = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+            il_base2 = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+            il_trust = make_image(nw, nh, VK_FORMAT_R16_SFLOAT, rw);
+            static const bool dbg2 = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && e[0] == '2'; }();
+            il_tdbg = dbg2 ? make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw) : make_image(1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+            for (Image& i : il_ring) i = make_image(nw, nh, VK_FORMAT_R32G32_SFLOAT, rw);
+            il_comp = make_image(nw, nh, VK_FORMAT_R16G16_SFLOAT, rw);
+            il_hist = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+            uint32_t pw = nw, ph = nh;
+            for (Image& i : il_dpyr) { pw = (pw + 1) / 2; ph = (ph + 1) / 2; i = make_image(pw, ph, VK_FORMAT_R32G32_SFLOAT, rw); }
+            if (preset == 2u) for (Image& i : il_lf) i = make_image(2 * ((nw + 7) / 8), (nh + 7) / 8, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+            il_lf_valid = false;
+            for (Image& i : il_depth) i = make_image(nw, nh, VK_FORMAT_R32_SFLOAT, rw);
+        }
+        if (il_slots != slots) {
+            for (auto& a : il_inc) for (uint32_t i = 0; i < kIlSlots; ++i) {
+                if (i < slots && !a[i].handle) a[i] = make_image(nw, nh, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+                else if (i >= slots && a[i].handle) retire(a[i]);
+            }
+            if (slots > il_pyr_slots) {
+                uint32_t pw = nw, ph = nh;
+                for (Image& i : il_pyr) { retire(i); pw = (pw + 1) / 2; ph = (ph + 1) / 2; i = make_image(pw * slots, ph, VK_FORMAT_R16G16B16A16_SFLOAT, rw); }
+                il_pyr_slots = slots;
+            }
+            il_slots = slots; il_valid = false;
+        }
+        if (il_lw != lnw || il_lh != lnh) {
+            if (il_valid && il_lw && il_lh) {   // (a dynamic resolution) last frame's state resampled into this frame's size
+                const uint32_t ow = il_lw, oh = il_lh;
+                init_fresh(cmd);
+                for (uint32_t i = 0; i < il_slots; ++i) il_carry(cmd, kIlCarry16, il_inc[il_cur][i], {ow, oh}, il_inc[il_cur ^ 1u][i], {lnw, lnh});
+                il_cur ^= 1u;
+                il_carry(cmd, kIlCarry16, il_bcur ? il_base2 : il_base, {ow, oh}, il_bcur ? il_base : il_base2, {lnw, lnh});
+                il_bcur ^= 1u;
+                if (il_lf_valid && il_lf[0].handle) {   // (the 1/8 grid's two halves side by side; the second an age: nearest)
+                    const uint32_t og = (ow + 7) / 8, ogh = (oh + 7) / 8, ng = (lnw + 7) / 8, ngh = (lnh + 7) / 8;
+                    il_carry(cmd, kIlCarry16, il_lf[il_lfcur], {og, ogh}, il_lf[il_lfcur ^ 1u], {ng, ngh});
+                    il_carry(cmd, kIlCarry16, il_lf[il_lfcur], {og, ogh}, il_lf[il_lfcur ^ 1u], {ng, ngh}, true, og, ng);
+                    il_lfcur ^= 1u;
+                }
+                if (!il_depth_const && il_depth[0].handle) {
+                    il_carry(cmd, kIlCarryR32, il_depth[il_dcur], {ow, oh}, il_depth[il_dcur ^ 1u], {lnw, lnh}, true);
+                    il_dcur ^= 1u;
+                }
+                if (!il_carried++) nr::logf("[nr] RenoDX stage: Interleaved's state carried into a new frame size (a dynamic resolution)");
+            } else { il_valid = false; il_lf_valid = false; }
+            il_depth_const = false;
+            il_lw = lnw; il_lh = lnh;
+        }
+        init_fresh(cmd);
+    }
+    // Interleaved's program with the Style grade in closed form (renodx_il_ga.spv / renodx_il0_ga.spv), made when a frame
+    // first grades with Style Grade Acceleration on
+    void ensure_il_ga(P program) {
+        if (programs[program].pipeline) return;
+        if (program == kIlGa) load(programs[kIlGa], "il_ga", 96, 0x7Bu);
+        else load(programs[kIl0Ga], "il0_ga", 96, 0x3Bu);
+    }
+    void retire_il() {
+        retire(il_base); retire(il_base2); retire(il_trust); retire(il_tdbg); retire(il_comp); retire(il_hist);
+        for (Image& i : il_lf) retire(i);
+        for (Image& i : il_pyr) retire(i);
+        for (Image& i : il_dpyr) retire(i);
+        for (Image& i : il_depth) retire(i);
+        for (auto& a : il_inc) for (Image& i : a) retire(i);
+        for (Image& i : il_ring) retire(i);
+        il_valid = false; il_slots = 0; il_pyr_slots = 0; il_preset = 0; il_depth_const = false; il_lw = il_lh = 0;
+    }
     // Passes (fast)'s images: the fine part (RG16F: the edit's fine part and the answer's lightness) and the guided
     // filter's quarter-size work images; with `feedback` (the method is Feedback / Hybrid) also the feedback's add and
     // its history, which go when the method is Extrapolation.
-    void ensure_st(VkCommandBuffer cmd, uint32_t nw, uint32_t nh, bool feedback) {
+    void ensure_st(VkCommandBuffer cmd, uint32_t lnw, uint32_t lnh, bool feedback) {
+        const uint32_t nw = capNW, nh = capNH;   // (made at the capacity; the logical size below)
         if (!programs[kStFbIn].pipeline) {
             load(programs[kStFbIn], "st_fb_in", 60); load(programs[kStPrep], "st_prep", 20); load(programs[kStBox], "st_box", 20);
             load(programs[kStApply], "st_apply", 84);
@@ -609,6 +755,17 @@ struct Stage::Impl {
         } else if (!feedback && st_fbadd.handle) {
             for (Image* i : {&st_fbadd, &st_f0[0], &st_f0[1], &st_f1[0], &st_f1[1]}) retire(*i);
             st_valid = false;
+        }
+        if (st_lw != lnw || st_lh != lnh) {
+            if (st_valid && st_lw && st_lh && st_fbadd.handle) {   // (a dynamic resolution) its feedback (quarter grid) resampled
+                const uint32_t ow = (st_lw + 3) / 4, oh = (st_lh + 3) / 4, nw4 = (lnw + 3) / 4, nh4 = (lnh + 3) / 4;
+                init_fresh(cmd);
+                il_carry(cmd, kIlCarry32, st_f0[st_cur], {ow, oh}, st_f0[st_cur ^ 1u], {nw4, nh4});
+                il_carry(cmd, kIlCarry32, st_f1[st_cur], {ow, oh}, st_f1[st_cur ^ 1u], {nw4, nh4});
+                st_cur ^= 1u;
+                if (!st_carried++) nr::logf("[nr] RenoDX stage: Passes (fast)'s feedback carried into a new frame size (a dynamic resolution)");
+            } else st_valid = false;
+            st_lw = lnw; st_lh = lnh;
         }
         init_fresh(cmd);
     }
@@ -694,7 +851,7 @@ struct Stage::Impl {
         fresh.clear();
     }
 
-    void load(Program& p, const std::string& name, uint32_t push_bytes) {
+    void load(Program& p, const std::string& name, uint32_t push_bytes, uint32_t steps = 0) {
         p.name = name;
         const auto code = read_spirv(cfg.shaders + "/renodx_" + name + ".spv");
         p.bindings = reflect(code);
@@ -722,6 +879,21 @@ struct Stage::Impl {
         robustness.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
         if (pipeline_robustness) ci.pNext = &robustness;
         check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline), name.c_str());
+        for (uint32_t k = 0; k < 8; ++k) {   // the steps `steps` names (bit k: step k), specialised
+            if (!(steps >> k & 1u)) continue;
+            const VkSpecializationMapEntry me{0, 0, sizeof(uint32_t)};
+            const VkSpecializationInfo sp{1, &me, sizeof(uint32_t), &k};
+            ci.stage.pSpecializationInfo = &sp;
+            check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &p.steps[k]), name.c_str());
+        }
+    }
+
+    // A program that maps between the frame and the network's grid: with NRSpatialCompression active its _fov build,
+    // whose push constants take the packed layout at `fov_at` (fov_map.hlsli) after its own.
+    void load_fov(Program& p, const std::string& name, uint32_t push_bytes, uint32_t fov_at) {
+        if (!cfg.spatial.active) { load(p, name, push_bytes); return; }
+        load(p, name + "_fov", fov_at + uint32_t(sizeof cfg.spatial.fov));
+        p.fov_at = fov_at;
     }
 
     // One descriptor set of `p` with `views[binding]`; every binding the program declares must be given.
@@ -784,9 +956,11 @@ struct Stage::Impl {
     // and the sets naming them (the linearize's, the commit's, each pass's compose) are this recording's only - a
     // game's image handle can come back for another image once the game frees it - and are freed once the frames in
     // flight are past them, as the retired images are.
-    struct Borrow { nr::gpu::Ticket gpu; VkImageView in{}, out{}, motion{}; VkDescriptorPool pool{}; };
+    // (guide_motion / guide_depth: NRSpatialCompression's views of the game's guides, fov_guides)
+    struct Borrow { nr::gpu::Ticket gpu; VkImageView in{}, out{}, motion{}, depth{}, guide_motion{}, guide_depth{}; VkDescriptorPool pool{}; };
     std::vector<Borrow> borrows;
-    bool in_place_logged = false, motion_logged = false;
+    uint32_t il_depth_mode_said = ~0u;   // the Interleaved depth mode last said in the log
+    bool in_place_logged = false, motion_logged = false, il_depth_logged = false, il_nodepth_logged = false, il_missing_logged = false, fb_missing_logged = false;
     Borrow& borrow_slot() {
         if (borrows.empty()) borrows.resize(66);   // retire()'s 64 recordings, and two
         Borrow& b = nr::gpu::slot(borrows, size_t(recordings % borrows.size()));
@@ -794,11 +968,17 @@ struct Stage::Impl {
         if (b.in) vkDestroyImageView(device, b.in, nullptr);
         if (b.out) vkDestroyImageView(device, b.out, nullptr);
         if (b.motion) vkDestroyImageView(device, b.motion, nullptr);
-        b.in = b.out = b.motion = VK_NULL_HANDLE;
+        if (b.depth) vkDestroyImageView(device, b.depth, nullptr);
+        if (b.guide_motion) vkDestroyImageView(device, b.guide_motion, nullptr);
+        if (b.guide_depth) vkDestroyImageView(device, b.guide_depth, nullptr);
+        b.in = b.out = b.motion = b.depth = b.guide_motion = b.guide_depth = VK_NULL_HANDLE;
         if (!b.pool) {
-            constexpr uint32_t kSets = 16 + 2 * kMaxUnlockedPasses;   // + the HDR frame-as-work0 sets
-            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8 * kSets},
-                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12 * kSets},
+            // (+ Interleaved's: up to 3 sets per slot on a reset frame and 8 slots; a set: 21 sampled and 18 storage images,
+            // preset 1's 26 and 15)
+            constexpr uint32_t kBase = 16 + 2 * kMaxUnlockedPasses, kIlSets = 3 * kIlSlots + 8;   // + the HDR frame-as-work0 sets
+            constexpr uint32_t kSets = kBase + kIlSets;
+            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8 * kBase + 27 * kIlSets},
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12 * kBase + 18 * kIlSets},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * kSets}};
             VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             pi.maxSets = kSets; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
@@ -814,6 +994,116 @@ struct Stage::Impl {
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         VkImageView v{};
         return vkCreateImageView(device, &vi, nullptr, &v) == VK_SUCCESS ? v : VK_NULL_HANDLE;
+    }
+
+    // NRSpatialCompression: the game's motion vectors and depth on the packed grid (renodx_fov_guides.comp) as `out`'s
+    // guides - normalised units of the packed grid (scale 1), regions at the origin. The game's vectors are sampled where
+    // they are when they can be (else their region copied); its depth too, a colour-format depth that cannot be copied
+    // otherwise; a depth-format depth that cannot be sampled is not read (as the network's own input does not read it,
+    // nr_runtime.cpp).
+    // `b`: this recording's borrow slot (the views and the set made here live as long as it does).
+    void fov_guides(VkCommandBuffer cmd, const StageFrame& fr, StageFrame& out, Borrow& b) {
+        const uint32_t W = cfg.width, H = cfg.height, NW = cfg.nr_width, NH = cfg.nr_height;
+        const bool has_motion = fr.motion.image && fr.motion.width && fr.motion.height;
+        const bool has_depth = fr.depth.image && fr.depth.width && fr.depth.height;
+        const VkImageAspectFlags depth_aspects =
+            fr.depth.format == VK_FORMAT_D32_SFLOAT || fr.depth.format == VK_FORMAT_D16_UNORM || fr.depth.format == VK_FORMAT_X8_D24_UNORM_PACK32
+                ? VK_IMAGE_ASPECT_DEPTH_BIT
+            : fr.depth.format == VK_FORMAT_D32_SFLOAT_S8_UINT || fr.depth.format == VK_FORMAT_D24_UNORM_S8_UINT || fr.depth.format == VK_FORMAT_D16_UNORM_S8_UINT
+                ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        const bool depth_colour = depth_aspects == VK_IMAGE_ASPECT_COLOR_BIT;
+        const bool motion_in_place = has_motion && (fr.motion.usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+        const bool depth_in_place = has_depth && (!fr.depth.usage || (fr.depth.usage & VK_IMAGE_USAGE_SAMPLED_BIT));
+        const bool depth_copied = has_depth && !depth_in_place && depth_colour;
+        VkImageView mv = VK_NULL_HANDLE, dv = VK_NULL_HANDLE;
+        uint32_t mbase[2] = {fr.motion_x, fr.motion_y}, dbase[2] = {fr.depth_x, fr.depth_y};
+        // the region of a guide that cannot be sampled where it is, copied to the origin of an image of the stage's
+        const auto copy_region = [&](const ColourFrame& from, uint32_t x, uint32_t y, Image& to) {
+            if (to.w != from.width || to.h != from.height || to.format != from.format) {
+                retire(to);
+                to = make_image(from.width, from.height, from.format, VK_IMAGE_USAGE_SAMPLED_BIT);
+                init_fresh(cmd);
+            }
+            image_barrier(cmd, from.image, from.before, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, from.before_stage,
+                          from.before_access, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            memory_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkImageCopy c{};
+            c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.srcOffset = {int32_t(x), int32_t(y), 0};
+            c.extent = {from.width, from.height, 1};
+            vkCmdCopyImage(cmd, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.handle, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            image_barrier(cmd, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, from.after, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                          from.after_stage, from.after_access);
+            memory_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT);
+        };
+        const auto to_general = [&](const ColourFrame& g, VkImageAspectFlags aspects, bool there) {
+            VkImageMemoryBarrier x{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            x.oldLayout = there ? g.before : VK_IMAGE_LAYOUT_GENERAL; x.newLayout = there ? VK_IMAGE_LAYOUT_GENERAL : g.after;
+            x.srcAccessMask = there ? g.before_access : 0; x.dstAccessMask = there ? VK_ACCESS_SHADER_READ_BIT : g.after_access;
+            x.srcQueueFamilyIndex = x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            x.image = g.image; x.subresourceRange = {aspects, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmd, there ? g.before_stage : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 there ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : g.after_stage, 0, 0, nullptr, 0, nullptr, 1, &x);
+        };
+        if (motion_in_place) {
+            mv = view_of(fr.motion.image, fr.motion.format);
+            b.guide_motion = mv;
+        } else if (has_motion) {
+            copy_region(fr.motion, fr.motion_x, fr.motion_y, motion);
+            mv = motion.view;
+            mbase[0] = mbase[1] = 0;
+        }
+        if (depth_in_place) {
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = fr.depth.image; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fr.depth.format;
+            vi.subresourceRange = {depth_colour ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device, &vi, nullptr, &dv) != VK_SUCCESS) dv = VK_NULL_HANDLE;
+            b.guide_depth = dv;
+        } else if (depth_copied) {
+            copy_region(fr.depth, fr.depth_x, fr.depth_y, fov_depth_src);
+            dv = fov_depth_src.view;
+            dbase[0] = dbase[1] = 0;
+        }
+        if (has_depth && !dv && !fov_said) {
+            fov_said = true;
+            nr::logf("[nr] RenoDX stage: peripheral compression: the game's depth (VkFormat %u) cannot be sampled - the network "
+                     "and Interleaved go without it, as without peripheral compression", unsigned(fr.depth.format));
+        }
+        if (mv && motion_in_place) to_general(fr.motion, VK_IMAGE_ASPECT_COLOR_BIT, true);
+        if (dv && depth_in_place) to_general(fr.depth, depth_aspects, true);
+        struct {
+            uint32_t size[2], frame[2], depth_rect[4], motion_rect[4];
+            float motion_scale[2];
+            uint32_t flags, pad;
+        } push{{NW, NH}, {W, H}, {dbase[0], dbase[1], fr.depth.width, fr.depth.height},
+               {mbase[0], mbase[1], fr.motion.width, fr.motion.height}, {fr.motion_scale_x, fr.motion_scale_y},
+               (dv ? 1u : 0u) | (mv ? 2u : 0u), 0u};
+        static_assert(sizeof push == 64, "renodx_fov_guides.comp's push block before the layout");
+        if (dv || mv) {
+            const std::map<uint32_t, VkImageView> views{{0, dv ? dv : ph16.view}, {1, mv ? mv : ph16.view},
+                                                        {2, fov_motion.view}, {3, fov_depth.view}};
+            dispatch(cmd, kFovGuides, set_for(programs[kFovGuides], views, {}, b.pool), &push, sizeof push,
+                     (NW + 7) / 8, (NH + 7) / 8);
+        }
+        if (mv && motion_in_place) to_general(fr.motion, VK_IMAGE_ASPECT_COLOR_BIT, false);
+        if (dv && depth_in_place) to_general(fr.depth, depth_aspects, false);
+        const auto stage_image = [&](const Image& im) {
+            ColourFrame c;
+            c.image = im.handle; c.format = im.format; c.width = NW; c.height = NH;
+            c.before = c.after = VK_IMAGE_LAYOUT_GENERAL;
+            c.before_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT; c.before_access = VK_ACCESS_SHADER_WRITE_BIT;
+            c.after_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT; c.after_access = VK_ACCESS_SHADER_WRITE_BIT;
+            c.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            return c;
+        };
+        out.motion = mv ? stage_image(fov_motion) : ColourFrame{};
+        out.motion_x = out.motion_y = 0;
+        out.motion_scale_x = out.motion_scale_y = mv ? 1.0f : 0.0f;
+        out.depth = dv ? stage_image(fov_depth) : ColourFrame{};
+        out.depth_x = out.depth_y = 0;
     }
 
     // NR_RENODX_PROF (a measurement aid): a timestamp after every step of the stage, read back a few frames later,
@@ -832,6 +1122,8 @@ struct Stage::Impl {
         std::vector<std::string> order;
         std::map<std::string, std::pair<double, uint32_t>> acc;
     } prof;
+    VkPipeline step_pipeline = VK_NULL_HANDLE;   // the next dispatch's pipeline instead of the program's (a specialised step)
+    std::string mark_name;   // (research NR_IL_PROFMODES: the next dispatches' profiler name instead of the program's)
     void mark(VkCommandBuffer cmd, const std::string& name) {
         if (!prof.on || !prof.pool) return;
         auto& n = prof.names[prof.slot];
@@ -890,11 +1182,18 @@ struct Stage::Impl {
 
     void dispatch(VkCommandBuffer cmd, P p, VkDescriptorSet set, const void* push, uint32_t bytes, uint32_t x, uint32_t y) {
         const Program& pr = programs[p];
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pr.pipeline);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, step_pipeline ? step_pipeline : pr.pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pr.layout, 0, 1, &set, 0, nullptr);
-        vkCmdPushConstants(cmd, pr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, std::min(bytes, pr.push_bytes), push);
+        if (pr.fov_at) {   // NRSpatialCompression: the program's own constants, then the packed layout
+            uint8_t with[256] = {};
+            std::memcpy(with, push, std::min(bytes, pr.fov_at));
+            std::memcpy(with + pr.fov_at, cfg.spatial.fov, sizeof cfg.spatial.fov);
+            vkCmdPushConstants(cmd, pr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pr.push_bytes, with);
+        } else {
+            vkCmdPushConstants(cmd, pr.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, std::min(bytes, pr.push_bytes), push);
+        }
         vkCmdDispatch(cmd, x, y, 1);
-        mark(cmd, pr.name);
+        mark(cmd, mark_name.empty() ? std::string(pr.name) : mark_name);
         // Every dispatch's writes before whatever the next one reads (RenoDX orders them the same way,
         // UAV barrier / storage-to-storage transition after each pass).
         memory_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -948,6 +1247,27 @@ struct Stage::Impl {
             else ++it;
     }
 
+    // (a dynamic resolution) `src` (last frame's state at size `ss`) into `dst` at size `ds`; `half`: the side-by-side layout's
+    // second region (at x = sx / dx)
+    struct Size2 { uint32_t w, h; };
+    void il_carry(VkCommandBuffer cmd, P prog, const Image& src, Size2 ss, const Image& dst, Size2 ds, bool nearest = false,
+                  uint32_t sx = 0, uint32_t dx = 0) {
+        if (!programs[prog].pipeline)
+            load(programs[prog], prog == kIlCarry16 ? "il_carry16f" : prog == kIlCarry32 ? "il_carry32f" : "il_carryr32f", 48);
+        struct { uint32_t src_size[2], dst_size[2], src_base[2], dst_base[2], nearest, pad[3]; } pc{
+            {ss.w, ss.h}, {ds.w, ds.h}, {sx, 0}, {dx, 0}, nearest ? 1u : 0u, {0, 0, 0}};
+        dispatch(cmd, prog, S(prog, {{0, src.view}, {1, dst.view}}), &pc, sizeof pc, (ds.w + 15) / 16, (ds.h + 15) / 16);
+    }
+    // The upsample programs (the network below the frame's extent, or the packed grid), loaded the first time a frame needs them.
+    void ensure_upsample() {
+        if (programs[kUpsample].pipeline) return;
+        const uint32_t v6 = sizeof(V6Constants), lg = sizeof(LegacyConstants);
+        load_fov(programs[kUpsample], "look_upsample", sizeof(look::Constants), 144);
+        // look_upsample folded into the decode (NR_RDX_UP_FUSED=0: apart)
+        static const bool up_fused_off = [] { const char* e = std::getenv("NR_RDX_UP_FUSED"); return e && e[0] == '0'; }();
+        if (!hdr && !up_fused_off) load_fov(programs[kDecodeUpL], "legacy_decode_up", lg, lg);
+        if (hdr && !up_fused_off) load_fov(programs[kResolveCommit6Up], "v6_resolve_commit_up", v6, v6);
+    }
     // The exposure texel's image, (re)made when the game's exposure format changes.
     void ensure_exposure(VkFormat f) {
         if (exposure.handle && exposure.format == f) return;
@@ -959,21 +1279,24 @@ struct Stage::Impl {
     // the state (its meter) stays.
     void ensure_prep() {
         const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-        if (hdr && !work_p.handle) work_p = make_image(cfg.width, cfg.height, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-        if (!hdr && !prep_keep.handle) prep_keep = make_image(cfg.nr_width, cfg.nr_height, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+        // (HDR's work_p is made by its first forward half)
+        if (!hdr && !prep_keep.handle) prep_keep = make_image(capNW, capNH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
         if (prep_state) return;
         make_buffer(16, &prep_state, &prep_state_memory);
         prep_state_fresh = true;
         load(programs[kPrep], "prep", sizeof(PrepPush));
+        // the SDR encode / decode folded into Preprocess (NR_PREP_FUSED=0: apart)
+        static const bool prep_fused_off = [] { const char* e = std::getenv("NR_PREP_FUSED"); return e && e[0] == '0'; }();
+        if (!prep_fused_off) load(programs[kPrepFused], "prep_fused", sizeof(PrepFusedPush));
         if (hdr) {
-            load(programs[kPrepEncode], "prep_encode", 16);
+            load_fov(programs[kPrepEncode], "prep_encode", 16, 16);
             load(programs[kResolve6Prep], "v6_resolve_prep", sizeof(V6PrepConstants));
             load(programs[kResolveCommit6Prep], "v6_resolve_commit_prep", sizeof(V6PrepConstants));
-            load(programs[kReduce6UnshapedPrep], "v6_pedestal_reduce_unshaped_prep", sizeof(V6PrepConstants));
+            load_fov(programs[kReduce6UnshapedPrep], "v6_pedestal_reduce_unshaped_prep", sizeof(V6PrepConstants), 128);
         }
     }
     Image& stack_out(uint32_t pass) { return hdr ? ((pass & 1u) ? work_b : work_a) : ((pass & 1u) ? decoded_alt : decoded); }
-    VkImageView scale_or_work0() const { return units.absolute ? work0.view : scale.view; }
+    VkImageView scale_or_work0() const { return units.absolute ? (work0.view ? work0.view : ph16.view) : scale.view; }
 
     // PassTransferStrength / PassColorStrength: pass 1 is the global pair, passes 2.. their own (4 and later: 4's).
     void strengths(uint32_t pass, float* transfer, float* color) const {
@@ -1004,10 +1327,14 @@ struct Stage::Impl {
     // `borrow`: the recording's borrowed views and pool when the game's motion vectors are read in place
     // (borrow->motion), else null.
     Route run_look(VkCommandBuffer cmd, uint32_t pass, VkImageView ref_view, const look::Settings& ls, bool motion_copied,
-                   const StageFrame& fr, bool reset, const Borrow* borrow, const ComposeDecode* cd = nullptr) {
+                   const StageFrame& fr, bool reset, const Borrow* borrow, const ComposeDecode* cd = nullptr,
+                   bool up_fused = false) {
         const uint32_t W = cfg.width, H = cfg.height, NW = cfg.nr_width, NH = cfg.nr_height;
         Route route;
-        route.transport = up_proxy.handle && look::transport_wanted(ls, NW, NH, W, H);
+        // (up_proxy is made on demand - the transport is wanted below the frame's extent, as when the
+        // constructor made it there; up_fused: the decode makes N'_up itself, no look_upsample)
+        // (NRSpatialCompression: the packed grid always, NRSpatialUpsample bilinear - kFlagFovBilinear below)
+        route.transport = cfg.spatial.active || ((NW < W || NH < H) && look::transport_wanted(ls, NW, NH, W, H));
         route.shaped = look::dispatched(ls, route.transport);
         PassLook& pl = looks[pass];
         bool temporal = route.shaped && ls.stabilize != 0;
@@ -1017,8 +1344,9 @@ struct Stage::Impl {
                 for (int i = 0; i < 2; ++i) { retire(pl.history[i]); retire(pl.history_z[i]); }
         }
         if (!route.shaped) return route;
+        if (!look_out.handle) look_out = make_image(capNW, capNH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
         if (look::bands_wanted(ls) && !band_a.handle) {   // sticky, as RenoDX's workset
-            const uint32_t bw = (NW + 1) / 2, bh = (NH + 1) / 2;
+            const uint32_t bw = (capNW + 1) / 2, bh = (capNH + 1) / 2;
             band_a = make_image(bw, bh, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
             band_b = make_image(bw, bh, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
             band_max_a = make_image(bw, bh, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
@@ -1026,8 +1354,8 @@ struct Stage::Impl {
             if (!programs[kBand].pipeline) load(programs[kBand], "look_band", sizeof(look::Constants));
         }
         if (temporal && !pl.history[0].handle) {
-            for (Image& h : pl.history) h = make_image(NW, NH, VK_FORMAT_R32G32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
-            for (Image& h : pl.history_z) h = make_image(NW, NH, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
+            for (Image& h : pl.history) h = make_image(capNW, capNH, VK_FORMAT_R32G32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
+            for (Image& h : pl.history_z) h = make_image(capNW, capNH, VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT);
             pl.hist = {};
         }
         init_fresh(cmd);
@@ -1061,7 +1389,11 @@ struct Stage::Impl {
         look::Settings shaping = ls;
         if (!temporal) shaping.stabilize = 0;
         look::Constants lc = look::make_constants(shaping, lf);
-        const VkImageView mv = motion.view ? motion.view : original.view;
+        if (cfg.spatial.active && settings.spatial_upsample == 1u) lc.flags |= look::kFlagFovBilinear;   // NRSpatialUpsample
+        // (a dynamic resolution) the history written at another NR size: read through that size (look_compose's Padding)
+        if (temporal && lf.history_valid && pl.hist.w && (pl.hist.w != NW || pl.hist.h != NH))
+            lc.padding = pl.hist.w | (pl.hist.h << 16);
+        const VkImageView mv = motion.view ? motion.view : original.view ? original.view : ph16.view;
         const bool motion_borrowed = borrow && borrow->motion;
         const VkImageView hist_out = temporal ? pl.history[pl.hist.written ^ 1u].view : look_out.view;
         const VkImageView hist_in = temporal ? pl.history[pl.hist.written].view : look_out.view;
@@ -1116,7 +1448,7 @@ struct Stage::Impl {
             dispatch(cmd, kCompose, look_set(kCompose, look_views(neural.view)), &lc, sizeof lc, (NW + 15) / 16,
                      (NH + 15) / 16);
         }
-        if (route.transport) {   // RecordUpsample: P_up and N'_up at the frame's extent
+        if (route.transport && !up_fused) {   // RecordUpsample: P_up and N'_up at the frame's extent
             look::Constants up = lc;
             up.size[0] = W; up.size[1] = H;
             dispatch(cmd, kUpsample, look_set(kUpsample, look_views(look_out.view)), &up, sizeof up, (W + 15) / 16,
@@ -1125,6 +1457,7 @@ struct Stage::Impl {
         if (temporal) {   // FinishLookPass
             pl.hist.written ^= 1u;
             pl.hist.valid = true;
+            pl.hist.w = NW; pl.hist.h = NH;
             pl.hist.whole_edit = whole_edit;
             pl.hist.last_ns = now;
         }
@@ -1177,49 +1510,53 @@ Stage::Stage(const HostDevice& host, const StageConfig& cfg) : impl_(std::make_u
         m.load(m.programs[Impl::kAutoscale], "v6_autoscale", v6);
         m.load(m.programs[Impl::kExposureScale], "v6_exposure_scale", 7 * 4);
         m.load(m.programs[Impl::kCommitExposure], "v6_commit_exposure", v6);
-        m.load(m.programs[Impl::kEncode6], "v6_encode", v6);
+        m.load_fov(m.programs[Impl::kEncode6], "v6_encode", v6, v6);
         m.load(m.programs[Impl::kResolve6], "v6_resolve", v6);
         m.load(m.programs[Impl::kReduce6], "v6_pedestal_reduce", v6);
-        m.load(m.programs[Impl::kReduce6Unshaped], "v6_pedestal_reduce_unshaped", v6);
+        m.load_fov(m.programs[Impl::kReduce6Unshaped], "v6_pedestal_reduce_unshaped", v6, v6);
         m.load(m.programs[Impl::kCommit6], "v6_commit", v6);
         m.load(m.programs[Impl::kResolveCommit6], "v6_resolve_commit", v6);
     } else {
-        m.load(m.programs[Impl::kEncodeL], "legacy_encode", lg);
+        m.load_fov(m.programs[Impl::kEncodeL], "legacy_encode", lg, lg);
         m.load(m.programs[Impl::kDecodeL], "legacy_decode", lg);
         m.load(m.programs[Impl::kReduceL], "legacy_reduce", lg);
-        m.load(m.programs[Impl::kReduceLUnshaped], "legacy_reduce_unshaped", lg);
+        m.load_fov(m.programs[Impl::kReduceLUnshaped], "legacy_reduce_unshaped", lg, lg);
         m.load(m.programs[Impl::kApplyL], "legacy_apply", lg);
-        m.load(m.programs[Impl::kDecodeReduceL], "legacy_decode_reduce", lg);
+        m.load_fov(m.programs[Impl::kDecodeReduceL], "legacy_decode_reduce", lg, lg);
         if (const char* e = std::getenv("NR_RDX_CD"); e && e[0] == '1') m.load(m.programs[Impl::kComposeDecode], "look_compose_decode", sizeof(look::Constants));   // tried, off
     }
-    m.load(m.programs[Impl::kCompose], "look_compose", sizeof(look::Constants));
-    m.load(m.programs[Impl::kDebug], "debug", 5 * sizeof(uint32_t));   // NR Control's debug views (renodx_debug.comp)
-    if (cfg.nr_width < cfg.width || cfg.nr_height < cfg.height)
-        m.load(m.programs[Impl::kUpsample], "look_upsample", sizeof(look::Constants));
+    // (the look's push constants are 35 dwords: the packed layout at byte 144, its float4 boundary)
+    m.load_fov(m.programs[Impl::kCompose], "look_compose", sizeof(look::Constants), 144);
+    m.load_fov(m.programs[Impl::kDebug], "debug", 5 * sizeof(uint32_t), 32);   // NR Control's debug views (renodx_debug.comp)
+    m.capW = std::max(cfg.cap_width, cfg.width); m.capH = std::max(cfg.cap_height, cfg.height);
+    m.capNW = std::max(cfg.cap_nr_width, cfg.nr_width); m.capNH = std::max(cfg.cap_nr_height, cfg.nr_height);
+    if (cfg.nr_width < cfg.width || cfg.nr_height < cfg.height || cfg.spatial.active) m.ensure_upsample();
+    if (cfg.spatial.active) {   // NRSpatialCompression: the game's guides on the packed grid
+        m.load(m.programs[Impl::kFovGuides], "fov_guides", 64 + uint32_t(sizeof cfg.spatial.fov));
+        m.programs[Impl::kFovGuides].fov_at = 64;
+        m.fov_motion = m.make_image(cfg.nr_width, cfg.nr_height, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+        m.fov_depth = m.make_image(cfg.nr_width, cfg.nr_height, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    }
 
     const uint32_t W = cfg.width, H = cfg.height, NW = cfg.nr_width, NH = cfg.nr_height;
     const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     const VkFormat frame = unorm_twin(cfg.frame_format);
-    m.original = m.make_image(W, H, frame, VK_IMAGE_USAGE_SAMPLED_BIT);
+    m.frame_fmt = frame;
     m.decoded_storage = m.storage_capable(frame);
-    m.decoded = m.make_image(W, H, m.decoded_storage ? frame : VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+    m.decoded_fmt = m.decoded_storage ? frame : VK_FORMAT_R16G16B16A16_SFLOAT;
     // Proxy, neural and look output are RGBA16F (dlssnr.hpp 5866, 5885), as are the v6 work surfaces.
-    m.proxy = m.make_image(NW, NH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-    m.neural = m.make_image(NW, NH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-    m.look_out = m.make_image(NW, NH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-    m.block_mean = m.make_image((W + 31) / 32, (H + 31) / 32, VK_FORMAT_R32G32B32A32_SFLOAT, rw);
-    if (NW < W || NH < H) {
-        m.up_proxy = m.make_image(W, H, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-        m.up_neural = m.make_image(W, H, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-    }
+    m.proxy = m.make_image(m.capNW, m.capNH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+    m.neural = m.make_image(m.capNW, m.capNH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+    m.block_mean = m.make_image((m.capW + 31) / 32, (m.capH + 31) / 32, VK_FORMAT_R32G32B32A32_SFLOAT, rw);
+    m.ph16 = m.make_image(1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
     if (m.hdr) {
-        m.work0 = m.make_image(W, H, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-        m.work_a = m.make_image(W, H, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
         m.scale = m.make_image(1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, rw);
         m.commit = m.make_image(1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, rw);
     }
     m.make_buffer(16 * 1024, &m.unread, &m.unread_memory);
     m.looks.resize(1);
+    if (m.capW != W || m.capH != H || m.capNW != NW || m.capNH != NH)
+        nr::logf("[nr] RenoDX stage: made for sizes up to %ux%u (network %ux%u)", m.capW, m.capH, m.capNW, m.capNH);
     nr::logf("[nr] RenoDX stage: %ux%u (network %ux%u), %s, frame format %d%s", W, H, NW, NH,
              m.hdr == 0 ? "SDR (legacy codec)" : m.units.absolute ? "absolute HDR (v6 codec)" : "relative HDR (v6 codec)",
              int(cfg.frame_format), m.decoded_storage ? "" : ", result through RGBA16F and a blit");
@@ -1234,18 +1571,30 @@ Stage::~Stage() {
         if (b.in) vkDestroyImageView(m.device, b.in, nullptr);
         if (b.out) vkDestroyImageView(m.device, b.out, nullptr);
         if (b.motion) vkDestroyImageView(m.device, b.motion, nullptr);
+        if (b.depth) vkDestroyImageView(m.device, b.depth, nullptr);
+        if (b.guide_motion) vkDestroyImageView(m.device, b.guide_motion, nullptr);
+        if (b.guide_depth) vkDestroyImageView(m.device, b.guide_depth, nullptr);
         if (b.pool) vkDestroyDescriptorPool(m.device, b.pool, nullptr);
     }
     for (Image* im : {&m.original, &m.work0, &m.work_a, &m.work_b, &m.proxy, &m.neural, &m.look_out, &m.decoded,
                       &m.decoded_alt, &m.block_mean, &m.scale, &m.commit, &m.motion, &m.exposure, &m.up_proxy,
-                      &m.up_neural, &m.band_a, &m.band_b, &m.band_max_a, &m.band_max_b, &m.work_p, &m.prep_keep})
+                      &m.up_neural, &m.band_a, &m.band_b, &m.band_max_a, &m.band_max_b, &m.work_p, &m.prep_keep, &m.ph16,
+                      &m.fov_motion, &m.fov_depth, &m.fov_depth_src})
         m.destroy(*im);
     for (Image* im : {&m.st_fineh, &m.st_fbadd, &m.st_d0, &m.st_d1, &m.st_t0, &m.st_t1, &m.st_g0, &m.st_g1, &m.st_f0[0], &m.st_f0[1], &m.st_f1[0], &m.st_f1[1]}) m.destroy(*im);
+    m.destroy(m.il_hist); m.destroy(m.il_base2); m.destroy(m.il_trust); m.destroy(m.il_tdbg);
+    for (auto& i : m.il_lf) m.destroy(i);
+    for (auto& i : m.il_pyr) m.destroy(i);
+    for (auto& i : m.il_dpyr) m.destroy(i);
+    for (auto& i : m.il_depth) m.destroy(i);
+    for (Image* im : {&m.il_base, &m.il_comp, &m.il_ring[0], &m.il_ring[1], &m.il_ring[2]}) m.destroy(*im);
+    for (auto& a : m.il_inc) for (Image& im : a) m.destroy(im);
     for (auto& pl : m.looks)
         for (int i = 0; i < 2; ++i) { m.destroy(pl.history[i]); m.destroy(pl.history_z[i]); }
     for (auto& r : m.retired) m.destroy(r.second);
     for (Program& p : m.programs) {
         if (p.pipeline) vkDestroyPipeline(m.device, p.pipeline, nullptr);
+        for (VkPipeline q : p.steps) if (q) vkDestroyPipeline(m.device, q, nullptr);
         if (p.module) vkDestroyShaderModule(m.device, p.module, nullptr);
         if (p.layout) vkDestroyPipelineLayout(m.device, p.layout, nullptr);
         if (p.dsl) vkDestroyDescriptorSetLayout(m.device, p.dsl, nullptr);
@@ -1267,7 +1616,8 @@ bool history_settings_differ(const Settings& a, const Settings& b) {
            std::memcmp(a.fast_passes, b.fast_passes, sizeof a.fast_passes) != 0 ||
            std::memcmp(a.fast_halo_limit, b.fast_halo_limit, sizeof a.fast_halo_limit) != 0 ||
            std::memcmp(a.fast_fine, b.fast_fine, sizeof a.fast_fine) != 0 ||
-           a.fast_edit_strength != b.fast_edit_strength ||
+           a.fast_edit_strength != b.fast_edit_strength || a.fast_interleaved_passes != b.fast_interleaved_passes ||
+           a.fast_interleaved_preset != b.fast_interleaved_preset ||
            a.auto_mask != b.auto_mask || a.chained_history != b.chained_history || a.codec_mode != b.codec_mode ||
            a.depth_mode != b.depth_mode || a.feed_mode != b.feed_mode || a.intensity != b.intensity ||
            a.local_structure != b.local_structure || a.local_tone != b.local_tone ||
@@ -1304,6 +1654,8 @@ void Stage::set(const Settings& s) {
 }
 
 uint8_t Stage::hdr_mode() const { return impl_->hdr; }
+Stage::NetworkMotion Stage::network_motion() const { return impl_->network_motion; }
+
 Stage::Facts Stage::facts() const {
     Facts f = impl_->facts;
     if (impl_->probe_mapped && f.hdr_mode && !f.absolute) {
@@ -1325,7 +1677,103 @@ void working_resolution(const Settings& s, uint32_t rw, uint32_t rh, uint32_t gw
     }
 }
 
+SpatialLayout spatial_layout(const Settings& s, uint32_t W, uint32_t H, uint32_t ow, uint32_t oh) {
+    namespace sd = nr::wilsjo2::spatial_detail;
+    SpatialLayout l;
+    const auto value = [](float v, float d) { return std::isfinite(v) ? v : d; };
+    // each axis's values within their ranges (the band inside the frame and its work area, the shift within what the
+    // sides leave)
+    float c[2], w[2], o[2], h[2];
+    for (int i = 0; i < 2; ++i) {
+        w[i] = std::clamp(value(s.spatial_work[i], 90.f), 25.f, 100.f);
+        c[i] = std::clamp(value(s.spatial_centre[i], 80.f), 1.f, w[i] - 1.f);
+        const float max_offset = std::max(0.f, (100.f - c[i]) * 0.5f - 0.5f);
+        o[i] = std::clamp(value(s.spatial_offset[i], 0.f), -max_offset, max_offset);
+        float lo = 0.f, hi = 0.f;
+        sd::shift_limits(c[i] * 0.01f, w[i] * 0.01f, o[i] * 0.01f, &lo, &hi);
+        h[i] = std::clamp(value(s.spatial_shift[i], 0.f), lo, hi);
+    }
+    char sig[256];
+    std::snprintf(sig, sizeof sig, "%d %g %g %g %g %g %g %g %g %u %u %u %u", s.spatial ? 1 : 0, double(c[0]), double(c[1]),
+                  double(w[0]), double(w[1]), double(o[0]), double(o[1]), double(h[0]), double(h[1]), W, H, ow, oh);
+    l.signature = sig;
+    if (!s.spatial || W < 2 || H < 2 || ow == 0 || oh == 0 || (w[0] >= 100.f && w[1] >= 100.f)) return l;
+    const uint32_t N[2] = {W, H}, O[2] = {std::min(ow, W), std::min(oh, H)};
+    nr::wilsjo2::SpatialAxis a[2];
+    uint32_t M[2];
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t R = sd::even_extent(N[i], double(w[i]) * .01);
+        M[i] = std::min(R, sd::even_extent(N[i], double(O[i]) / double(N[i]) * double(w[i]) * .01));
+        // every side with periphery keeps at least one pixel of the work extent: a shift that took a side's whole share
+        // (or the band's whole-pixel placement at the working scale 1) is pulled back by what is missing
+        float shift = h[i];
+        for (int tries = 0; tries < 3; ++tries) {
+            a[i] = sd::build_axis(float(N[i]), float(R), float(M[i]), c[i] * 0.01f, o[i] * 0.01f, shift * 0.01f);
+            const float short0 = a[i].periphery[0] > 0.f ? 1.f - a[i].allotted[0] : 0.f;
+            const float short1 = a[i].periphery[1] > 0.f ? 1.f - a[i].allotted[1] : 0.f;
+            if (short0 <= 0.f && short1 <= 0.f) break;
+            shift += (short1 > 0.f ? short1 : 0.f) * 100.f / float(N[i]) - (short0 > 0.f ? short0 : 0.f) * 100.f / float(N[i]);
+        }
+        for (int side = 0; side < 2; ++side)
+            if (a[i].periphery[side] > 0.f && !(a[i].allotted[side] > 0.f)) return l;   // (a frame too small for the band)
+    }
+    const float fov[24] = {
+        a[0].band_centre, a[1].band_centre, a[0].work_centre, a[1].work_centre,
+        a[0].half_span[0], a[1].half_span[0], a[0].half_span[1], a[1].half_span[1],
+        a[0].centre_frac[0], a[1].centre_frac[0], a[0].centre_frac[1], a[1].centre_frac[1],
+        a[0].work_frac[0], a[1].work_frac[0], a[0].work_frac[1], a[1].work_frac[1],
+        a[0].compression[0], a[1].compression[0], a[0].compression[1], a[1].compression[1],
+        a[0].scale, a[1].scale, 0.f, 0.f};
+    std::memcpy(l.fov, fov, sizeof fov);
+    l.model_w = M[0];
+    l.model_h = M[1];
+    l.active = true;
+    return l;
+}
+
+bool Stage::resize(uint32_t width, uint32_t height, uint32_t nr_width, uint32_t nr_height) {
+    Impl& m = *impl_;
+    if (width == m.cfg.width && height == m.cfg.height && nr_width == m.cfg.nr_width && nr_height == m.cfg.nr_height) return true;
+    if (m.cfg.spatial.active || !width || !height || !nr_width || !nr_height || width > m.capW || height > m.capH ||
+        nr_width > m.capNW || nr_height > m.capNH)
+        return false;
+    m.cfg.width = width; m.cfg.height = height; m.cfg.nr_width = nr_width; m.cfg.nr_height = nr_height;
+    if (nr_width < width || nr_height < height) m.ensure_upsample();
+    return true;
+}
+
 uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network& network) {
+    return record_impl(cmd, fr, network, {});
+}
+
+uint32_t Stage::record_split(VkCommandBuffer cmd, const StageFrame& fr, const Network& network,
+                             const Continuation& continuation) {
+    return record_impl(cmd, fr, network, continuation);
+}
+
+void Stage::touch_submission() { impl_->gpu_uses.touch(); }
+
+uint32_t Stage::record_impl(VkCommandBuffer cmd, const StageFrame& fr_in, const Network& network,
+                            const Continuation& continuation) {
+    // NRSpatialCompression: the frame with the game's guides on the packed grid (made below, once NR runs) - every reader
+    // at the network's extent (the network, Interleaved, Feedback / Hybrid, Detail stability) takes them as the frame's
+    const bool spatial = impl_->cfg.spatial.active;
+    StageFrame packed_frame;
+    if (spatial) packed_frame = fr_in;
+    const StageFrame& fr = spatial ? packed_frame : fr_in;
+    const auto invoke_network = [&](uint32_t pass, const ColourFrame& proxy, const ColourFrame& neural, bool reset) {
+        if (spatial) {   // the network's own guides on the packed grid too (Interleaved may have set its vectors)
+            Stage::NetworkMotion& nm = impl_->network_motion;
+            if (!nm.use && fr.motion.image) { nm.use = true; nm.motion = fr.motion; }
+            nm.depth = fr.depth;
+        }
+        network(pass, proxy, neural, reset);
+        if (continuation) {
+            const VkCommandBuffer next = continuation(cmd);
+            if (!next) throw std::invalid_argument("split NR stage has no continuation command buffer");
+            cmd = next;
+        }
+    };
     Impl& m = *impl_;
     m.gpu_uses.touch();
     ++m.recordings;
@@ -1369,8 +1817,8 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     // The stack's own images and look histories, as this frame's depth needs them.
     if (passes > 1) {
         const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-        if (m.hdr && !m.work_b.handle) m.work_b = m.make_image(W, H, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
-        if (!m.hdr && !m.decoded_alt.handle) m.decoded_alt = m.make_image(W, H, m.decoded.format, rw);
+        if (m.hdr && !m.work_b.handle) m.work_b = m.make_image(m.capW, m.capH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+        if (!m.hdr && !m.decoded_alt.handle) m.decoded_alt = m.make_image(m.capW, m.capH, m.decoded_fmt, rw);
     } else if (m.work_b.handle || m.decoded_alt.handle) {   // one pass: the stack's images go
         m.retire(m.work_b);
         m.retire(m.decoded_alt);
@@ -1387,7 +1835,8 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     m.init_fresh(cmd);
 
     {
-        const bool area = s.look_upsample == look::kUpsampleAreaInput;
+        // (NRSpatialCompression: its SDR input is always by area - NRLookUpsample does not apply)
+        const bool area = spatial || s.look_upsample == look::kUpsampleAreaInput;
         if (m.area_known && area != m.area_input) m.history_reset = true;
         m.area_input = area; m.area_known = true;
     }
@@ -1431,6 +1880,8 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     m.prep_last = pp;
     const bool prep_exposure = m.prep_on && pp.exposure != 0;
     m.facts = Stage::Facts{};
+    m.facts.spatial = spatial;
+    m.facts.nr_width = NW; m.facts.nr_height = NH;
     m.facts.hdr_mode = m.hdr;
     m.facts.absolute = m.units.absolute;
     m.facts.prep_exposure = prep_exposure;
@@ -1469,6 +1920,7 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     // Preprocess's forward half (HDR): the pass's running image -> work_p, its meter first on the frame (work0).
     const auto prep_forward_hdr = [&](const Image& from, bool meter) {
         PrepPush pp_push = m.prep_push;
+        m.ensure(cmd, m.work_p, m.capW, m.capH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
         const VkDescriptorSet set = m.S(Impl::kPrep, {{1, from.view}, {2, m.work_p.view}, {3, m.work_p.view},
                                                       {4, prep_scale}}, prep_state);
         if (meter && pp.exposure == 1) m.dispatch(cmd, Impl::kPrep, set, &pp_push, sizeof pp_push, 1, 1);
@@ -1489,9 +1941,9 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     const bool sdr_inplace = !m.hdr && passes == 1 && !sdr_inplace_off;
     if (m.hdr || sdr_inplace) {
         const bool out_ok = m.decoded_storage && (fr.output.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
-                            fr.output.format == m.decoded.format && fr.output.width == W && fr.output.height == H;
+                            fr.output.format == m.decoded_fmt && fr.output.width == W && fr.output.height == H;
         const bool in_ok = (!same || out_ok) && (fr.colour.usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-                           fr.colour.format == m.original.format && fr.colour.width == W && fr.colour.height == H;
+                           fr.colour.format == m.frame_fmt && fr.colour.width == W && fr.colour.height == H;
         if (in_ok || out_ok) {
             borrow = &m.borrow_slot();
             // the output's view first - the frame that is also the output is read in place
@@ -1499,6 +1951,10 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
             if (out_ok) borrow->out = m.view_of(fr.output.image, fr.output.format);
             if (in_ok && (!same || borrow->out)) borrow->in = m.view_of(fr.colour.image, fr.colour.format);
         }
+    }
+    if (spatial) {   // the game's guides on the packed grid, before anything reads them (the frame's from here on)
+        if (!borrow) borrow = &m.borrow_slot();
+        m.fov_guides(cmd, fr_in, packed_frame, *borrow);
     }
     const bool read_in_place = borrow && borrow->in;
     const bool store_in_place = borrow && borrow->out;
@@ -1513,7 +1969,9 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     float t0 = 0.f, c0 = 0.f;
     m.strengths(0, &t0, &c0);
     const bool w0_format = fr.colour.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-                           (fr.colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && (t0 > 0.f || c0 > 0.f));
+                           ((fr.colour.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                             fr.colour.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) &&
+                            (t0 > 0.f || c0 > 0.f));
     // (Preprocess's forward binds work0 as an rgba16f storage image - with Preprocess on, only an RGBA16F
     // frame with storage usage stands in for it)
     const bool w0_prep_ok = !m.prep_on || (fr.colour.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
@@ -1523,6 +1981,7 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     Image frame_w0;
     if (w0_frame) {
         frame_w0 = m.work0;
+        frame_w0.w = W; frame_w0.h = H; frame_w0.format = VK_FORMAT_R16G16B16A16_SFLOAT;
         frame_w0.handle = fr.colour.image; frame_w0.memory = VK_NULL_HANDLE; frame_w0.view = borrow->in;
         m.borrowed_w0 = borrow->in; m.borrowed_pool = borrow->pool;
         if (!m.w0_logged) { m.w0_logged = true; nr::logf("[nr] RenoDX stage: the linear frame read as it is (no linearize)"); }
@@ -1551,6 +2010,14 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     static const bool fuse_off = [] { const char* e = std::getenv("NR_RENODX_FUSE"); return e && e[0] == '0'; }();
     const bool fuse = v6 && !fuse_off && !frame_pedestal_removal(s, m.hdr, m.units);
     bool fused = false;
+    {   // the images this recording's path writes or reads, made the first time one needs them
+        const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        if (!read_in_place) m.ensure(cmd, m.original, m.capW, m.capH, m.frame_fmt, VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!store_in_place || (!m.hdr && passes > 1)) m.ensure(cmd, m.decoded, m.capW, m.capH, m.decoded_fmt, rw);
+        if (m.hdr && !w0_frame) m.ensure(cmd, m.work0, m.capW, m.capH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+        if (m.hdr && (passes > 1 || !fuse || !(t0 > 0.f || c0 > 0.f)))
+            m.ensure(cmd, m.work_a, m.capW, m.capH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+    }
     if (read_in_place) {
         Impl::image_barrier(cmd, fr.colour.image, fr.colour.before, VK_IMAGE_LAYOUT_GENERAL, fr.colour.before_stage,
                             fr.colour.before_access, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1675,23 +2142,63 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     // onto that image with its own strengths; the next pass takes the result.
     const bool have_motion = fr.motion.image && fr.motion.width && fr.motion.height;
     const look::Settings ls = look::snapshot(s, fr.after_upscale && have_motion);
+    // SDR without the black-level restore: the decode makes N'_up itself (legacy_decode_up) - no look_upsample,
+    // no P_up / N'_up images
+    // (NRSpatialCompression: the packed grid is always carried back by the transport, NRSpatialUpsample's - its bilinear
+    // one apart from the decode)
+    const bool transport_now = spatial || ((NW < W || NH < H) && look::transport_wanted(ls, NW, NH, W, H));
+    const bool up_fused = transport_now && !(s.debug_view >= 1u && s.debug_view <= 3u) &&
+        !(spatial && s.spatial_upsample == 1u) &&
+        (m.hdr ? m.programs[Impl::kResolveCommit6Up].pipeline && fuse && passes == 1 && !prep_resolve
+               : m.programs[Impl::kDecodeUpL].pipeline && !(s.codec_mode != 0u && s.sdr_black_restore != 0u));
+    if (transport_now && !up_fused) {   // P_up / N'_up when first wanted
+        const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        m.ensure(cmd, m.up_proxy, m.capW, m.capH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+        m.ensure(cmd, m.up_neural, m.capW, m.capH, VK_FORMAT_R16G16B16A16_SFLOAT, rw);
+    }
     bool motion_copied = false;
     // Read in place where the game's image stays in GENERAL and can be sampled (the compose reads it at the region's
     // base); else the vectors' region, copied to the origin of an image of its own (once a frame, every pass reads it).
     // Edit strength (method 3) runs at any strength but 1 (its own slider; Passes (fast) is not its)
-    const uint32_t fast_slot = std::min(s.fast_method, 2u);   // the chosen method's own settings (Edit strength: none)
-    const bool fast = s.passes_mode == 1u && (s.fast_method == 3u ? s.fast_edit_strength != 1.f : s.fast_passes[fast_slot] > 1.f);
+    // Interleaved (method 0) needs the motion vectors (it moves each pass's increment along them): without them it does
+    // not run - one network pass, and NR Control says why (no other method in its place)
     const bool fast_motion = have_motion && fr.fast_motion_available;
-    const bool fast_history = s.fast_method == 1u || s.fast_method == 2u;   // Feedback / Hybrid (Edit strength: none)
-    const bool fast_feedback = fast && fast_history && fast_motion;
-    m.facts.fast_passes = s.passes_mode == 1u ? (s.fast_method == 3u ? s.fast_edit_strength : s.fast_passes[fast_slot]) : 0.f;
+    const uint32_t il_n = std::clamp(s.fast_interleaved_passes, 2u, Impl::kIlSlots);
+    const bool il_chosen = s.passes_mode == 1u && s.fast_method == 0u;
+    const bool il_on = il_chosen && fast_motion;
+    // Interleaved's preset: 1 = 0.0.8.4's method, 2 = the later one (research NR_IL_PRESET=1|2 over the setting)
+    static const uint32_t il_preset_env = [] { const char* e = std::getenv("NR_IL_PRESET"); return e && (e[0] == '1' || e[0] == '2') ? uint32_t(e[0] - '0') : 0u; }();
+    const uint32_t il_preset = il_preset_env ? il_preset_env : s.fast_interleaved_preset == 1u || s.fast_interleaved_preset == 2u ? s.fast_interleaved_preset : fast::kDefaultInterleavedPreset;
+    const uint32_t fast_slot = s.fast_method == 0u ? 0u : s.fast_method == 4u ? 2u : s.fast_method - 1u;   // the chosen method's own settings (Edit strength: none)
+    // Feedback / Hybrid need the motion vectors too: without them they do not run either (one network pass, said)
+    const bool fast_history = s.fast_method == 2u || s.fast_method == 3u;   // Feedback / Hybrid (Edit strength: none)
+    const bool fb_missing = s.passes_mode == 1u && fast_history && !fast_motion;
+    const bool fast = s.passes_mode == 1u && !il_chosen && !fb_missing &&
+                      (s.fast_method == 4u ? s.fast_edit_strength != 1.f : s.fast_passes[fast_slot] > 1.f);
+    const bool fast_feedback = fast && fast_history;
+    m.facts.fast_passes = s.passes_mode == 1u ? (s.fast_method == 4u ? s.fast_edit_strength : s.fast_method == 0u ? (il_on ? float(il_n) : 0.f) : fb_missing ? 0.f : s.fast_passes[fast_slot]) : 0.f;
     m.facts.motion = fast_motion;
-    m.facts.fast_fallback = fast && fast_history && !fast_motion;
+    m.facts.fast_fallback = fb_missing;
+    if (fb_missing && !m.fb_missing_logged) {
+        m.fb_missing_logged = true;
+        nr::logf("[nr] RenoDX stage: Passes (fast) Feedback / Hybrid cannot run: no motion vectors (one network pass)");
+    } else if (!fb_missing) {
+        m.fb_missing_logged = false;
+    }
+    m.facts.il_missing = il_chosen && !il_on ? 1u : 0u;
+    if (il_chosen && !il_on && !m.il_missing_logged) {
+        m.il_missing_logged = true;
+        nr::logf("[nr] RenoDX stage: Passes (fast) Interleaved cannot run: no motion vectors (one network pass)");
+    } else if (il_on) {
+        m.il_missing_logged = false;
+    }
+    m.facts.interleaved = il_on;
+    if (!il_on && m.il_slots) m.retire_il();
     if (!fast) {
         for (Image* im : {&m.st_fineh, &m.st_fbadd, &m.st_d0, &m.st_d1, &m.st_t0, &m.st_t1, &m.st_g0, &m.st_g1, &m.st_f0[0], &m.st_f0[1], &m.st_f1[0], &m.st_f1[1]}) m.retire(*im);
         m.st_valid = false;
     }
-    const bool motion_wanted = (ls.stabilize == 2u && have_motion && look::dispatched(ls, false)) || fast_feedback;
+    const bool motion_wanted = (ls.stabilize == 2u && have_motion && look::dispatched(ls, false)) || fast_feedback || il_on;
     if (motion_wanted && fr.motion.before == VK_IMAGE_LAYOUT_GENERAL && fr.motion.after == VK_IMAGE_LAYOUT_GENERAL &&
         (fr.motion.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
         if (!borrow) borrow = &m.borrow_slot();
@@ -1703,7 +2210,7 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
         }
     }
     if (motion_wanted && !motion_copied) {
-        if (m.motion.w != fr.motion.width || m.motion.h != fr.motion.height || m.motion.format != fr.motion.format) {
+        if (m.motion.w < fr.motion.width || m.motion.h < fr.motion.height || m.motion.format != fr.motion.format) {
             m.retire(m.motion);
             m.motion = m.make_image(fr.motion.width, fr.motion.height, fr.motion.format, VK_IMAGE_USAGE_SAMPLED_BIT);
             m.init_fresh(cmd);
@@ -1731,6 +2238,7 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     m.recreate = false;
     ColourFrame p;
     p.image = m.proxy.handle; p.format = m.proxy.format; p.width = NW; p.height = NH;
+    p.image_width = m.proxy.w; p.image_height = m.proxy.h;
     p.before = p.after = VK_IMAGE_LAYOUT_GENERAL;
     p.before_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT; p.before_access = VK_ACCESS_SHADER_WRITE_BIT;
     p.after_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT; p.after_access = VK_ACCESS_SHADER_READ_BIT;
@@ -1743,6 +2251,13 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
     uint32_t ran = 0;
     float final_transfer = 0.f, final_color = 0.f;
     bool final_shaped = false;
+    // SDR Preprocess (APART) at the frame's extent, the frame in place, no look shaping, black-level restore, debug
+    // view or Passes (fast): RenoDX's encode and Preprocess's forward in one pass (renodx_prep_fused mode 3), its back
+    // and RenoDX's decode in one (mode 4) - the proxy read back and the answer's round trip through the neural image go
+    static const bool prep_recompute = [] { const char* e = std::getenv("NR_PREP_RECOMP"); return e && e[0] == '1'; }();
+    const bool prep_fused = !m.hdr && m.prep_on && prep_apart && sdr_inplace && read_in_place && store_in_place &&
+        passes == 1 && NW == W && NH == H && !look::dispatched(ls, false) && !(s.codec_mode != 0u && s.sdr_black_restore != 0u) &&
+        !(s.debug_view >= 1u && s.debug_view <= 3u) && !fast && !il_on && !prep_recompute && m.programs[Impl::kPrepFused].pipeline;
     for (uint32_t k = 0; k < passes; ++k) {
         float transfer = 1.f, color = 1.f;
         m.strengths(k, &transfer, &color);
@@ -1786,13 +2301,26 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
             c.paper_white_scale = s.paper_white_scale; c.transfer_strength = transfer; c.color_strength = color;
             c.hdr = 0; c.diffuse_white_nits = s.diffuse_white_nits;
             // NRLookUpsample 3 (area input) feeds the network the area mean instead of a point, where the edit is
-            // carried back by the transport (RenoDX sets it after the shared bind, dword 16).
-            if (ls.upsample == look::kUpsampleAreaInput && m.up_proxy.handle && look::transport_wanted(ls, NW, NH, W, H))
+            // carried back by the transport (RenoDX sets it after the shared bind, dword 16). NRSpatialCompression: always
+            // (its compressed periphery would alias point by point; in the band at the working scale 1 one pixel either way)
+            if (spatial || (ls.upsample == look::kUpsampleAreaInput && (NW < W || NH < H) &&
+                            look::transport_wanted(ls, NW, NH, W, H)))
                 c.padding[0] = look::kAreaEncode;
+            if (prep_fused) {   // renodx_prep_fused - the meter on the frame, then the encode and the forward half
+                PrepFusedPush fp{m.prep_push, color};
+                fp.p.flags |= kPrepApart;
+                const VkDescriptorSet set = m.set_for(m.programs[Impl::kPrepFused],
+                    {{1, m.proxy.view}, {2, m.prep_keep.view}, {3, m.neural.view}, {4, prep_scale}, {5, ref_view},
+                     {6, borrow->out}}, prep_state, borrow->pool);
+                if (k == 0 && pp.exposure == 1) m.dispatch(cmd, Impl::kPrepFused, set, &fp, sizeof fp, 1, 1);
+                fp.p.mode = 3;
+                m.dispatch(cmd, Impl::kPrepFused, set, &fp, sizeof fp, nx, ny);
+            } else {
             m.dispatch(cmd, Impl::kEncodeL,
                        SR(Impl::kEncodeL, {{0, ref_view}, {1, ref_view}, {2, ref_view}, {3, ref_view}, {4, m.proxy.view}}),
                        &c, sizeof c, nx, ny);
-            if (m.prep_on) {   // the network's input in place, P kept (renodx_prep.comp mode 1); the meter once a frame
+            }
+            if (m.prep_on && !prep_fused) {   // the network's input in place, P kept (renodx_prep.comp mode 1); the meter once a frame
                 // the network's input into prep_keep, the proxy left as P - nothing kept or put back
                 PrepPush pp_push = m.prep_push;
                 if (prep_apart) pp_push.flags |= kPrepApart;
@@ -1805,7 +2333,7 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
         }
         // Work in the input the network actually reads, including SDR Preprocess APART.
         const VkImageView fast_input = prep_apart ? m.prep_keep.view : m.proxy.view;
-        const float nfast = std::clamp(s.fast_passes[fast_slot], 1.f, 8.f);
+        const float nfast = s.fast_method == 0u ? float(il_n) : std::clamp(s.fast_passes[fast_slot], 1.f, 8.f);
         const uint32_t segment = std::min(uint32_t(nfast), 3u) - 1u;
         const float kt[] = {1.f, 1.77f, 2.36f, 2.94f}, wt[] = {0.f, 0.5f, 0.67f, 0.75f};
         const float part = nfast - float(segment + 1u);
@@ -1828,7 +2356,256 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
         const bool reset = reset_all || (k > 0 && !s.chained_history);
         p.image = prep_apart ? m.prep_keep.handle : m.proxy.handle;
         m.mark(cmd, "before-network");
-        network(k, p, n, reset);
+        // The motion vectors as Interleaved reads them: in place or the stage's copy, the region's
+        // base, normalised units to the network's pixels.
+        const bool mv_borrowed = borrow && borrow->motion;
+        const VkImageView mv_view = !motion_copied ? VK_NULL_HANDLE : mv_borrowed ? borrow->motion : m.motion.view;
+        const uint32_t mv_base[2] = {mv_borrowed ? fr.motion_x : 0u, mv_borrowed ? fr.motion_y : 0u};
+        const float mv_scale[2] = {fr.motion_scale_x * float(NW), fr.motion_scale_y * float(NH)};
+        // (a set naming a borrowed view - the game's vectors, or Interleaved's view of the game's depth, made every
+        // frame - is this recording's only: the set cache keys on view handles, and a freed view's handle comes back for
+        // a later frame's view; a cached set then read another frame's depth guide copy)
+        const auto set_of = [&](Impl::P prog, const std::map<uint32_t, VkImageView>& v) {
+            return mv_borrowed || (borrow && borrow->depth) ? m.set_for(m.programs[prog], v, {}, borrow->pool) : m.S(prog, v);
+        };
+        const auto after_network = [&] {
+            Impl::memory_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                                     VK_ACCESS_TRANSFER_WRITE_BIT);
+        };
+        if (il_on && mv_view) {
+            // Both presets share the original input/history path; preset2 stabilizes the displayed result.
+            // Passes (fast) Interleaved: one slot a frame (every slot, in order, on a reset = legacy N), its input the
+            // frame + the earlier slots' moved increments, the answer the frame + every increment.
+            m.ensure_il(cmd, NW, NH, il_n, il_preset);
+            const bool stable = il_preset == 2u;
+            auto il_program = stable ? Impl::kIl : Impl::kIl0;
+            // each slot's network reads a history one frame old, made from last frame's increments (NR_IL_HIST=0, research:
+            // its own history, several frames old, moved by the composed vectors)
+            static const bool il_fresh_history = [] { const char* e = std::getenv("NR_IL_HIST"); return !(e && e[0] == '0'); }();
+            // The anti-ghost set (on; NR_IL_ANTIGHOST=0 turns it off, NR_IL_VTRUST / BOX / FILL / DEPTH=0 one part): moved
+            // increments are not used where they belong to something else now - disocclusion by the vectors and by the
+            // game's depth (FSR2/3), the picture they were made on gone from the neighbourhood (FSR2's history box) - and
+            // are filled from their usable surroundings (push-pull, as frame interpolation fills its holes).
+            static const bool il_ag = [] { const char* e = std::getenv("NR_IL_ANTIGHOST"); return !(e && e[0] == '0'); }();
+            const auto il_switch = [](const char* name) { const char* e = std::getenv(name); return e && e[0] ? e[0] != '0' : il_ag; };
+            // NR_IL_JUDGE=k0,k1 (research): the network's own new increment for this slot against its moved old one - where they
+            // disagree (relative difference k0..k1) the other slots' moved increments are not used
+            static const std::pair<bool, std::pair<float, float>> il_judge = [] {
+                const char* e = std::getenv("NR_IL_JUDGE"); float a = 0.6f, b = 1.2f;
+                if (!e || !e[0] || e[0] == '0') {
+                    const char* x = std::getenv("NR_IL_BOX"); a = 0.02f; b = 0.06f;   // (NR_IL_BOX=k0,k1: its range)
+                    if (x && x[0] && x[0] != '0' && std::sscanf(x, "%f,%f", &a, &b) != 2) { a = 0.02f; b = 0.06f; }
+                    return std::make_pair(false, std::make_pair(a, b));
+                }
+                std::sscanf(e, "%f,%f", &a, &b); return std::make_pair(true, std::make_pair(a, b)); }();
+            // The game's depth for the disocclusion check (1, 2) and vector dilation (1, 3): NRFastInterleavedDepthDisocclusion picks
+            // 1 (on, 0.0.9's) or 3 (off); NR_IL_DEPTH (research) overrides it
+            static const int il_depth_env = [] { const char* e = std::getenv("NR_IL_DEPTH"); return e && e[0] ? std::atoi(e) : -1; }();
+            const uint32_t il_depth_mode = il_depth_env >= 0 ? uint32_t(il_depth_env) : !il_ag ? 0u : s.fast_interleaved_depth_disocclusion ? 1u : 3u;
+            if (il_depth_mode != m.il_depth_mode_said) {   // (the switch, live: said once each time it changes)
+                m.il_depth_mode_said = il_depth_mode;
+                nr::logf("[nr] RenoDX stage: Interleaved depth disocclusion check %s (depth mode %u%s)",
+                         il_depth_mode == 1u || il_depth_mode == 2u ? "on" : "off", unsigned(il_depth_mode),
+                         il_depth_env >= 0 ? ", NR_IL_DEPTH" : "");
+            }
+            VkImageView depth_view = VK_NULL_HANDLE;
+            const VkImageAspectFlags depth_aspects =
+                fr.depth.format == VK_FORMAT_D32_SFLOAT || fr.depth.format == VK_FORMAT_D16_UNORM || fr.depth.format == VK_FORMAT_X8_D24_UNORM_PACK32
+                    ? VK_IMAGE_ASPECT_DEPTH_BIT
+                : fr.depth.format == VK_FORMAT_D32_SFLOAT_S8_UINT || fr.depth.format == VK_FORMAT_D24_UNORM_S8_UINT || fr.depth.format == VK_FORMAT_D16_UNORM_S8_UINT
+                    ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+            if (il_depth_mode && fr.depth.image && (fr.depth.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                vi.image = fr.depth.image; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fr.depth.format;
+                vi.subresourceRange = {depth_aspects == VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                if (vkCreateImageView(m.device, &vi, nullptr, &depth_view) == VK_SUCCESS) {
+                    if (!borrow) borrow = &m.borrow_slot();
+                    borrow->depth = depth_view;
+                    if (!m.il_depth_logged) { m.il_depth_logged = true; nr::logf("[nr] RenoDX stage: Interleaved reads the game's depth (VkFormat %u, %ux%u, layout %d -> %d)", unsigned(fr.depth.format), fr.depth.width, fr.depth.height, int(fr.depth.before), int(fr.depth.after)); }
+                } else depth_view = VK_NULL_HANDLE;
+            }
+            const auto depth_layout = [&](bool to_general) {
+                VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                b.oldLayout = to_general ? fr.depth.before : VK_IMAGE_LAYOUT_GENERAL; b.newLayout = to_general ? VK_IMAGE_LAYOUT_GENERAL : fr.depth.after;
+                b.srcAccessMask = to_general ? fr.depth.before_access : 0; b.dstAccessMask = to_general ? VK_ACCESS_SHADER_READ_BIT : fr.depth.after_access;
+                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = fr.depth.image; b.subresourceRange = {depth_aspects, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cmd, to_general ? fr.depth.before_stage : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     to_general ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : fr.depth.after_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+            };
+            struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, slot, n, flags; float k0, k1; uint32_t dbase[2], dgrid[2];
+                     uint32_t styles; float pad0; float inten[4]; } ip{
+                {NW, NH}, {mv_base[0], mv_base[1]}, {fr.motion.width, fr.motion.height}, {mv_scale[0], mv_scale[1]}, 0u, 0u, il_n, 0u,
+                il_judge.second.first, il_judge.second.second, {fr.depth_x, fr.depth_y}, {fr.depth.width ? fr.depth.width : 1u, fr.depth.height ? fr.depth.height : 1u},
+                0u, 0.f, {1.f, 1.f, 1.f, 1.f}};
+            // Each pass's Intensity and Style as the session gives them (pass_controls: pass 1's, or the pass's own once its
+            // "Same as pass 1" is off; the Intensity always the pass's own). Not plain (a Style, an Intensity other than 1):
+            // the slots' networks run plain and the stage composes - the slots' histories must be the network's own
+            // output, not the graded answer, or the grade comes round again every frame (Natural: grey, then noise).
+            bool il_graded = false, il_styled = false;
+            for (uint32_t k = 0; k < 4; ++k) {
+                const bool own = k > 0 && !s.pass_follow[k - 1];
+                const uint32_t st = fr.style_grade ? std::min(own ? s.pass_style[k - 1] : s.style, 2u) : 0u;
+                const float in = k == 0 ? s.intensity : s.pass_intensity[k - 1];
+                ip.styles |= st << (2 * k); ip.inten[k] = in;
+                if (k < il_n && (st != 0 || in != 1.0f)) il_graded = true;
+                if (k < il_n && st != 0) il_styled = true;
+            }
+            // [Network] Style Grade Acceleration: a pass with a Style is graded by the program with the grade in closed
+            // form (the same grade; a frame without a Style keeps the plain program)
+            if (il_styled && fr.style_grade_accel) {
+                il_program = stable ? Impl::kIlGa : Impl::kIl0Ga;
+                m.ensure_il_ga(il_program);
+            }
+            if (il_styled && m.il_grade_form != (fr.style_grade_accel ? 2 : 1)) {
+                m.il_grade_form = fr.style_grade_accel ? 2 : 1;
+                nr::logf("[nr] RenoDX stage: Interleaved's Style grade %s",
+                         fr.style_grade_accel ? "in closed form (Style Grade Acceleration)" : "step by step");
+            }
+            // (the increments mean the network's own output or the graded answer: a change between them starts over)
+            if (il_graded != m.il_graded_last) { m.il_valid = false; m.il_graded_last = il_graded; }
+            bool il_moved = false;   // (a normal frame: the slots' increments were moved, the judge may compare)
+            static const bool il_fill = il_switch("NR_IL_FILL");
+            // NR_IL_BOX=k0,k1 (research): not used where last frame's picture they come from is outside this frame's 3 x 3
+            // range by k0..k1 (the judge's k0 / k1 are shared: the two are not tried together)
+            static const bool il_box = il_switch("NR_IL_BOX");
+            // The vector test predicts the flow's change over the move (a camera turn's flow is not uniform): 2 (default) the
+            // gradient here, at the source and their mean; 1 here only; NR_IL_VLIN=0 as before (rejects static walls in turns)
+            static const uint32_t il_vlin = [] { const char* e = std::getenv("NR_IL_VLIN"); return e && e[0] ? uint32_t(std::atoi(e)) : 2u; }();
+            // NR_IL_VPREV (research): the vector test compares with last frame's vector at the source (il_mv's ring) - 1 only
+            // that (fails: a shaking camera changes its velocity every frame), 2 the better of it and this frame's
+            static const uint32_t il_vprev = [] { const char* e = std::getenv("NR_IL_VPREV"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
+            // Content coming in from outside the picture is filled from its neighbours (NR_IL_EDGE=0: left to this frame's slot)
+            static const bool il_edge = il_switch("NR_IL_EDGE");
+            // The fill takes from what lies at the hole's depth (a depth pyramid, joint bilateral; NR_IL_DFILL=0: from all around)
+            static const bool il_dfill = il_switch("NR_IL_DFILL");
+            // NR_IL_DEBUG (research): 1 the moved increments not used shown red, 2 each test in its colour, 3 the game's depth
+            static const uint32_t il_debug = [] { const char* e = std::getenv("NR_IL_DEBUG"); return e && e[0] ? uint32_t(std::atoi(e)) : 0u; }();
+            // the network's input: this frame's Base image, where steps 0 / 4 put the slot's input (the proxy kept)
+            const auto il_input = [&] {
+                ColourFrame in = p;
+                in.image = (m.il_bcur ? m.il_base2 : m.il_base).handle;
+                return in;
+            };
+            const auto il = [&](uint32_t mode, uint32_t slot, bool move) {
+                if (mode == 3u) m.il_bcur ^= 1u;   // (Base: this frame's written, last frame's read)
+                if (mode == 3u) return;   // (the proxy kept, il.comp flags & 268435456: no Base copy - the pair's turn only)
+                if (mode == 0u) m.il_cur ^= 1u;
+                const Image& base = m.il_bcur ? m.il_base2 : m.il_base;
+                const Image& base_prev = m.il_bcur ? m.il_base : m.il_base2;
+                const uint32_t d = m.il_cur, o = d ^ 1u;
+                // NR_IL_TRUST=1 (research, off: no gain on the test sets): the moved increments not used where neither last
+                // frame's moved picture nor the one in place fits this frame's
+                static const bool il_trust = [] { const char* e = std::getenv("NR_IL_TRUST"); return e && e[0] == '1'; }();
+                ip.mode = mode; ip.slot = slot;
+                // NR_IL_VTRUST=1 (research): not used where the place they come from shows something moving differently now
+                static const bool il_vtrust = il_switch("NR_IL_VTRUST");
+                // NR_IL_FILL=1 (research): increments not used are replaced by their usable neighbours' (a pyramid)
+                ip.flags = (move ? 1u : 0u) | (mode == 0u && move && il_fresh_history ? 2u : 0u) | (move && il_trust ? 4u : 0u) |
+                           268435456u |
+                           (stable && (mode == 6u || mode == 1u) && m.il_lf_valid ? 16u : 0u) |
+                           (stable && depth_view ? 131072u : 0u) |
+                           (move && il_vtrust ? 8u : 0u) | (mode == 1u && il_judge.first && il_moved ? 32u : 0u) |
+                           (il_fill && il_moved ? 64u : 0u) | (move && il_box ? 128u : 0u) |
+                           (mode == 0u && il_fill && il_moved ? 536870912u : 0u) |
+                           (mode == 0u && il_fill && il_moved && il_dfill && depth_view ? 1073741824u : 0u) |
+                           (depth_view && move && (il_depth_mode == 1u || il_depth_mode == 3u) ? 256u : 0u) |
+                           (depth_view && move && (il_depth_mode == 1u || il_depth_mode == 2u) ? 512u : 0u) | (fr.depth_inverted ? 1024u : 0u) |
+                           (il_graded ? 2048u : 0u) |
+                           (mode == 1u && il_moved && (il_trust || il_vtrust || il_box || (depth_view && (il_depth_mode == 1u || il_depth_mode == 2u))) ? 65536u : 0u) |
+                           (mode == 1u && il_moved && il_debug ? 262144u : 0u) | ((mode == 1u && il_moved) || (mode == 0u && move) ? (il_debug == 2u ? 2097152u : 0u) : 0u) |
+                           (mode == 1u && il_moved && il_debug == 3u ? 4194304u : 0u) | (move && il_vlin ? 524288u : 0u) |
+                           (move && il_vlin > 1u ? 1048576u : 0u) | (move && il_vprev == 1u ? 8388608u : 0u) | (move && il_vprev == 2u ? 16777216u : 0u) | (move && il_edge ? 33554432u : 0u) |
+                           (mode == 4u && il_dfill && depth_view ? 67108864u : 0u);
+                // slots beyond N: the first slot's images bound in their place (never read or written)
+                // (the network's own input: the proxy, or with SDR [Preprocess] its image apart)
+                std::map<uint32_t, VkImageView> v{{0, fast_input}, {1, m.neural.view}, {2, base.view}, {3, mv_view}, {20, m.il_hist.view},
+                                                  {21, base_prev.view}, {22, m.il_trust.view}, {43, m.il_tdbg.view}};
+                for (uint32_t l = 0; l < 6; ++l) { v[23 + l] = m.il_pyr[l].view; v[37 + l] = m.il_dpyr[l].view; }
+                v[44] = m.il_pyr[0].view; v[45] = m.il_dpyr[0].view;   // (step 0 makes the pyramid's first level)
+                if (stable) { v[46] = m.il_lf[m.il_lfcur ^ 1u].view; v[47] = m.il_lf[m.il_lfcur].view; }
+                v[29] = depth_view ? depth_view : m.il_trust.view;
+                v[30] = m.il_depth[m.il_dcur].view; v[31] = m.il_depth[m.il_dcur ^ 1u].view;
+                v[36] = m.il_ring[(m.il_ring_cur + 2u) % 3u].view;
+                for (uint32_t i = 0; i < Impl::kIlSlots; ++i) {
+                    v[4 + i] = m.il_inc[o][i < il_n ? i : 0].view;
+                    v[12 + i] = m.il_inc[d][i < il_n ? i : 0].view;
+                }
+                static const bool prof_modes = [] { const char* e = std::getenv("NR_IL_PROFMODES"); return e && e[0] == '1'; }();
+                if (prof_modes) m.mark_name = "il" + std::to_string(mode);
+                m.step_pipeline = mode < 8 ? m.programs[il_program].steps[mode] : VK_NULL_HANDLE;
+                m.dispatch(cmd, il_program, set_of(il_program, v), &ip, sizeof ip, nx, ny);
+                m.step_pipeline = VK_NULL_HANDLE;
+                m.mark_name.clear();
+            };
+            // this frame's vectors into the ring; a slot's history `age` frames old: the composed vector
+            struct { uint32_t size[2], mbase[2], mgrid[2]; float mscale[2]; uint32_t mode, cur, age; } vp{
+                {NW, NH}, {mv_base[0], mv_base[1]}, {fr.motion.width, fr.motion.height}, {mv_scale[0], mv_scale[1]}, 0u, m.il_ring_cur, 0u};
+            const auto vectors = [&](uint32_t mode, uint32_t age) {
+                vp.mode = mode; vp.age = age;
+                m.dispatch(cmd, Impl::kIlMv, set_of(Impl::kIlMv, {{0, mv_view}, {1, m.il_ring[0].view}, {2, m.il_ring[1].view},
+                    {3, m.il_ring[2].view}, {4, m.il_ring[0].view}, {5, m.il_ring[1].view}, {6, m.il_ring[2].view}, {7, m.il_comp.view}}),
+                    &vp, sizeof vp, nx, ny);
+            };
+            if (!il_fresh_history || il_vprev) vectors(0u, 0u);
+            if (depth_view) { depth_layout(true); m.il_dcur ^= 1u; il(5u, 0u, false); m.il_depth_const = false; }
+            else if (stable && !m.il_depth_const) {
+                il(5u, 0u, false); m.il_dcur ^= 1u; il(5u, 0u, false);
+                m.il_depth_const = true;
+            }
+            if (reset || !m.il_valid) {
+                m.il_lf_valid = false;
+                if (depth_view) depth_layout(false);   // (the game's depth back before the network reads it)
+                m.network_motion = Stage::NetworkMotion{false, {}, {}, il_graded};
+                for (uint32_t j = 0; j < il_n; ++j) {
+                    il(3u, j, false); il(0u, j, false); invoke_network(j, il_input(), n, true); after_network(); il(1u, j, false);
+                    if (j + 1 < il_n) ++ran;
+                    m.il_last[j] = 0;
+                }
+                m.network_motion = {};
+                m.il_valid = true; m.il_frame = 1;
+            } else {
+                const uint32_t slot = m.il_frame % il_n, age = std::min(m.il_frame - m.il_last[slot], 3u);   // (age: NR_IL_HIST=0 only)
+                if (!il_fresh_history) vectors(1u, age);
+                il(3u, slot, true); il_moved = true;
+                il(0u, slot, true);
+                if (il_fill) {
+                    // the pyramid of the usable moved increments (this frame's, written by mode 0), then the fill
+                    const bool dfill = il_dfill && depth_view;
+                    uint32_t sw = NW, sh = NH;
+                    for (uint32_t l = 0; l < 6; ++l) {
+                        const uint32_t dw = (sw + 1) / 2, dh = (sh + 1) / 2;
+                        if (l == 0) { sw = dw; sh = dh; continue; }   // (step 0 made the first level)
+                        struct { uint32_t ssize[2], dsize[2], mode, n, flags; } pp{{sw, sh}, {dw, dh}, l ? 1u : 0u, il_n, dfill ? 1u : 0u};
+                        std::map<uint32_t, VkImageView> v{{0, m.il_trust.view}, {9, m.il_pyr[l ? l - 1 : 1].view}, {10, m.il_pyr[l].view},
+                                                          {11, m.il_depth[m.il_dcur].view}, {12, m.il_dpyr[l ? l - 1 : 1].view}, {13, m.il_dpyr[l].view}};
+                        for (uint32_t i = 0; i < Impl::kIlSlots; ++i) v[1 + i] = m.il_inc[m.il_cur][i < il_n ? i : 0].view;
+                        m.dispatch(cmd, Impl::kIlPp, set_of(Impl::kIlPp, v), &pp, sizeof pp, (dw * il_n + 15) / 16, (dh + 15) / 16);
+                        sw = dw; sh = dh;
+                    }
+                    il(4u, slot, true);
+                }
+                if (depth_view) depth_layout(false);
+                ColourFrame comp;
+                comp.image = m.il_comp.handle; comp.format = VK_FORMAT_R16G16_SFLOAT; comp.width = NW; comp.height = NH;
+                comp.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+                ColourFrame hist = comp;
+                hist.image = m.il_hist.handle; hist.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                m.network_motion = il_fresh_history ? Stage::NetworkMotion{false, {}, hist, il_graded} : Stage::NetworkMotion{true, comp, {}, il_graded};
+                invoke_network(slot, il_input(), n, false);
+                m.mark(cmd, "network-il");   // (NR_RENODX_PROF: the network apart from the slots' steps around it)
+                m.network_motion = {};
+                after_network();
+                if (stable) { m.il_lfcur ^= 1u; il(6u, slot, false); m.il_lf_valid = true; }
+                il(1u, slot, false);
+                m.il_last[slot] = m.il_frame++;
+            }
+            m.il_ring_cur = (m.il_ring_cur + 1u) % 3u;
+        } else {
+            invoke_network(k, p, n, reset);
+        }
         m.mark(cmd, "network");
         ++ran;
         // Its answer, whoever wrote it, before the compose and the resolve read it.
@@ -1840,21 +2617,21 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
             const bool fb = fast_feedback && motion_copied;
             struct { uint32_t size[2], low[2]; float k; uint32_t mode; float halo, chroma; uint32_t satkeep;
                      float fine, base, rho, lam, dcol, cfloor, ring, ccap, nohalo; uint32_t restored; float ocap, darkcol; }
-                ap{{NW, NH}, {(NW + 3) / 4, (NH + 3) / 4}, fast_k, fb ? (s.fast_method == 2u ? 8u : 6u) : 9u,
+                ap{{NW, NH}, {(NW + 3) / 4, (NH + 3) / 4}, fast_k, fb ? (s.fast_method == 3u ? 8u : 6u) : 9u,
                    fb ? nfast - 1.f : (s.fast_halo_limit[fast_slot] ? 0.f : 1.f), fb ? 0.6f : 0.3f, bits(0.5f),
                    fb ? 1.f : 2.f, 1.f, 0.3f, 0.f, 0.5f, fb ? 0.f : 0.6f, 2.f, fb ? 0.f : 2.5f,
                    fb ? (s.fast_halo_limit[fast_slot] ? 1.f : 0.5f) : 0.f, 0u, fb ? -0.5f : 0.f, fb ? 0.45f : 0.f};
-            if (fb && s.fast_method == 1u) ap.k = nfast - 1.f;
+            if (fb && s.fast_method == 2u) ap.k = nfast - 1.f;
             // Fine detail: Extrapolation's fine band, Feedback's detail add (k), Hybrid's feedback branch's (halo);
-            // (the chosen method's own Fine, also when Feedback / Hybrid run as Extrapolation for want of motion vectors)
+            // (the chosen method's own Fine)
             const float fine = s.fast_fine[fast_slot];
             if (fine != 1.f) {
                 if (!fb) ap.fine *= fine;
-                else if (s.fast_method == 1u) ap.k *= fine;
+                else if (s.fast_method == 2u) ap.k *= fine;
                 else { ap.halo *= fine; ap.fine = fine; }   // Hybrid: feedback branch and overlay's fine part
             }
             ap.restored = fb ? 1u : 0u;   // with feedback also P given back and this frame's edit's cell means
-            const bool edit = s.fast_method == 3u;   // Edit strength: the apply alone (no fine part, no guided filter)
+            const bool edit = s.fast_method == 4u;   // Edit strength: the apply alone (no fine part, no guided filter)
             if (edit) { ap.mode = 10u; ap.k = std::clamp(s.fast_edit_strength, 0.f, 4.f); }
             const uint32_t pp[5] = {NW, NH, (NW + 3) / 4, (NH + 3) / 4, fb ? 1u : 0u};
             if (!edit) {
@@ -1876,7 +2653,16 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
         // last pass while NR Control's debug view shows this layer: the view is of the network's own input and answer
         // (fix list B3), and it replaces the picture this pass would make.
         const bool debug_raw = s.debug_view >= 1u && s.debug_view <= 3u && k + 1 == passes;
-        if (m.prep_on && !m.hdr && !debug_raw) {
+        if (prep_fused) {   // the back half and RenoDX's decode into the frame (renodx_prep_fused mode 4)
+            if (!store_prepared) prepare_store();
+            store_prepared = true;
+            PrepFusedPush fp{m.prep_push, color};
+            fp.p.mode = 4;
+            fp.p.flags = (fp.p.flags & ~uint32_t(kPrepReset)) | uint32_t(kPrepApart);
+            m.dispatch(cmd, Impl::kPrepFused, m.set_for(m.programs[Impl::kPrepFused],
+                {{1, m.prep_keep.view}, {2, m.proxy.view}, {3, m.neural.view}, {4, prep_scale}, {5, ref_view},
+                 {6, borrow->out}}, prep_state, borrow->pool), &fp, sizeof fp, nx, ny);
+        } else if (m.prep_on && !m.hdr && !debug_raw) {
             PrepPush back = m.prep_push;
             back.mode = 2;
             back.flags = (back.flags & ~uint32_t(kPrepReset)) | (prep_apart ? 0u : uint32_t(kPrepRestore));
@@ -1888,6 +2674,7 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
             m.dispatch(cmd, Impl::kPrep,
                        m.S(Impl::kPrep, {{1, nin}, {2, kept}, {3, m.neural.view}, {4, prep_scale}}, prep_state),
                        &back, sizeof back, nx, ny);
+            m.mark(cmd, "prep-back");
         }
         // 3c. the look: Adjust NR's look, Detail stability, edge-aware upsampling.
         // SDR in place at the frame's extent with the look shaping and the black-level restore: the compose decodes
@@ -1895,7 +2682,10 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
         static const bool cd_on = [] { const char* e = std::getenv("NR_RDX_CD"); return e && e[0] == '1'; }();
         // (tried 10-25: look_compose_decode is slower than the two programs - 1.10 / 1.43 ms against 0.70 + 0.37 at 4K,
         // the compose loses its occupancy - so it stays apart; NR_RDX_CD=1 runs the fused one)
-        const bool fuse_cd = sdr_inplace && cd_on && s.codec_mode != 0u && NW == W && NH == H && look::dispatched(ls, false);
+        // RunBlackLevelRestore: on every codec but Classic, unless NRSdrBlackRestore is Off (0, the default)
+        const bool sdr_restore = s.codec_mode != 0u && s.sdr_black_restore != 0u;
+        const float restore_mode = float(s.sdr_black_restore == 3u ? 0u : s.sdr_black_restore);   // the apply's: 0 auto, 1, 2
+        const bool fuse_cd = sdr_inplace && cd_on && sdr_restore && NW == W && NH == H && look::dispatched(ls, false);
         Impl::ComposeDecode cd;
         if (fuse_cd) {
             cd.out = store_in_place ? borrow->out : write.view;
@@ -1904,18 +2694,23 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
             prepare_store();
             store_prepared = true;
         }
-        const Impl::Route route = m.run_look(cmd, k, ref_view, ls, motion_copied, fr, reset, borrow, fuse_cd ? &cd : nullptr);
+        const Impl::Route route = m.run_look(cmd, k, ref_view, ls, motion_copied, fr, reset, borrow, fuse_cd ? &cd : nullptr,
+                                             up_fused);
+        const bool decode_up = up_fused && route.transport;   // the decode below makes N'_up (legacy_decode_up)
         const VkImageView rp = route.transport ? m.up_proxy.view : m.proxy.view;
         const VkImageView rn = route.transport ? m.up_neural.view : route.shaped ? m.look_out.view : m.neural.view;
         const uint32_t pw = route.transport ? W : NW, ph = route.transport ? H : NH;
         // 3d. resolve onto the running image.
         if (v6 && fuse && k + 1 == passes) {
-            const V6Constants res = make_v6(s, m.f6, W, H, W, H, pw, ph, pw, ph, transfer, color, s.chroma_clamp_stops,
+            const uint32_t qw = decode_up ? NW : pw, qh = decode_up ? NH : ph;   // NrSize for v6_resolve_commit_up
+            const V6Constants res = make_v6(s, m.f6, W, H, W, H, qw, qh, qw, qh, transfer, color, s.chroma_clamp_stops,
                                             m.ratio_resolve);
-            const std::map<uint32_t, VkImageView> fv{{0, ref.view}, {1, rp}, {2, rn}, {3, m.scale_or_work0()},
+            // decode_up - the pass makes P_up / N'_up itself from P and N' at the network's extent
+            const std::map<uint32_t, VkImageView> fv{{0, ref.view}, {1, decode_up ? m.proxy.view : rp},
+                                                     {2, decode_up ? m.look_out.view : rn}, {3, m.scale_or_work0()},
                                                      {4, store_in_place ? borrow->out : m.decoded.view}};
             prepare_store();
-            const Impl::P rc = prep_resolve ? Impl::kResolveCommit6Prep : Impl::kResolveCommit6;
+            const Impl::P rc = decode_up ? Impl::kResolveCommit6Up : prep_resolve ? Impl::kResolveCommit6Prep : Impl::kResolveCommit6;
             const V6PrepConstants pres = prep_constants(res);
             m.dispatch(cmd, rc, store_in_place ? m.set_for(m.programs[rc], fv, {}, borrow->pool) : m.S(rc, fv),
                        prep_resolve ? static_cast<const void*>(&pres) : &res, prep_resolve ? sizeof pres : sizeof res,
@@ -1952,12 +2747,12 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
                 LegacyConstants a = c;
                 a.proxy_size[0] = a.neural_size[0] = NW; a.proxy_size[1] = a.neural_size[1] = NH;
                 a.padding[0] = s.sdr_black_restore == 1u ? 2.f : 0.061f;
-                a.padding[1] = float(s.sdr_black_restore);
+                a.padding[1] = restore_mode;
                 m.dispatch(cmd, Impl::kApplyL,
                            SB(Impl::kApplyL, {{0, ref_view}, {1, m.proxy.view}, {2, m.neural.view}, {3, ref_view},
                                               {4, out_view}, {5, m.block_mean.view}}),
                            &a, sizeof a, gx, gy);
-            } else if (s.codec_mode != 0u && route.shaped && split_unshaped) {
+            } else if (sdr_restore && route.shaped && split_unshaped) {
                 // the unshaped measure reads only the untouched frame and the network's answer, never the
                 // decode: the reduce first, on the frame as it is, then the decode stored in place, then the apply
                 LegacyConstants r = c;
@@ -1970,12 +2765,12 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
                            &c, sizeof c, gx, gy);
                 LegacyConstants a = r;
                 a.padding[0] = s.sdr_black_restore == 1u ? 2.f : 0.061f;
-                a.padding[1] = float(s.sdr_black_restore);
+                a.padding[1] = restore_mode;
                 m.dispatch(cmd, Impl::kApplyL,
                            SB(Impl::kApplyL, {{0, ref_view}, {1, m.proxy.view}, {2, m.neural.view}, {3, ref_view},
                                               {4, out_view}, {5, m.block_mean.view}}),
                            &a, sizeof a, gx, gy);
-            } else if (s.codec_mode != 0u) {
+            } else if (sdr_restore) {
                 LegacyConstants f = c;
                 f.padding[0] = route.shaped ? 1.f : 0.f;   // the reduce's measure: the unshaped answer's resolve
                 std::memcpy(&f.padding[2], &NW, 4);
@@ -1987,11 +2782,19 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
                 LegacyConstants a = c;
                 a.proxy_size[0] = a.neural_size[0] = NW; a.proxy_size[1] = a.neural_size[1] = NH;
                 a.padding[0] = s.sdr_black_restore == 1u ? 2.f : 0.061f;
-                a.padding[1] = float(s.sdr_black_restore);
+                a.padding[1] = restore_mode;
                 m.dispatch(cmd, Impl::kApplyL,
                            SB(Impl::kApplyL, {{0, ref_view}, {1, m.proxy.view}, {2, m.neural.view}, {3, ref_view},
                                               {4, out_view}, {5, m.block_mean.view}}),
                            &a, sizeof a, gx, gy);
+            } else if (prep_fused) {
+                // decoded by renodx_prep_fused mode 4 above
+            } else if (decode_up) {
+                LegacyConstants u = c;   // ProxySize: the network's extent (look_upsample's NrSize)
+                u.proxy_size[0] = u.neural_size[0] = NW; u.proxy_size[1] = u.neural_size[1] = NH;
+                m.dispatch(cmd, Impl::kDecodeUpL, SB(Impl::kDecodeUpL, {{0, ref_view}, {1, m.proxy.view}, {2, m.look_out.view},
+                                                                       {3, ref_view}, {4, out_view}}),
+                           &u, sizeof u, gx, gy);
             } else {
                 m.dispatch(cmd, Impl::kDecodeL, SB(Impl::kDecodeL, {{0, ref_view}, {1, rp}, {2, rn}, {3, ref_view}, {4, out_view}}),
                            &c, sizeof c, gx, gy);
@@ -2002,12 +2805,20 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
             c.proxy_size[0] = c.neural_size[0] = pw; c.proxy_size[1] = c.neural_size[1] = ph;
             c.paper_white_scale = s.paper_white_scale; c.transfer_strength = transfer; c.color_strength = color;
             c.hdr = 0; c.diffuse_white_nits = s.diffuse_white_nits;
+            if (decode_up) {
+                LegacyConstants u = c;
+                u.proxy_size[0] = u.neural_size[0] = NW; u.proxy_size[1] = u.neural_size[1] = NH;
+                m.dispatch(cmd, Impl::kDecodeUpL,
+                           m.S(Impl::kDecodeUpL, {{0, ref.view}, {1, m.proxy.view}, {2, m.look_out.view}, {3, ref.view},
+                                                  {4, write.view}}), &u, sizeof u, gx, gy);
+            } else
             m.dispatch(cmd, Impl::kDecodeL,
                        m.S(Impl::kDecodeL, {{0, ref.view}, {1, rp}, {2, rn}, {3, ref.view}, {4, write.view}}), &c, sizeof c,
                        gx, gy);
-            // RunBlackLevelRestore (D3D12 only in RenoDX, kept here on every route): the reduce on the pass's codec
-            // set at the network's extent, the unshaped one when the look shaped the answer, then the apply.
-            if (s.codec_mode != 0u) {
+            // RunBlackLevelRestore (in RenoDX on D3D12 and on D3D11 through its D3D12 bridge; its Vulkan path runs the
+            // legacy pair alone, no restore; kept here on every route): the reduce on the pass's codec set at the
+            // network's extent, the unshaped one when the look shaped the answer, then the apply.
+            if (sdr_restore) {
                 c.proxy_size[0] = c.neural_size[0] = NW; c.proxy_size[1] = c.neural_size[1] = NH;
                 const std::map<uint32_t, VkImageView> set{{0, ref.view}, {1, m.proxy.view}, {2, m.neural.view},
                                                           {3, ref.view}, {4, write.view}, {5, m.block_mean.view}};
@@ -2015,7 +2826,7 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
                 m.dispatch(cmd, reduce, m.S(reduce, set), &c, sizeof c, (W + 31) / 32, (H + 31) / 32);
                 LegacyConstants a = c;
                 a.padding[0] = s.sdr_black_restore == 1u ? 2.f : 0.061f;
-                a.padding[1] = float(s.sdr_black_restore);
+                a.padding[1] = restore_mode;
                 m.dispatch(cmd, Impl::kApplyL, m.S(Impl::kApplyL, set), &a, sizeof a, gx, gy);
             }
         }
@@ -2089,8 +2900,10 @@ uint32_t Stage::record(VkCommandBuffer cmd, const StageFrame& fr, const Network&
         VkImageBlit blit{};
         blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.srcOffsets[1] = blit.dstOffsets[1] = {int32_t(W), int32_t(H), 1};
-        vkCmdBlitImage(cmd, result->handle, VK_IMAGE_LAYOUT_GENERAL, fr.output.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       1, &blit, VK_FILTER_NEAREST);
+        // (nrvk::blit: on a compute-only command list a compute pass - a format no storage image takes, the sRGB ones
+        // this branch is for, is left out there and said)
+        nrvk::blit(m.physical, m.device, cmd, result->handle, result->format, VK_IMAGE_LAYOUT_GENERAL, fr.output.image,
+                   fr.output.format, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
     }
     Impl::image_barrier(cmd, fr.output.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, fr.output.after,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, fr.output.after_stage,

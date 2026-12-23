@@ -68,8 +68,8 @@ pixels compared above.
 
 ### The RDNA3 build
 
-The same three inputs and settings through the RDNA3 build (`linux/shaders/rdna3/`) on an AMD Radeon
-RX 7900 XTX (Mesa 26.2.3 RADV), against the same NVIDIA outputs, measured the same way. The RDNA3 build
+The same three inputs and settings through the RDNA3 build (`linux/shaders/rdna3/`) with `CC_SILVER_AARDWOLD` on an
+AMD Radeon RX 7900 XT (Mesa 27.0.0-devel RADV), against the same NVIDIA outputs, measured the same way. The RDNA3 build
 has no FP8 instructions: it holds the network's e4m3 values as FP16 and multiplies them in the FP16 matrix
 instructions with FP32 accumulation, so the products are the ones the FP8 build forms and the activation
 arena and weights take twice the memory. The run goes through `nr::Runtime` the way a game does
@@ -78,9 +78,9 @@ run. Single frames only: the moving sequences have not been run on RDNA3.
 
 | Resolution | PSNR vs NVIDIA | SSIM vs NVIDIA | Correlation of the edits | Mean difference (1/255, R G B) | Pixels with all channels within one 8-bit step |
 |---|---|---|---|---|---|
-| 1920x1080 | 45.47 dB | 0.9960 | 0.9942 | +0.29 +0.39 +0.38 | 66.3% |
-| 2560x1440 | 47.71 dB | 0.9968 | 0.9950 | +0.05 +0.09 +0.12 | 79.8% |
-| 3840x2160 | 49.02 dB | 0.9970 | 0.9954 | +0.07 +0.05 +0.04 | 85.8% |
+| 1920x1080 | 45.62 dB | 0.9961 | 0.9944 | +0.30 +0.40 +0.39 | 66.4% |
+| 2560x1440 | 47.93 dB | 0.9968 | 0.9953 | +0.06 +0.10 +0.12 | 79.9% |
+| 3840x2160 | 49.11 dB | 0.9970 | 0.9955 | +0.07 +0.05 +0.04 | 85.8% |
 
 Outputs: `single-frame-outputs/<resolution>_dlssnr-amd-rdna3.png`; numbers in
 `single-frame-results-rdna3.json`.
