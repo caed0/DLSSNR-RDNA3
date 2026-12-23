@@ -1,7 +1,6 @@
 # Builds the packages on every push and pull request, and attaches them to a GitHub release when a v*
 # tag is pushed. The version in the package names comes from the tags (*/build/version.sh). No
 # package contains a model: the installers extract it from the user's own nvngx_dlssnr.dll.
-#
 name: Packages
 
 on:
@@ -42,22 +41,24 @@ jobs:
         run: bash linux/build/build_vulkan_loader.sh
 
       - name: Build packages
-        run: |
-          NR_ARCH=x86_64 bash linux/build/build_package.sh
-          NR_ARCH=i686 bash linux/build/build_package.sh
-          NR_GPU=rdna3 NR_ARCH=x86_64 bash linux/build/build_package.sh
-          NR_GPU=rdna3 NR_ARCH=i686 bash linux/build/build_package.sh
+        run: NR_GPU=rdna3 NR_ARCH=x86_64 bash linux/build/build_package.sh
 
       - name: Check that no model was packaged
         run: |
-          for f in linux/package/*.tar.gz; do
-            if tar -tzf "$f" | grep -q -E '(CC_SILVER_AARDWOLD|CC_SMALL_FP8)\.bin$'; then echo "model found in $f" >&2; exit 1; fi
-          done
+          packages=(linux/package/*.tar.gz)
+          if [[ ${#packages[@]} -ne 1 || ${packages[0]} != *-x86_64-rdna3.tar.gz ]]; then
+            echo "expected exactly one x86_64 RDNA3 package; found: ${packages[*]}" >&2
+            exit 1
+          fi
+          if tar -tzf "${packages[0]}" | grep -q -E '(CC_SILVER_AARDWOLD|CC_SMALL_FP8)\.bin$'; then
+            echo "model found in ${packages[0]}" >&2
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
-          name: linux-packages
-          path: linux/package/*.tar.gz
+          name: linux-x86_64-rdna3
+          path: linux/package/*-x86_64-rdna3.tar.gz
           if-no-files-found: error
 
   release:
@@ -74,5 +75,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --generate-notes --latest
+          set -euo pipefail
+          packages=(dist/*)
+          if [[ ${#packages[@]} -ne 1 || ${packages[0]} != *-x86_64-rdna3.tar.gz ]]; then
+            echo "expected exactly one x86_64 RDNA3 release package; found: ${packages[*]}" >&2
+            exit 1
+          fi
+
+          release_index=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName \
+            --jq 'map(.tagName) | index(env.GITHUB_REF_NAME)')
+          if [[ "$release_index" == "null" ]]; then
+            gh release create "$GITHUB_REF_NAME" "${packages[0]}" --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --generate-notes --latest
+          else
+            gh release upload "$GITHUB_REF_NAME" "${packages[0]}" --repo "$GITHUB_REPOSITORY" --clobber
+            expected_asset=${packages[0]##*/}
+            assets=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            while IFS= read -r asset; do
+              [[ -n "$asset" && "$asset" != "$expected_asset" ]] || continue
+              gh release delete-asset "$GITHUB_REF_NAME" "$asset" --repo "$GITHUB_REPOSITORY" --yes
+            done <<< "$assets"
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --latest
+          fi
