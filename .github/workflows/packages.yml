@@ -46,7 +46,8 @@ jobs:
       - name: Check that no model was packaged
         run: |
           packages=(linux/package/*.tar.gz)
-          if [[ ${#packages[@]} -ne 1 || ${packages[0]} != DLSSNR-AMD-*-x86_64.tar.gz ]]; then
+          package_name=${packages[0]##*/}
+          if [[ ${#packages[@]} -ne 1 || "$package_name" != DLSSNR-AMD-*-x86_64.tar.gz ]]; then
             echo "expected exactly one x86_64 RDNA3 package; found: ${packages[*]}" >&2
             exit 1
           fi
@@ -81,7 +82,8 @@ jobs:
         run: |
           set -euo pipefail
           packages=(dist/*)
-          if [[ ${#packages[@]} -ne 1 || ${packages[0]} != DLSSNR-AMD-*-x86_64.tar.gz ]]; then
+          package_name=${packages[0]##*/}
+          if [[ ${#packages[@]} -ne 1 || "$package_name" != DLSSNR-AMD-*-x86_64.tar.gz ]]; then
             echo "expected exactly one x86_64 RDNA3 release package; found: ${packages[*]}" >&2
             exit 1
           fi
@@ -94,7 +96,7 @@ jobs:
               --title "$GITHUB_REF_NAME" --notes-file release-notes.md --latest
           else
             gh release upload "$GITHUB_REF_NAME" "${packages[0]}" --repo "$GITHUB_REPOSITORY" --clobber
-            expected_asset=${packages[0]##*/}
+            expected_asset=$package_name
             assets=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
             while IFS= read -r asset; do
               [[ -n "$asset" && "$asset" != "$expected_asset" ]] || continue
