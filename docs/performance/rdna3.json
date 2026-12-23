@@ -1,0 +1,133 @@
+{
+  "recorded_for_release": "v0.1.1-alpha-hotfix-rdna3",
+  "measured_on": "2026-12-23",
+  "gpu": "AMD Radeon RX 7900 XT",
+  "driver": "Mesa 27.0.0-devel RADV",
+  "method": "check_rdna3.py --perf 40; median of three runs per network and resolution; DPM auto, no manual clock lock.",
+  "frame_times_ms": {
+    "CC_SMALL_FP8": {
+      "1080p": 10.4,
+      "1440p": 17.2,
+      "4K": 37.8
+    },
+    "CC_SMALL_FP8_OPTIMIZED (Quality)": {
+      "1080p": 9.4,
+      "1440p": 15.7,
+      "4K": 34.4
+    },
+    "CC_SMALL_FP8_OPTIMIZED (Performance)": {
+      "1080p": 9.2,
+      "1440p": 15.3,
+      "4K": 32.4
+    },
+    "CC_SMALL_FP8_OPTIMIZED (Ultra Performance)": {
+      "1080p": 8.6,
+      "1440p": 14.7,
+      "4K": 30.8
+    },
+    "CC_SILVER_AARDWOLD": {
+      "1080p": 17.5,
+      "1440p": 30.3,
+      "4K": 66.5
+    },
+    "CC_SILVER_AARDWOLD_OPTIMIZED (Quality)": {
+      "1080p": 16.2,
+      "1440p": 28.2,
+      "4K": 61.5
+    },
+    "CC_SILVER_AARDWOLD_OPTIMIZED (Balanced)": {
+      "1080p": 15.6,
+      "1440p": 27.1,
+      "4K": 59.6
+    },
+    "CC_SILVER_AARDWOLD_OPTIMIZED (Performance)": {
+      "1080p": 15.3,
+      "1440p": 26.5,
+      "4K": 58.1
+    },
+    "CC_SILVER_AARDWOLD_OPTIMIZED (Ultra Performance)": {
+      "1080p": 14.8,
+      "1440p": 25.8,
+      "4K": 56.6
+    }
+  },
+  "previous_rdna3_release_reference": {
+    "repository": "mauri870/DLSSNR-RDNA3",
+    "release_tag": "0.0.6",
+    "url": "https://github.com/mauri870/DLSSNR-RDNA3/releases/tag/0.0.6",
+    "gpu": "AMD Radeon RX 7900 XTX",
+    "method": "Release notes report one-pass network time per frame and caution that machine state changes results; compare within the same table, not across releases.",
+    "frame_times_ms": {
+      "CC_SMALL_FP8": {
+        "720p": 5.33,
+        "1080p": 9.62,
+        "1440p": 15.31,
+        "4K": 32.33
+      },
+      "CC_SILVER_AARDWOLD": {
+        "720p": 9.10,
+        "1080p": 15.76,
+        "1440p": 25.95,
+        "4K": 55.93
+      },
+      "CC_SILVER_AARDWOLD_INT4_MIXED": {
+        "720p": 8.11,
+        "1080p": 14.15,
+        "1440p": 23.65,
+        "4K": 51.10
+      }
+    }
+  },
+  "upstream_rdna4_reference": {
+    "release_tag": "v0.1.1-alpha-hotfix",
+    "gpu": "AMD Radeon RX 9070 XT",
+    "method": "Upstream README Linux in-game network-only GPU times; measurements span the listed upstream versions.",
+    "frame_times_ms": {
+      "CC_SMALL_FP8": {
+        "1080p": 3.27,
+        "1440p": 5.53,
+        "4K": 12.67
+      },
+      "CC_SMALL_FP8_OPTIMIZED (Quality)": {
+        "1080p": 2.90,
+        "1440p": 4.84,
+        "4K": 11.09
+      },
+      "CC_SMALL_FP8_OPTIMIZED (Performance)": {
+        "1080p": 2.70,
+        "1440p": 4.47,
+        "4K": 9.78
+      },
+      "CC_SMALL_FP8_OPTIMIZED (Ultra Performance)": {
+        "1080p": 2.46,
+        "1440p": 4.31,
+        "4K": 9.24
+      },
+      "CC_SILVER_AARDWOLD": {
+        "1080p": 5.60,
+        "1440p": 9.70,
+        "4K": 21.89
+      },
+      "CC_SILVER_AARDWOLD_OPTIMIZED (Quality)": {
+        "1080p": 4.89,
+        "1440p": 8.44,
+        "4K": 18.77
+      },
+      "CC_SILVER_AARDWOLD_OPTIMIZED (Balanced)": {
+        "1080p": 4.55,
+        "1440p": 8.08,
+        "4K": 18.21
+      },
+      "CC_SILVER_AARDWOLD_OPTIMIZED (Performance)": {
+        "1080p": 4.40,
+        "1440p": 7.70,
+        "4K": 17.32
+      },
+      "CC_SILVER_AARDWOLD_OPTIMIZED (Ultra Performance)": {
+        "1080p": 4.20,
+        "1440p": 7.55,
+        "4K": 16.90
+      }
+    }
+  }
+}

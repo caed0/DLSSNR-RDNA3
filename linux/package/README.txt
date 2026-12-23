@@ -8,7 +8,7 @@ runtime is neither needed nor called.
 Requirements
 ------------
 - RDNA4 graphics card; or RDNA3 with the package whose name ends in -rdna3 (2.5 to 3 times slower than RDNA4:
-  see README-RDNA3.md in the source tree)
+  see README.md in the source tree)
 - Mesa 26.2 or newer (RADV driver)
 - Proton: tested on GE-Proton 11-11
 - python3 (the installer and the model extraction use it)

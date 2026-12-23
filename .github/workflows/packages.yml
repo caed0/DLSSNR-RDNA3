@@ -66,6 +66,10 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -81,12 +85,13 @@ jobs:
             echo "expected exactly one x86_64 RDNA3 release package; found: ${packages[*]}" >&2
             exit 1
           fi
+          python3 .github/scripts/release_notes.py > release-notes.md
 
           release_index=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName \
             --jq 'map(.tagName) | index(env.GITHUB_REF_NAME)')
           if [[ "$release_index" == "null" ]]; then
             gh release create "$GITHUB_REF_NAME" "${packages[0]}" --repo "$GITHUB_REPOSITORY" \
-              --title "$GITHUB_REF_NAME" --generate-notes --latest
+              --title "$GITHUB_REF_NAME" --notes-file release-notes.md --latest
           else
             gh release upload "$GITHUB_REF_NAME" "${packages[0]}" --repo "$GITHUB_REPOSITORY" --clobber
             expected_asset=${packages[0]##*/}
@@ -95,5 +100,6 @@ jobs:
               [[ -n "$asset" && "$asset" != "$expected_asset" ]] || continue
               gh release delete-asset "$GITHUB_REF_NAME" "$asset" --repo "$GITHUB_REPOSITORY" --yes
             done <<< "$assets"
-            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --latest
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+              --notes-file release-notes.md --latest
           fi

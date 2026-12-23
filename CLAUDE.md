@@ -58,7 +58,7 @@ Notes for contributors and coding assistants. README.md covers what the project 
 
 ## RDNA3
 
-- `linux/shaders/rdna3/` is the RDNA3 network (e4m3 values held as FP16, see README-RDNA3.md); `rdna4/` is not
+- `linux/shaders/rdna3/` is the RDNA3 network (e4m3 values held as FP16, see README.md); `rdna4/` is not
   touched by it. Build scripts take `NR_GPU=rdna3`; the host is gated by `NR_ARCH_RDNA3`.
 - Run `python3 linux/test/check_rdna3.py --models DIR` (DIR: `CC_SILVER_AARDWOLD.bin` and `CC_SMALL_FP8.bin`) before and
   after any change to it, to `nr_graph.cpp`, `nrvk.hpp`, `nr_runtime.cpp` or the planner. A change that leaves the
