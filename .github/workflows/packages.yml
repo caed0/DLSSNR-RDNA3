@@ -46,7 +46,7 @@ jobs:
       - name: Check that no model was packaged
         run: |
           packages=(linux/package/*.tar.gz)
-          if [[ ${#packages[@]} -ne 1 || ${packages[0]} != *-x86_64-rdna3.tar.gz ]]; then
+          if [[ ${#packages[@]} -ne 1 || ${packages[0]} != DLSSNR-AMD-*-x86_64.tar.gz ]]; then
             echo "expected exactly one x86_64 RDNA3 package; found: ${packages[*]}" >&2
             exit 1
           fi
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: linux-x86_64-rdna3
-          path: linux/package/*-x86_64-rdna3.tar.gz
+          path: linux/package/DLSSNR-AMD-*-x86_64.tar.gz
           if-no-files-found: error
 
   release:
@@ -81,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           packages=(dist/*)
-          if [[ ${#packages[@]} -ne 1 || ${packages[0]} != *-x86_64-rdna3.tar.gz ]]; then
+          if [[ ${#packages[@]} -ne 1 || ${packages[0]} != DLSSNR-AMD-*-x86_64.tar.gz ]]; then
             echo "expected exactly one x86_64 RDNA3 release package; found: ${packages[*]}" >&2
             exit 1
           fi

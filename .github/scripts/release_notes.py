@@ -31,7 +31,7 @@ def previous_release_tag(repo, current_tag):
         candidates = [release for release in releases if release["tagName"] != current_tag]
 
     if candidates:
-        return max(candidates, key=lambda release: release["publishedAt"])["tagName"], True
+        return max(candidates, key=lambda release: release["publishedAt"])["tagName"]
 
     upstream_tag = current_tag.removesuffix("-rdna3")
     if upstream_tag != current_tag and subprocess.run(
@@ -39,7 +39,7 @@ def previous_release_tag(repo, current_tag):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ).returncode == 0:
-        return upstream_tag, False
+        return upstream_tag
     for base_ref in ("refs/remotes/origin/main", "refs/heads/main"):
         result = subprocess.run(
             ["git", "merge-base", current_tag, base_ref],
@@ -47,36 +47,17 @@ def previous_release_tag(repo, current_tag):
             capture_output=True,
         )
         if result.returncode == 0:
-            return result.stdout.strip(), False
-    return None, False
+            return result.stdout.strip()
+    return None
 
 
-def generated_notes(repo, tag, previous_tag, previous_is_release):
-    if previous_tag and previous_is_release:
-        response = json.loads(output([
-            "gh", "api", "--method", "POST", f"repos/{repo}/releases/generate-notes",
-            "-f", f"tag_name={tag}", "-f", f"previous_tag_name={previous_tag}",
-        ]))
-        return response["body"].strip()
-
-    start = f"`{previous_tag}`" if previous_tag else "the beginning of this repository"
-    changes = output([
-        "git", "log", "--no-decorate", "--format=%h%x09%s",
-        f"{previous_tag}..{tag}" if previous_tag else tag,
-    ]).strip()
-    if changes:
-        formatted = []
-        for line in changes.splitlines():
-            commit, subject = line.split("\t", 1)
-            formatted.append(f"- `{commit}` {subject}")
-        changes = "\n".join(formatted)
-    else:
-        changes = "No commits were found in this range."
+def generated_notes(repo, tag, previous_tag, overview):
+    notes = f"## Overview\n\n{overview.strip()}"
     if previous_tag:
         previous_commit = output(["git", "rev-parse", previous_tag]).strip()
         compare = f"https://github.com/{repo}/compare/{previous_commit}...{tag}"
-        return f"## Changes since {start}\n\n{changes}\n\n[Full changelog]({compare})"
-    return f"## Changes since {start}\n\n{changes}"
+        notes += f"\n\n[Full changelog]({compare})"
+    return notes
 
 
 def load_profile(tag):
@@ -101,6 +82,8 @@ def validate_profile(profile, tag):
         raise ValueError(
             f"{BENCHMARKS} must contain fresh timings recorded_for_release={tag!r} before publishing."
         )
+    if not isinstance(profile.get("release_overview"), str) or not profile["release_overview"].strip():
+        raise ValueError(f"{BENCHMARKS} must contain a concise release_overview.")
     if not profile.get("gpu") or not profile.get("driver") or not profile.get("method"):
         raise ValueError(f"{BENCHMARKS} must identify the GPU, driver, and measurement method.")
     frames = profile.get("frame_times_ms")
@@ -164,11 +147,22 @@ def performance_notes(current, tag, previous_tag):
     if previous_rdna3:
         reference = previous_rdna3
         reference_name = f"mauri870/DLSSNR-RDNA3 {reference['release_tag']}"
-        caveat = (
-            f"The previous package was measured on {reference['gpu']}; this release was measured on "
-            f"{current['gpu']}. {reference['method']} The figures are side-by-side context, not a "
-            "controlled comparison, so no percentage is claimed."
+        same_hardware = all(
+            reference.get(key) == current.get(key) for key in ("gpu", "driver")
         )
+        if same_hardware:
+            caveat = (
+                f"Both versions were measured on {current['gpu']} with {current['driver']}. "
+                "The 0.0.6 baseline was rerun from its tagged source with its own harness; both "
+                "versions time the same fixed frames with 40 passes. Differences are observed, not "
+                "guaranteed game-time changes; machine state can still affect results."
+            )
+        else:
+            caveat = (
+                f"The previous package was measured on {reference['gpu']}; this release was measured on "
+                f"{current['gpu']}. {reference['method']} The figures are side-by-side context, not a "
+                "controlled comparison, so no percentage is claimed."
+            )
     else:
         reference = current.get("upstream_rdna4_reference", {})
         reference_name = f"upstream RDNA4 {reference.get('release_tag', '')}".strip()
@@ -180,7 +174,12 @@ def performance_notes(current, tag, previous_tag):
 
     reference_frames = reference.get("frame_times_ms", {})
     rows = []
-    for network, reference_times in reference_frames.items():
+    network_names = list(current["frame_times_ms"])
+    network_names.extend(
+        network for network in reference_frames if network not in current["frame_times_ms"]
+    )
+    for network in network_names:
+        reference_times = reference_frames.get(network, {})
         current_times = current["frame_times_ms"].get(network, {})
         previous_values = []
         current_values = []
@@ -199,8 +198,8 @@ def performance_notes(current, tag, previous_tag):
         ])
 
     prior_text = (
-        f"No previous RDNA3 release baseline exists for `{previous_tag}`; the published RDNA3 reference is "
-        f"[{reference_name}]({reference.get('url', '')})."
+        f"The baseline is a fresh remeasurement of [{reference_name}]({reference.get('url', '')}); "
+        "it replaces the published RX 7900 XTX figures."
         if previous_rdna3 else
         f"No RDNA3 benchmark record is available for `{previous_tag}`. {reference_name} is shown for context."
     )
@@ -221,8 +220,8 @@ def main():
     tag = os.environ["GITHUB_REF_NAME"]
     with open(BENCHMARKS, encoding="utf-8") as benchmark_file:
         current = json.load(benchmark_file)
-    previous_tag, previous_is_release = previous_release_tag(repo, tag)
-    notes = generated_notes(repo, tag, previous_tag, previous_is_release)
+    previous_tag = previous_release_tag(repo, tag)
+    notes = generated_notes(repo, tag, previous_tag, current["release_overview"])
     print(f"{notes}\n\n{performance_notes(current, tag, previous_tag)}")
 
 

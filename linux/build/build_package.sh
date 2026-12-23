@@ -14,8 +14,7 @@
 #                       linux/package/model-tools/extract_model.sh); without it
 #                       install.sh needs --dll
 #   NR_MODEL_SMALL_FP8=CC_SMALL_FP8.bin  with NR_MODEL_SILVER_AARDWOLD: CC_SMALL_FP8 too (from the 310.9.16 DLL)
-#   NR_GPU=rdna3|rdna4  the network to build (linux/build/arch/); default rdna4. An rdna3 package
-#                       carries -rdna3 in its name
+#   NR_GPU=rdna3|rdna4  the network to build (linux/build/arch/); default rdna4.
 #   NR_VERSION=...      override the version (default: from the git tags, linux/build/version.sh)
 #   NR_LANG_EXTRA=<dir> test packages only: extra language files (and fonts/) into dlssnr-amd/lang
 #   NR_SIGN=1           the package's Windows binaries signed (self-signed, linux/build/sign_pe.py)
@@ -422,7 +421,11 @@ left=$(find "$pkg" \( -name __pycache__ -o -name '*.pyc' \) -print)
 
 # ---- archive ------------------------------------------------------------------
 version=$(bash linux/build/version.sh)
-archive="DLSSNR-AMD-Vulkan-Linux-$version-$arch$([[ "$gpu" == rdna4 ]] || echo "-$gpu").tar.gz"
+if [[ "$gpu" == rdna3 ]]; then
+    archive="DLSSNR-AMD-$version-$arch.tar.gz"
+else
+    archive="DLSSNR-AMD-Vulkan-Linux-$version-$arch.tar.gz"
+fi
 tar -C "$pkg" -czf "$out/$archive" .
 # The finished package goes beside the installer sources in linux/package/ (not in git).
 mv -f -- "$out/$archive" "linux/package/$archive"   # one copy only; package-build/ is scratch

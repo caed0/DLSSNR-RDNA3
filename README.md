@@ -28,20 +28,21 @@ Measured 2026-12-23 with `check_rdna3.py --perf 40`:
 
 | | 1080p | 1440p | 4K |
 | --- | --- | --- | --- |
-| `CC_SMALL_FP8` (the default) | 10.4 ms, 49.43 dB | 17.2 ms, 49.55 dB | 37.8 ms, 50.62 dB |
-| `CC_SMALL_FP8_OPTIMIZED`, Quality | 9.4 ms, 46.55 dB | 15.7 ms, 46.70 dB | 34.4 ms, 47.88 dB |
+| `CC_SMALL_FP8` (the default) | 10.4 ms, 49.43 dB | 17.2 ms, 49.55 dB | 38.0 ms, 50.62 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Quality | 9.4 ms, 46.55 dB | 15.7 ms, 46.70 dB | 34.5 ms, 47.88 dB |
 | `CC_SMALL_FP8_OPTIMIZED`, Performance | 9.2 ms, 46.09 dB | 15.3 ms, 45.19 dB | 32.4 ms, 44.78 dB |
-| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 8.6 ms, 44.54 dB | 14.7 ms, 43.94 dB | 30.8 ms, 43.15 dB |
-| `CC_SILVER_AARDWOLD` | 17.5 ms, 45.62 dB | 30.3 ms, 47.93 dB | 66.5 ms, 49.11 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 16.2 ms, 44.69 dB | 28.2 ms, 46.47 dB | 61.5 ms, 46.82 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 15.6 ms, 43.41 dB | 27.1 ms, 45.99 dB | 59.6 ms, 46.11 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 15.3 ms, 43.67 dB | 26.5 ms, 45.46 dB | 58.1 ms, 45.30 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 14.8 ms, 42.57 dB | 25.8 ms, 44.15 dB | 56.6 ms, 44.82 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 8.6 ms, 44.54 dB | 14.7 ms, 43.94 dB | 30.6 ms, 43.15 dB |
+| `CC_SILVER_AARDWOLD` | 17.5 ms, 45.62 dB | 30.5 ms, 47.93 dB | 66.8 ms, 49.11 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 16.1 ms, 44.69 dB | 27.9 ms, 46.47 dB | 61.6 ms, 46.82 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 15.6 ms, 43.41 dB | 27.1 ms, 45.99 dB | 59.8 ms, 46.11 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 15.2 ms, 43.67 dB | 26.5 ms, 45.46 dB | 58.3 ms, 45.30 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 14.8 ms, 42.57 dB | 26.1 ms, 44.15 dB | 56.9 ms, 44.82 dB |
 
-The two models are scored against different NVIDIA outputs, so their dB are not one scale. An RX 7900 XTX is faster:
-9.6 / 15.3 / 32.3 ms for `CC_SMALL_FP8` and 14.8 / 25.2 / 56.1 ms for `CC_SILVER_AARDWOLD`, measured before this update,
-which did not change either network's time (measured before and after on the RX 7900 XT). An RX 9070 XT (RDNA4) takes
-12.67 ms for `CC_SMALL_FP8` at 4K. The part of the frame the game itself needs is on top of this.
+The third current run was modestly slower for several entries (up to 0.5 ms); the table uses the median, not the
+fastest run. All three runs passed the exact-output checks.
+
+The two models are scored against different NVIDIA outputs, so their dB are not on one scale. An RX 9070 XT
+(RDNA4) takes 12.67 ms for `CC_SMALL_FP8` at 4K. The part of the frame the game itself needs is on top of this.
 
 Running the network at a lower resolution than the frame is the lever for 4K: Resolution in NR Control
 (`NRResolutionScale` for the RenoDX style, `model_scale` for the wilsjo2 style). Frame reuse is the other: the network
@@ -50,26 +51,22 @@ then runs on part of the frames only.
 The FP16 twins (below) make the network's working memory and weights three times the RDNA4 build's: at 4K 2.1 GB for
 `CC_SMALL_FP8` and 2.5 GB for `CC_SILVER_AARDWOLD`, images not counted.
 
-## Previous RDNA3 port release
+## Remeasured 0.0.6 baseline
 
-The latest public release in [mauri870/DLSSNR-RDNA3](https://github.com/mauri870/DLSSNR-RDNA3/releases/tag/0.0.6)
-reports these one-pass network times on an RX 7900 XTX:
+The [mauri870/DLSSNR-RDNA3 0.0.6 release](https://github.com/mauri870/DLSSNR-RDNA3/releases/tag/0.0.6)
+was remeasured on this same RX 7900 XT and Mesa 27.0.0-devel RADV driver, using the old release's own test harness.
+Both releases use the same fixed input frames and 40 timed network passes per sample; each value below is the median
+of three runs with DPM on auto and no manual clock lock. All runs passed their exact-output checks. 0.0.6's harness
+measures 1080p, 1440p and 4K, not 720p.
 
-| Network / level | 720p | 1080p | 1440p | 4K |
-| --- | --- | --- | --- | --- |
-| `CC_SILVER_AARDWOLD` (310.8.0) | 9.10 ms | 15.76 ms | 25.95 ms | 55.93 ms |
-| `CC_SILVER_AARDWOLD` + int4 mixed | 8.11 ms | 14.15 ms | 23.65 ms | 51.10 ms |
-| `CC_SMALL_FP8` (new default) | 5.33 ms | 9.62 ms | 15.31 ms | 32.33 ms |
-
-The comparable base-network times are shown against this release's RX 7900 XT medians:
-
-| Network | 0.0.6 RX 7900 XTX, 1080p / 1440p / 4K | Current RX 7900 XT, 1080p / 1440p / 4K | Observed difference (ms) |
+| Network / level | 0.0.6 on RX 7900 XT (1080p / 1440p / 4K) | Current release on RX 7900 XT (1080p / 1440p / 4K) | Observed difference (current - 0.0.6, ms) |
 | --- | --- | --- | --- |
-| `CC_SMALL_FP8` | 9.62 / 15.31 / 32.33 | 10.4 / 17.2 / 37.8 | +0.78 / +1.89 / +5.47 |
-| `CC_SILVER_AARDWOLD` | 15.76 / 25.95 / 55.93 | 17.5 / 30.3 / 66.5 | +1.74 / +4.35 / +10.57 |
+| `CC_SMALL_FP8` | 10.2 / 17.0 / 37.7 | 10.4 / 17.2 / 38.0 | +0.2 / +0.2 / +0.3 |
+| `CC_SILVER_AARDWOLD` | 17.4 / 30.5 / 66.9 | 17.5 / 30.5 / 66.8 | +0.1 / 0.0 / -0.1 |
 
-These are observed differences, not controlled speedups or regressions: the GPU model and measurement details differ.
-The 0.0.6 release notes also caution that machine state changes results and recommend comparing within the same table.
+Only the base networks available in both releases are compared here. The differences above compare measurements on the
+same GPU, driver and timing procedure; they are observed results, not guaranteed game-time changes. The original 0.0.6
+release-note timings were recorded on an RX 7900 XTX and are not used as this baseline.
 
 ## Upstream RDNA4 timing reference
 
@@ -80,28 +77,24 @@ side-by-side values are context, not a controlled benchmark or a direct speed ra
 
 | Network / level | Upstream RDNA4, 1080p / 1440p / 4K | RDNA3 port, 1080p / 1440p / 4K |
 | --- | --- | --- |
-| `CC_SMALL_FP8` | 3.27 / 5.53 / 12.67 ms | 10.6 / 17.2 / 38.0 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Quality | 2.90 / 4.84 / 11.09 ms | 9.8 / 16.0 / 34.8 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Performance | 2.70 / 4.47 / 9.78 ms | 9.6 / 15.6 / 32.7 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 2.46 / 4.31 / 9.24 ms | 8.9 / 15.0 / 30.9 ms |
-| `CC_SILVER_AARDWOLD` | 5.60 / 9.70 / 21.89 ms | 17.7 / 30.7 / 67.1 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 4.89 / 8.44 / 18.77 ms | 16.4 / 28.4 / 62.1 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 4.55 / 8.08 / 18.21 ms | 15.8 / 27.4 / 60.2 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 4.40 / 7.70 / 17.32 ms | 15.4 / 26.8 / 58.7 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 4.20 / 7.55 / 16.90 ms | 15.0 / 26.1 / 57.2 ms |
+| `CC_SMALL_FP8` | 3.27 / 5.53 / 12.67 ms | 10.4 / 17.2 / 38.0 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Quality | 2.90 / 4.84 / 11.09 ms | 9.4 / 15.7 / 34.5 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Performance | 2.70 / 4.47 / 9.78 ms | 9.2 / 15.3 / 32.4 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 2.46 / 4.31 / 9.24 ms | 8.6 / 14.7 / 30.6 ms |
+| `CC_SILVER_AARDWOLD` | 5.60 / 9.70 / 21.89 ms | 17.5 / 30.5 / 66.8 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 4.89 / 8.44 / 18.77 ms | 16.1 / 27.9 / 61.6 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 4.55 / 8.08 / 18.21 ms | 15.6 / 27.1 / 59.8 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 4.40 / 7.70 / 17.32 ms | 15.2 / 26.5 / 58.3 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 4.20 / 7.55 / 16.90 ms | 14.8 / 26.1 / 56.9 ms |
 
 Source: [upstream v0.1.1-alpha-hotfix README](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/raw/v0.1.1-alpha-hotfix/README.md).
 
 ## Performance notes in releases
 
-GitHub release notes list the changes since the previous release and compare the 1080p, 1440p and
-4K frame times with the previous RDNA3 release. The hosted release runner has no RDNA3 GPU, so the
-measurements are recorded in [`docs/performance/rdna3.json`](docs/performance/rdna3.json) from
-`python3 linux/test/check_rdna3.py --models DIR --perf`. Before each release, update its release tag,
-timings and hardware/method details with fresh results. If the hardware or method changes, the
-release notes show the results but do not claim a like-for-like percentage. The first release notes
-use the latest public RDNA3 release's measurements as historical context; its different RX 7900 XTX
-and test setup make a percentage comparison unreliable.
+GitHub release notes provide a concise overview, a full-changelog link and a frame-time comparison. The
+overview is maintained in [`docs/performance/rdna3.json`](docs/performance/rdna3.json) alongside the
+measurements. Before each release, update its tag, overview, timings and hardware/method details with fresh
+results.
 
 ## Companion project
 
@@ -317,7 +310,7 @@ NR_GPU=rdna3 bash linux/build/build_package.sh
 
 `build_package.sh` builds the network shaders (`linux/build/build_network.py rdna3`), the host code, the
 ReShade add-on, the OptiScaler DLLs and the model tools, and writes
-`linux/package/DLSSNR-AMD-Vulkan-Linux-<version>-x86_64-rdna3.tar.gz`. The version comes from the git tags
+`linux/package/DLSSNR-AMD-<version>-x86_64.tar.gz`. The version comes from the git tags
 (`linux/build/version.sh`; `-dirty` is appended when the tree has changes). `toolchain/`, `artifacts/` and
 `build/` hold downloaded and generated files and are never committed.
 
