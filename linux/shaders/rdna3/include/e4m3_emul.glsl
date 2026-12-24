@@ -32,6 +32,14 @@ float16_t nr_e4m3_decode(uint code) {
 #define NR_QUANT_F16_ONLY 0
 #endif
 
+// NR_QUANT_FMA selects how the rounding below is spelled, bit 1 for the f32 form, bit 2 for the packed f16 pair form.
+// Every value gives the same bits; which one a kernel is faster with is ACO's choice of code around it, so
+// pipelines.json can set it per pipeline. With the bit set the constant is built as M * 2^-20 (2^-7 in f16) by one
+// v_and_or_b32 and one max, and two FMAs scale it in place: one vector instruction a value less than add and subtract.
+#ifndef NR_QUANT_FMA
+#define NR_QUANT_FMA 0
+#endif
+
 // Rounding onto the e4m3 grid by adding and subtracting a constant whose ulp is the grid step.
 //
 // Adding M = 1.5 * 2^(E+20) to x, where 2^E <= |x| < 2^(E+1), leaves a sum whose ulp is 2^(E-3):
@@ -47,10 +55,16 @@ float nr_e4m3_round(float x) {
     return float(float16_t(clamp(x, -448.0, 448.0)));
 #endif
     precise float c = clamp(x, -448.0, 448.0);
+#if (NR_QUANT_FMA & 1) != 0
+    const float base = uintBitsToFloat(max((floatBitsToUint(c) & 0x7F800000u) | 0x00400000u, 0x3CC00000u));
+    precise float sum = fma(base, 1048576.0, c);
+    precise float r = fma(base, -1048576.0, sum);
+#else
     const uint u = floatBitsToUint(c);
     const uint magic = max(u & 0x7F800000u, 0x3C800000u) + 0x0A400000u;
     precise float sum = c + uintBitsToFloat(magic);
     precise float r = sum - uintBitsToFloat(magic);
+#endif
     return r;
 }
 
@@ -63,10 +77,16 @@ f16vec2 nr_e4m3_round_pair(f16vec2 x) {
     return clamp(x, f16vec2(-448.0hf), f16vec2(448.0hf));
 #endif
     precise f16vec2 c = clamp(x, f16vec2(-448.0hf), f16vec2(448.0hf));
+#if (NR_QUANT_FMA & 2) != 0
+    const f16vec2 base = uint16BitsToFloat16(max((float16BitsToUint16(c) & u16vec2(0x7C00us)) | u16vec2(0x0200us), u16vec2(0x2600us)));
+    precise f16vec2 sum = fma(base, f16vec2(128.0hf), c);
+    precise f16vec2 r = fma(base, f16vec2(-128.0hf), sum);
+#else
     const u16vec2 u = float16BitsToUint16(c);
     const f16vec2 magic = uint16BitsToFloat16(max(u & u16vec2(0x7C00us), u16vec2(0x2400us)) + u16vec2(0x1E00us));
     precise f16vec2 sum = c + magic;
     precise f16vec2 r = sum - magic;
+#endif
     return r;
 }
 

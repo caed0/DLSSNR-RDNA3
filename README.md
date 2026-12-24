@@ -28,18 +28,18 @@ Measured 2026-12-23 with `check_rdna3.py --perf 40`:
 
 | | 1080p | 1440p | 4K |
 | --- | --- | --- | --- |
-| `CC_SMALL_FP8` (the default) | 10.4 ms, 49.43 dB | 17.2 ms, 49.55 dB | 38.0 ms, 50.62 dB |
-| `CC_SMALL_FP8_OPTIMIZED`, Quality | 9.4 ms, 46.55 dB | 15.7 ms, 46.70 dB | 34.5 ms, 47.88 dB |
-| `CC_SMALL_FP8_OPTIMIZED`, Performance | 9.2 ms, 46.09 dB | 15.3 ms, 45.19 dB | 32.4 ms, 44.78 dB |
-| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 8.6 ms, 44.54 dB | 14.7 ms, 43.94 dB | 30.6 ms, 43.15 dB |
-| `CC_SILVER_AARDWOLD` | 17.5 ms, 45.62 dB | 30.5 ms, 47.93 dB | 66.8 ms, 49.11 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 16.1 ms, 44.69 dB | 27.9 ms, 46.47 dB | 61.6 ms, 46.82 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 15.6 ms, 43.41 dB | 27.1 ms, 45.99 dB | 59.8 ms, 46.11 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 15.2 ms, 43.67 dB | 26.5 ms, 45.46 dB | 58.3 ms, 45.30 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 14.8 ms, 42.57 dB | 26.1 ms, 44.15 dB | 56.9 ms, 44.82 dB |
+| `CC_SMALL_FP8` (the default) | 10.2 ms, 49.43 dB | 16.9 ms, 49.55 dB | 37.4 ms, 50.62 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Quality | 9.5 ms, 46.55 dB | 15.7 ms, 46.70 dB | 34.3 ms, 47.88 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Performance | 9.3 ms, 46.09 dB | 15.3 ms, 45.19 dB | 32.1 ms, 44.78 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 8.6 ms, 44.54 dB | 14.7 ms, 43.94 dB | 30.5 ms, 43.15 dB |
+| `CC_SILVER_AARDWOLD` | 17.4 ms, 45.62 dB | 30.3 ms, 47.93 dB | 66.3 ms, 49.11 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 16.2 ms, 44.69 dB | 28.1 ms, 46.47 dB | 61.4 ms, 46.82 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 15.5 ms, 43.41 dB | 27.1 ms, 45.99 dB | 59.5 ms, 46.11 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 15.1 ms, 43.67 dB | 26.4 ms, 45.46 dB | 58.1 ms, 45.30 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 14.8 ms, 42.57 dB | 25.8 ms, 44.15 dB | 56.6 ms, 44.82 dB |
 
-The third current run was modestly slower for several entries (up to 0.5 ms); the table uses the median, not the
-fastest run. All three runs passed the exact-output checks.
+The table uses the median of three alternating 40-pass measurements against the previous build. All before/after
+outputs were bit-identical.
 
 The two models are scored against different NVIDIA outputs, so their dB are not on one scale. An RX 9070 XT
 (RDNA4) takes 12.67 ms for `CC_SMALL_FP8` at 4K. The part of the frame the game itself needs is on top of this.
@@ -61,8 +61,8 @@ measures 1080p, 1440p and 4K, not 720p.
 
 | Network / level | 0.0.6 on RX 7900 XT (1080p / 1440p / 4K) | Current release on RX 7900 XT (1080p / 1440p / 4K) | Observed difference (current - 0.0.6, ms) |
 | --- | --- | --- | --- |
-| `CC_SMALL_FP8` | 10.2 / 17.0 / 37.7 | 10.4 / 17.2 / 38.0 | +0.2 / +0.2 / +0.3 |
-| `CC_SILVER_AARDWOLD` | 17.4 / 30.5 / 66.9 | 17.5 / 30.5 / 66.8 | +0.1 / 0.0 / -0.1 |
+| `CC_SMALL_FP8` | 10.2 / 17.0 / 37.7 | 10.2 / 16.9 / 37.4 | +0.0 / -0.1 / -0.3 |
+| `CC_SILVER_AARDWOLD` | 17.4 / 30.5 / 66.9 | 17.4 / 30.3 / 66.3 | +0.0 / -0.2 / -0.6 |
 
 Only the base networks available in both releases are compared here. The differences above compare measurements on the
 same GPU, driver and timing procedure; they are observed results, not guaranteed game-time changes. The original 0.0.6
@@ -77,15 +77,15 @@ side-by-side values are context, not a controlled benchmark or a direct speed ra
 
 | Network / level | Upstream RDNA4, 1080p / 1440p / 4K | RDNA3 port, 1080p / 1440p / 4K |
 | --- | --- | --- |
-| `CC_SMALL_FP8` | 3.27 / 5.53 / 12.67 ms | 10.4 / 17.2 / 38.0 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Quality | 2.90 / 4.84 / 11.09 ms | 9.4 / 15.7 / 34.5 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Performance | 2.70 / 4.47 / 9.78 ms | 9.2 / 15.3 / 32.4 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 2.46 / 4.31 / 9.24 ms | 8.6 / 14.7 / 30.6 ms |
-| `CC_SILVER_AARDWOLD` | 5.60 / 9.70 / 21.89 ms | 17.5 / 30.5 / 66.8 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 4.89 / 8.44 / 18.77 ms | 16.1 / 27.9 / 61.6 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 4.55 / 8.08 / 18.21 ms | 15.6 / 27.1 / 59.8 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 4.40 / 7.70 / 17.32 ms | 15.2 / 26.5 / 58.3 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 4.20 / 7.55 / 16.90 ms | 14.8 / 26.1 / 56.9 ms |
+| `CC_SMALL_FP8` | 3.27 / 5.53 / 12.67 ms | 10.2 / 16.9 / 37.4 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Quality | 2.90 / 4.84 / 11.09 ms | 9.5 / 15.7 / 34.3 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Performance | 2.70 / 4.47 / 9.78 ms | 9.3 / 15.3 / 32.1 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 2.46 / 4.31 / 9.24 ms | 8.6 / 14.7 / 30.5 ms |
+| `CC_SILVER_AARDWOLD` | 5.60 / 9.70 / 21.89 ms | 17.4 / 30.3 / 66.3 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 4.89 / 8.44 / 18.77 ms | 16.2 / 28.1 / 61.4 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 4.55 / 8.08 / 18.21 ms | 15.5 / 27.1 / 59.5 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 4.40 / 7.70 / 17.32 ms | 15.1 / 26.4 / 58.1 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 4.20 / 7.55 / 16.90 ms | 14.8 / 25.8 / 56.6 ms |
 
 Source: [upstream v0.1.1-alpha-hotfix README](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/raw/v0.1.1-alpha-hotfix/README.md).
 
@@ -119,6 +119,11 @@ copied into it. It is checked against a bit-level rounding over every f32 bit pa
 (`linux/test/e4m3_round_test`), and against the reference over every f16 input. A NaN input is not
 preserved; none reaches a quantiser in the network.
 
+The rounding has a second spelling with the same bits (`NR_QUANT_FMA`, `e4m3_emul.glsl`): one
+`v_and_or_b32` and one max build the constant divided by 2^20 (2^7 in f16), and two FMAs scale it in
+place of the add and subtract, one vector instruction a value less. Which spelling a kernel is faster
+with is measured, not predicted, so `pipelines.json` sets it per pipeline.
+
 The RDNA4 shaders are not touched: the RDNA3 network is `linux/shaders/rdna3/`, built with
 `linux/build/arch/rdna3.sh`. Three properties of gfx11 had to be measured, and the RDNA4 shaders assumed
 none of them: an accumulator component `c` of lane `l` is element `(2c + l/16, l%16)`; an A or B fragment
@@ -150,6 +155,12 @@ bit-identical before and after. 4K network time of `CC_SILVER_AARDWOLD` on an RX
 | ViT contraction GEMM and C=512 attention in 256 VGPRs | 62 | 58 |
 | the e4m3 rounding constant positive for either sign (about 7 % fewer vector instructions in all, 2 % of the frame) | 58 | 56 |
 | register operands built with every k pair swapped (one permute and two packs a pair instead of one permute, two selects and two packs; the weight tiles they meet are stored to match), and the ViT FFN expand on eight waves of 2x4 fragments instead of four of 4x4 (no spill) | 56 | 55.5 |
+
+In this release, the FMA spelling of the rounding (`NR_QUANT_FMA`) is selected only in the kernels it helps. Against
+the immediately preceding build on an RX 7900 XT, `CC_SILVER_AARDWOLD` at 4K drops from 67.0 to 66.3 ms; across the
+networks and resolutions the measured changes range from 0.1 to 1.5 % faster. Outputs remain bit-identical. This
+small difference is close to measurement variability; it is not a game-frame-rate claim. Setting it in every pipeline
+gains less: `fswinpup256` is 0.3 ms slower with both forms than with the f32 one alone.
 
 What mattered, most important first:
 

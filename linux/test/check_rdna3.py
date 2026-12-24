@@ -16,7 +16,7 @@ weights are not in the repository. The optimized networks' weights are made from
 What it runs, on the first discrete GPU:
   1. the e4m3 quantiser and decoder of linux/shaders/rdna3 against the host's reference over every f16
      input, the f32 and packed-f16 rounding forms against the bit-level rounding over every f32 bit
-     pattern and every pair of f16 patterns (4 billion each), and the lane halves the WMMA reads its
+     pattern and every pair of f16 patterns (4 billion each), all of it also as NR_QUANT_FMA=3, and the lane halves the WMMA reads its
      operands from (wmma_half_probe), which the operand layout of the kernels depends on;
   2. the made weights against the SHA-256 the package ships (those of RDNA4: the arithmetic is the same);
   3. every int4 pipeline built with its WMMA rewrite (int4_pipelines), also those no frame below dispatches;
@@ -189,6 +189,9 @@ def build(models):
     for test in ("e4m3_emul_test", "e4m3_round_test", "wmma_half_probe"):
         run([glslang, "-V", "--target-env", "vulkan1.3", "-Ilinux/shaders/rdna3/include",
              f"linux/test/{test}.comp", "-o", BUILD / f"{test}.spv"])
+    for test in ("e4m3_emul_test", "e4m3_round_test"):   # the FMA forms some pipelines take (NR_QUANT_FMA)
+        run([glslang, "-V", "--target-env", "vulkan1.3", "-DNR_QUANT_FMA=3", "-Ilinux/shaders/rdna3/include",
+             f"linux/test/{test}.comp", "-o", BUILD / f"{test}_fma.spv"])
     # the weights, as install.sh makes them
     for name, path in source.items():
         shutil.copyfile(path, DATA / name)
@@ -204,9 +207,11 @@ def build(models):
 # ---- the checks ----------------------------------------------------------------------------------
 def check_quantiser():
     ok = True
-    for test in ("e4m3_emul_test", "e4m3_round_test", "wmma_half_probe"):
-        r = subprocess.run([str(BUILD / test), str(BUILD / f"{test}.spv")], capture_output=True, text=True)
-        print(r.stdout.strip() + ("" if r.returncode == 0 else "   FAIL"))
+    for test, spv in (("e4m3_emul_test", "e4m3_emul_test"), ("e4m3_emul_test", "e4m3_emul_test_fma"),
+                      ("e4m3_round_test", "e4m3_round_test"), ("e4m3_round_test", "e4m3_round_test_fma"),
+                      ("wmma_half_probe", "wmma_half_probe")):
+        r = subprocess.run([str(BUILD / test), str(BUILD / f"{spv}.spv")], capture_output=True, text=True)
+        print(("NR_QUANT_FMA=3: " if spv.endswith("_fma") else "") + r.stdout.strip() + ("" if r.returncode == 0 else "   FAIL"))
         ok = ok and r.returncode == 0
     return ok
 
