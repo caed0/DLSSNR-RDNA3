@@ -1,11 +1,10 @@
-# Builds the packages on every push and pull request, and attaches them to a GitHub release when a v*
-# tag is pushed. The version in the package names comes from the tags (*/build/version.sh). No
-# package contains a model: the installers extract it from the user's own nvngx_dlssnr.dll.
+# Builds the package for pull requests and manual runs, and publishes it to a GitHub release on v* tag
+# pushes. The version in the package names comes from the tags (*/build/version.sh). No package contains
+# a model: the installers extract it from the user's own nvngx_dlssnr.dll.
 name: Packages
 
 on:
   push:
-    branches: [rdna3]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
