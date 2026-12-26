@@ -27,22 +27,22 @@ without warranty; see [LICENSE](LICENSE).
 
 The network's time per frame on an RX 7900 XT, one pass, wall time from submit to completion (medians of three runs of
 40 passes each, Mesa DPM auto with no manual clock lock), and PSNR against NVIDIA's output of the same model.
-Measured 2026-12-23 with `check_rdna3.py --perf 40`:
+Measured 2026-12-26 with `check_rdna3.py --perf 40`:
 
 | | 1080p | 1440p | 4K |
 | --- | --- | --- | --- |
-| `CC_SMALL_FP8` (the default) | 10.2 ms, 49.43 dB | 16.9 ms, 49.55 dB | 37.4 ms, 50.62 dB |
-| `CC_SMALL_FP8_OPTIMIZED`, Quality | 9.5 ms, 46.55 dB | 15.7 ms, 46.70 dB | 34.3 ms, 47.88 dB |
-| `CC_SMALL_FP8_OPTIMIZED`, Performance | 9.3 ms, 46.09 dB | 15.3 ms, 45.19 dB | 32.1 ms, 44.78 dB |
-| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 8.6 ms, 44.54 dB | 14.7 ms, 43.94 dB | 30.5 ms, 43.15 dB |
-| `CC_SILVER_AARDWOLD` | 17.4 ms, 45.62 dB | 30.3 ms, 47.93 dB | 66.3 ms, 49.11 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 16.2 ms, 44.69 dB | 28.1 ms, 46.47 dB | 61.4 ms, 46.82 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 15.5 ms, 43.41 dB | 27.1 ms, 45.99 dB | 59.5 ms, 46.11 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 15.1 ms, 43.67 dB | 26.4 ms, 45.46 dB | 58.1 ms, 45.30 dB |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 14.8 ms, 42.57 dB | 25.8 ms, 44.15 dB | 56.6 ms, 44.82 dB |
+| `CC_SMALL_FP8` (the default) | 10.5 ms, 49.43 dB | 17.1 ms, 49.55 dB | 37.6 ms, 50.62 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Quality | 9.4 ms, 46.55 dB | 15.6 ms, 46.70 dB | 34.2 ms, 47.88 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Performance | 9.3 ms, 46.09 dB | 15.2 ms, 45.19 dB | 32.1 ms, 44.78 dB |
+| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 8.6 ms, 44.54 dB | 14.6 ms, 43.94 dB | 30.2 ms, 43.15 dB |
+| `CC_SILVER_AARDWOLD` | 17.3 ms, 45.62 dB | 30.2 ms, 47.93 dB | 66.2 ms, 49.11 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 16.1 ms, 44.69 dB | 27.8 ms, 46.47 dB | 61.1 ms, 46.82 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 15.4 ms, 43.41 dB | 27.0 ms, 45.99 dB | 59.2 ms, 46.11 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 15.1 ms, 43.67 dB | 26.4 ms, 45.46 dB | 57.8 ms, 45.30 dB |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 14.6 ms, 42.57 dB | 25.6 ms, 44.15 dB | 56.5 ms, 44.82 dB |
 
-The table uses the median of three alternating 40-pass measurements against the previous build. All before/after
-outputs were bit-identical.
+Each value is the median of three independent full-suite runs of 40 timed network passes per resolution. Every run
+passed the exact-output checks.
 
 The two models are scored against different NVIDIA outputs, so their dB are not on one scale. An RX 9070 XT
 (RDNA4) takes 12.67 ms for `CC_SMALL_FP8` at 4K. The part of the frame the game itself needs is on top of this.
@@ -59,13 +59,13 @@ The FP16 twins (below) make the network's working memory and weights three times
 The [mauri870/DLSSNR-RDNA3 0.0.6 release](https://github.com/mauri870/DLSSNR-RDNA3/releases/tag/0.0.6)
 was remeasured on this same RX 7900 XT and Mesa 27.0.0-devel RADV driver, using the old release's own test harness.
 Both releases use the same fixed input frames and 40 timed network passes per sample; each value below is the median
-of three runs with DPM on auto and no manual clock lock. All runs passed their exact-output checks. 0.0.6's harness
+of three runs with DPM on auto and no manual clock lock. All current-branch runs passed their exact-output checks. 0.0.6's harness
 measures 1080p, 1440p and 4K, not 720p.
 
-| Network / level | 0.0.6 on RX 7900 XT (1080p / 1440p / 4K) | Current release on RX 7900 XT (1080p / 1440p / 4K) | Observed difference (current - 0.0.6, ms) |
+| Network / level | 0.0.6 on RX 7900 XT (1080p / 1440p / 4K) | Current branch build on RX 7900 XT (1080p / 1440p / 4K) | Observed difference (current - 0.0.6, ms) |
 | --- | --- | --- | --- |
-| `CC_SMALL_FP8` | 10.2 / 17.0 / 37.7 | 10.2 / 16.9 / 37.4 | +0.0 / -0.1 / -0.3 |
-| `CC_SILVER_AARDWOLD` | 17.4 / 30.5 / 66.9 | 17.4 / 30.3 / 66.3 | +0.0 / -0.2 / -0.6 |
+| `CC_SMALL_FP8` | 10.2 / 17.0 / 37.7 | 10.5 / 17.1 / 37.6 | +0.3 / +0.1 / -0.1 |
+| `CC_SILVER_AARDWOLD` | 17.4 / 30.5 / 66.9 | 17.3 / 30.2 / 66.2 | -0.1 / -0.3 / -0.7 |
 
 Only the base networks available in both releases are compared here. The differences above compare measurements on the
 same GPU, driver and timing procedure; they are observed results, not guaranteed game-time changes. The original 0.0.6
@@ -80,15 +80,15 @@ side-by-side values are context, not a controlled benchmark or a direct speed ra
 
 | Network / level | Upstream RDNA4, 1080p / 1440p / 4K | RDNA3 port, 1080p / 1440p / 4K |
 | --- | --- | --- |
-| `CC_SMALL_FP8` | 3.27 / 5.53 / 12.67 ms | 10.2 / 16.9 / 37.4 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Quality | 2.90 / 4.84 / 11.09 ms | 9.5 / 15.7 / 34.3 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Performance | 2.70 / 4.47 / 9.78 ms | 9.3 / 15.3 / 32.1 ms |
-| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 2.46 / 4.31 / 9.24 ms | 8.6 / 14.7 / 30.5 ms |
-| `CC_SILVER_AARDWOLD` | 5.60 / 9.70 / 21.89 ms | 17.4 / 30.3 / 66.3 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 4.89 / 8.44 / 18.77 ms | 16.2 / 28.1 / 61.4 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 4.55 / 8.08 / 18.21 ms | 15.5 / 27.1 / 59.5 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 4.40 / 7.70 / 17.32 ms | 15.1 / 26.4 / 58.1 ms |
-| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 4.20 / 7.55 / 16.90 ms | 14.8 / 25.8 / 56.6 ms |
+| `CC_SMALL_FP8` | 3.27 / 5.53 / 12.67 ms | 10.5 / 17.1 / 37.6 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Quality | 2.90 / 4.84 / 11.09 ms | 9.4 / 15.6 / 34.2 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Performance | 2.70 / 4.47 / 9.78 ms | 9.3 / 15.2 / 32.1 ms |
+| `CC_SMALL_FP8_OPTIMIZED`, Ultra Performance | 2.46 / 4.31 / 9.24 ms | 8.6 / 14.6 / 30.2 ms |
+| `CC_SILVER_AARDWOLD` | 5.60 / 9.70 / 21.89 ms | 17.3 / 30.2 / 66.2 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Quality | 4.89 / 8.44 / 18.77 ms | 16.1 / 27.8 / 61.1 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Balanced | 4.55 / 8.08 / 18.21 ms | 15.4 / 27.0 / 59.2 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Performance | 4.40 / 7.70 / 17.32 ms | 15.1 / 26.4 / 57.8 ms |
+| `CC_SILVER_AARDWOLD_OPTIMIZED`, Ultra Performance | 4.20 / 7.55 / 16.90 ms | 14.6 / 25.6 / 56.5 ms |
 
 Source: [upstream v0.1.1-alpha-hotfix README](https://gitlab.com/mochizuki0323/DLSSNR-AMD/-/raw/v0.1.1-alpha-hotfix/README.md).
 

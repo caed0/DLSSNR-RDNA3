@@ -7,10 +7,14 @@
 #include <string>
 #include "nr_path_u8.hpp"
 
+#ifndef NR_ARCH_RDNA3
+#define NR_ARCH_RDNA3 0
+#endif
+
 namespace nr {
 // The networks a user picks, by the DLL's own codenames (dlssnr-amd.ini [Network] Model, NR Control, the log).
 // CC_SMALL_FP8_OPTIMIZED and CC_SILVER_AARDWOLD_OPTIMIZED are ours, not the DLL's: CC_SMALL_FP8 and CC_SILVER_AARDWOLD
-// made faster, with weights derived at install. Both use a single preset on RDNA 4.
+// made faster, with weights derived at install. RDNA 3 exposes their levels; RDNA 4 uses a single preset.
 // Preserve the indices used by older configurations.
 enum NetworkChoice : int {
     kSmallFp8 = 0, kSilverAardwold = 1, kSilverAardwoldOptimized = 2, kSmallFp8Optimized = 3,
@@ -28,12 +32,32 @@ inline bool network_silver_aardwold_optimized(int n) {
 inline bool network_small_fp8_optimized(int n) {
     return n == kSmallFp8Optimized || n == kSmallFp8OptimizedPerformance || n == kSmallFp8OptimizedUltra;
 }
-inline bool network_levelled(int) { return false; }
-inline int network_with_layers(int n, int) {
+inline bool network_levelled(int n) {
+    return NR_ARCH_RDNA3 && (network_silver_aardwold_optimized(n) || network_small_fp8_optimized(n));
+}
+inline int network_with_layers(int n, int level) {
+#if NR_ARCH_RDNA3
+    if (network_small_fp8_optimized(n))
+        return level == kLayersUltra ? kSmallFp8OptimizedUltra
+             : level == kLayersPerformance ? kSmallFp8OptimizedPerformance : kSmallFp8Optimized;
+    return !network_silver_aardwold_optimized(n) ? n : level == kLayersQuality ? kSilverAardwoldOptimizedFp8
+         : level == kLayersPerformance ? kSilverAardwoldOptimizedPerformance
+         : level == kLayersUltra ? kSilverAardwoldOptimizedUltra : kSilverAardwoldOptimized;
+#else
+    (void)level;
     if (network_small_fp8_optimized(n)) return kSmallFp8Optimized;
     return network_silver_aardwold_optimized(n) ? kSilverAardwoldOptimizedFp8 : n;
+#endif
 }
-inline int network_with_levels(int n, int, int) { return network_with_layers(n, kLayersQuality); }
+inline int network_with_levels(int n, int silver_aardwold_layers, int small_fp8_layers) {
+#if NR_ARCH_RDNA3
+    return network_with_layers(n, network_small_fp8_optimized(n) ? small_fp8_layers : silver_aardwold_layers);
+#else
+    (void)silver_aardwold_layers;
+    (void)small_fp8_layers;
+    return network_with_layers(n, kLayersQuality);
+#endif
+}
 inline int network_layers(int n) {
     if (network_small_fp8_optimized(n))
         return n == kSmallFp8OptimizedUltra ? kLayersUltra : n == kSmallFp8OptimizedPerformance ? kLayersPerformance
@@ -46,13 +70,18 @@ inline const char* layers_word(int level) {
     return level == kLayersQuality ? "quality" : level == kLayersPerformance ? "performance"
          : level == kLayersUltra ? "ultra performance" : "balanced";
 }
-// The order the networks are listed in (CC_SMALL_FP8's two together, then CC_SILVER_AARDWOLD's; each optimized network
-// once, as its Layers key picks its level) and the hotkey cycles them in. kNetworkOrder: every network, for the
-// tables that show each one apart (video memory).
+// The list shows each optimized network once, with its level in the Layers key. RDNA 3's hotkey cycles kNetworkOrder
+// (each level separately); RDNA 4 cycles the four single-preset choices.
 inline constexpr int kNetworkListed = 4;
 inline constexpr int kNetworkList[kNetworkListed] = {kSmallFp8, kSmallFp8Optimized, kSilverAardwold,
                                                      kSilverAardwoldOptimized};
+#if NR_ARCH_RDNA3
+inline constexpr int kNetworkOrder[kNetworkChoices] = {kSmallFp8, kSmallFp8Optimized, kSmallFp8OptimizedPerformance,
+    kSmallFp8OptimizedUltra, kSilverAardwold, kSilverAardwoldOptimizedFp8, kSilverAardwoldOptimized,
+    kSilverAardwoldOptimizedPerformance, kSilverAardwoldOptimizedUltra};
+#else
 inline constexpr int kNetworkOrder[] = {kSmallFp8, kSmallFp8Optimized, kSilverAardwold, kSilverAardwoldOptimizedFp8};
+#endif
 // The list's entry of a network (an optimized network's levels: its own entry).
 inline int network_listed(int n) {
     return network_silver_aardwold_optimized(n) ? kSilverAardwoldOptimized : network_small_fp8_optimized(n) ? kSmallFp8Optimized : n;
@@ -70,7 +99,20 @@ inline const char* network_codename(int n) {
          : network_small_fp8_optimized(n) ? "CC_SMALL_FP8_OPTIMIZED" : "?";
 }
 // The name shown where the optimized ones must be told apart (logs, the OSD, NR Control's tables).
-inline const char* network_label(int n) { return network_codename(n); }
+inline const char* network_label(int n) {
+#if NR_ARCH_RDNA3
+    return n == kSilverAardwoldOptimizedFp8 ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: quality)"
+         : n == kSilverAardwoldOptimized ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: balanced)"
+         : n == kSilverAardwoldOptimizedPerformance ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: performance)"
+         : n == kSilverAardwoldOptimizedUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED (layers: ultra performance)"
+         : n == kSmallFp8Optimized ? "CC_SMALL_FP8_OPTIMIZED (layers: quality)"
+         : n == kSmallFp8OptimizedPerformance ? "CC_SMALL_FP8_OPTIMIZED (layers: performance)"
+         : n == kSmallFp8OptimizedUltra ? "CC_SMALL_FP8_OPTIMIZED (layers: ultra performance)"
+         : network_codename(n);
+#else
+    return network_codename(n);
+#endif
+}
 // A codename; -1 for anything else (case-insensitive). CC_SILVER_AARDWOLD_OPTIMIZED: kSilverAardwoldOptimized,
 // CC_SMALL_FP8_OPTIMIZED: kSmallFp8Optimized (their Layers keys pick the level).
 inline int network_choice(std::string v) {

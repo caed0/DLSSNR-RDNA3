@@ -16,6 +16,7 @@ int main(int argc, char** argv) try {
     for (const auto& e : std::filesystem::directory_iterator(argv[1]))
         if (e.path().extension() == ".iu4") { std::filesystem::path spv = e.path(); spv.replace_extension(""); names.push_back(spv.string()); }
     std::sort(names.begin(), names.end());
+    if (names.empty()) throw std::runtime_error("no INT4 pipeline markers found in " + std::string(argv[1]));
     int failed = 0;
     for (const auto& spv : names) {
         nrvk::Kernel kernel;

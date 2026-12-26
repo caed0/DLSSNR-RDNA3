@@ -197,7 +197,7 @@ def build(models):
         shutil.copyfile(path, DATA / name)
     for codename in (SILVER, SMALL):
         run([sys.executable, "linux/build/delta_weights.py", "apply", DATA / f"{codename[:-len('_OPTIMIZED')]}.bin",
-             f"linux/data/{codename}/{codename}.delta", DATA / f"{codename}.bin"])
+             f"linux/data/{codename}/rdna3/{codename}.delta", DATA / f"{codename}.bin"])
         make = [INT4 / "dlssnr-int4-weights", "--network", codename]
         run(make + [DATA / f"{codename}.bin", DATA / f"{codename}-ultra", DATA / f"{codename}_INT4.bin"])
         if codename == SMALL:
@@ -221,7 +221,10 @@ def check_weights():
     ok = True
     for name, folder in ((SILVER, SILVER), (SMALL, SMALL), (f"{SILVER}_INT4", f"{SILVER}-balanced/{tables}"),
                          (f"{SMALL}_INT4", f"{SMALL}-ultra/{tables}"), (f"{SMALL}_INT4_SINK", f"{SMALL}-ultra/{tables}")):
-        want = (ROOT / "linux" / "data" / folder / f"{name}.bin.sha256").read_text().split()[0]
+        data_dir = ROOT / "linux" / "data" / folder
+        if name in (SILVER, SMALL):
+            data_dir /= "rdna3"
+        want = (data_dir / f"{name}.bin.sha256").read_text().split()[0]
         got = sha256(DATA / f"{name}.bin")
         ok = ok and got == want
         print(f"weights: {name}.bin {'identical to the shipped SHA-256' if got == want else 'FAIL (' + got[:16] + ', want ' + want[:16] + ')'}")
@@ -435,7 +438,7 @@ def main():
     if args.perf:
         print(f"\n{'time per frame (network, wall)':<44}" + "".join(f"{k:>10}" for k in FRAMES))
         for name, perf in times.items():
-            print(f"{name:<44}" + "".join(f"{perf[k]:>7.1f} ms" for k in FRAMES))
+            print(f"{name:<44}" + "".join(f"{perf[k]:>8.3f} ms" for k in FRAMES))
     if args.update_golden:
         golden_file.write_text(json.dumps({k: golden[k] for k in NETWORKS if k in golden}, indent=1) + "\n")
         print(f"\ngolden recorded in {GOLDEN}")

@@ -1,6 +1,7 @@
 #pragma once
-// [CC_SMALL_FP8_OPTIMIZED] Layers: 0 / 1 Quality (default), 2 Performance,
-// 3 Ultra Performance. No other network has levels. Read by the runtime
+// [CC_SILVER_AARDWOLD_OPTIMIZED] Layers: 0 Quality, 1 Balanced, 2 Performance,
+// 3 Ultra Performance (default). [CC_SMALL_FP8_OPTIMIZED] uses 0 Quality (default),
+// 2 Performance, 3 Ultra Performance. RDNA 4 ignores levels. Read by the runtime
 // when its caller does not say (RuntimeConfig::layers), and by the config parser. -1: no file, no such key or no
 // readable value - the network's default.
 #include <cctype>

@@ -33,6 +33,11 @@ R = Path(__file__).resolve().parents[2]
 # wilsjo2 flow's): the alpha restore, the depth guide's copy and the blit for compute-only command buffers
 RUNTIME = ['runtime_alpha', 'runtime_depth', 'runtime_blit']
 MOTION = ['motion_luma', 'motion_estimate']
+SILVER_INT4 = {
+    'CC_SILVER_AARDWOLD_OPTIMIZED-balanced',
+    'CC_SILVER_AARDWOLD_OPTIMIZED-performance',
+    'CC_SILVER_AARDWOLD_OPTIMIZED-ultra',
+}
 
 # Every glslang run of this build is queued (glslang) and run at the end (run_queued), NR_SHADER_JOBS at a time - by
 # default the CPUs shared with the steps linux/build/parallel.sh runs beside this one (CPUs / its NR_JOBS); each run
@@ -130,6 +135,12 @@ def main():
     for k in MOTION:
         glslang(a.arch, R / 'linux/shaders/passes' / f'{k}.comp', [], out / 'temporal' / f'{k}.spv')
     shutil.copy2(out / 'shader-constants.txt', out / 'temporal' / 'shader-constants.txt')
+    if overlay in SILVER_INT4 or overlay == 'CC_SMALL_FP8_OPTIMIZED-ultra':
+        for name in i4['iu4']:
+            (out / f'g_{name}.spv.iu4').write_text('0\n')
+    if overlay in SILVER_INT4:
+        hs = sorted(k for k, e in pipelines.items() if 'NR_ACT_HS=2' in e['defines'])
+        (out / 'hs-pipelines.txt').write_text('\n'.join(hs) + '\n')
     consth = sorted(k for k, e in pipelines.items() if 'NR_CONSTH=1' in e['defines'])
     if consth:
         (out / 'const-heads.txt').write_text('\n'.join(consth) + '\n')

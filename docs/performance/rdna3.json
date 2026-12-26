@@ -1,102 +1,102 @@
 {
-  "recorded_for_release": "v0.1.1-alpha-hotfix-rdna3",
-  "release_overview": "Rebased the Linux RDNA3 port on upstream v0.1.1-alpha-hotfix, bringing the updated base and optimized network lineup to Radeon RX 7000 cards. The RDNA3 package includes optimized levels with int4 layers where supported.\n\nAdded bit-identical FMA-based e4m3 rounding selected per pipeline. On an RX 7900 XT this reduces network time by about 1% in most measured cases, with no output changes. Refreshed the RX 7900 XT measurements and the same-GPU comparison with the 0.0.6 base networks.",
-  "measured_on": "2026-12-24",
+  "recorded_for_release": "v0.1.2-alpha-hotfix-rdna3",
+  "release_overview": "Rebased the Linux RDNA3 port on upstream v0.1.2-alpha-hotfix while restoring RDNA3-specific optimized network levels, matched weight deltas, and INT4 setup. Revalidated exact outputs for both base networks and every optimized level. Refreshed the RX 7900 XT measurements; the package carries no model weights.",
+  "measured_on": "2026-12-26",
   "gpu": "AMD Radeon RX 7900 XT",
   "driver": "Mesa 27.0.0-devel RADV (git-3330365c23)",
-  "method": "linux/test/run_frame; median of three alternating before/after runs of 40 timed network passes per network and resolution; DPM auto, no manual clock lock; output hashes matched exactly.",
+  "method": "linux/test/check_rdna3.py --skip-build --perf 40; median of three independent full-suite runs, 40 timed network passes per network and resolution; DPM auto, no manual clock lock; every run passed exact-output checks.",
   "frame_times_ms": {
     "CC_SMALL_FP8": {
-      "1080p": 10.232,
-      "1440p": 16.931,
-      "4K": 37.403
+      "1080p": 10.455,
+      "1440p": 17.077,
+      "4K": 37.595
     },
     "CC_SMALL_FP8_OPTIMIZED (Quality)": {
-      "1080p": 9.509,
-      "1440p": 15.665,
-      "4K": 34.323
+      "1080p": 9.446,
+      "1440p": 15.638,
+      "4K": 34.167
     },
     "CC_SMALL_FP8_OPTIMIZED (Performance)": {
-      "1080p": 9.290,
-      "1440p": 15.260,
-      "4K": 32.129
+      "1080p": 9.268,
+      "1440p": 15.227,
+      "4K": 32.098
     },
     "CC_SMALL_FP8_OPTIMIZED (Ultra Performance)": {
-      "1080p": 8.655,
-      "1440p": 14.678,
-      "4K": 30.478
+      "1080p": 8.599,
+      "1440p": 14.605,
+      "4K": 30.245
     },
     "CC_SILVER_AARDWOLD": {
-      "1080p": 17.418,
-      "1440p": 30.319,
-      "4K": 66.290
+      "1080p": 17.310,
+      "1440p": 30.210,
+      "4K": 66.200
     },
     "CC_SILVER_AARDWOLD_OPTIMIZED (Quality)": {
-      "1080p": 16.194,
-      "1440p": 28.103,
-      "4K": 61.431
+      "1080p": 16.052,
+      "1440p": 27.822,
+      "4K": 61.127
     },
     "CC_SILVER_AARDWOLD_OPTIMIZED (Balanced)": {
-      "1080p": 15.515,
-      "1440p": 27.071,
-      "4K": 59.478
+      "1080p": 15.434,
+      "1440p": 27.042,
+      "4K": 59.150
     },
     "CC_SILVER_AARDWOLD_OPTIMIZED (Performance)": {
-      "1080p": 15.137,
-      "1440p": 26.386,
-      "4K": 58.091
+      "1080p": 15.066,
+      "1440p": 26.357,
+      "4K": 57.777
     },
     "CC_SILVER_AARDWOLD_OPTIMIZED (Ultra Performance)": {
-      "1080p": 14.787,
-      "1440p": 25.756,
-      "4K": 56.600
+      "1080p": 14.580,
+      "1440p": 25.588,
+      "4K": 56.541
     }
   },
   "run_samples_ms": {
     "CC_SMALL_FP8": {
-      "1080p": [10.188, 10.270, 10.232],
-      "1440p": [16.877, 16.931, 17.365],
-      "4K": [37.388, 37.471, 37.403]
+      "1080p": [10.364, 10.491, 10.455],
+      "1440p": [16.996, 17.077, 17.103],
+      "4K": [37.429, 37.713, 37.595]
     },
     "CC_SMALL_FP8_OPTIMIZED (Quality)": {
-      "1080p": [9.509, 9.660, 9.502],
-      "1440p": [15.636, 15.871, 15.665],
-      "4K": [34.323, 34.376, 34.247]
+      "1080p": [9.433, 9.477, 9.446],
+      "1440p": [15.539, 15.638, 15.640],
+      "4K": [34.023, 34.187, 34.167]
     },
     "CC_SMALL_FP8_OPTIMIZED (Performance)": {
-      "1080p": [9.255, 9.404, 9.290],
-      "1440p": [15.260, 15.434, 15.202],
-      "4K": [32.124, 32.290, 32.129]
+      "1080p": [9.323, 9.268, 9.185],
+      "1440p": [15.276, 15.227, 15.147],
+      "4K": [32.120, 32.098, 31.973]
     },
     "CC_SMALL_FP8_OPTIMIZED (Ultra Performance)": {
-      "1080p": [8.655, 8.676, 8.606],
-      "1440p": [14.585, 14.794, 14.678],
-      "4K": [30.310, 30.498, 30.478]
+      "1080p": [8.599, 8.594, 8.734],
+      "1440p": [14.663, 14.587, 14.605],
+      "4K": [30.245, 30.324, 30.189]
     },
     "CC_SILVER_AARDWOLD": {
-      "1080p": [17.333, 17.418, 17.460],
-      "1440p": [30.319, 30.352, 30.236],
-      "4K": [66.370, 66.290, 66.223]
+      "1080p": [17.247, 17.310, 17.373],
+      "1440p": [29.916, 30.210, 30.351],
+      "4K": [65.512, 66.239, 66.200]
     },
     "CC_SILVER_AARDWOLD_OPTIMIZED (Quality)": {
-      "1080p": [16.088, 16.271, 16.194],
-      "1440p": [27.964, 28.135, 28.103],
-      "4K": [61.502, 61.431, 61.392]
+      "1080p": [16.052, 16.086, 15.942],
+      "1440p": [27.822, 27.867, 27.808],
+      "4K": [61.071, 61.127, 61.556]
     },
     "CC_SILVER_AARDWOLD_OPTIMIZED (Balanced)": {
-      "1080p": [15.505, 15.568, 15.515],
-      "1440p": [27.086, 27.071, 26.963],
-      "4K": [59.505, 59.478, 59.442]
+      "1080p": [15.390, 15.450, 15.434],
+      "1440p": [26.903, 27.042, 27.359],
+      "4K": [59.121, 59.296, 59.150]
     },
     "CC_SILVER_AARDWOLD_OPTIMIZED (Performance)": {
-      "1080p": [15.137, 15.206, 15.074],
-      "1440p": [26.309, 26.451, 26.386],
-      "4K": [58.091, 58.912, 58.061]
+      "1080p": [15.053, 15.647, 15.066],
+      "1440p": [26.357, 26.310, 26.965],
+      "4K": [57.764, 57.777, 57.966]
     },
     "CC_SILVER_AARDWOLD_OPTIMIZED (Ultra Performance)": {
-      "1080p": [14.787, 14.708, 14.845],
-      "1440p": [25.891, 25.696, 25.756],
-      "4K": [56.556, 56.600, 56.665]
+      "1080p": [14.648, 14.562, 14.580],
+      "1440p": [25.633, 25.568, 25.588],
+      "4K": [56.688, 56.272, 56.541]
     }
   },
   "previous_rdna3_release_reference": {

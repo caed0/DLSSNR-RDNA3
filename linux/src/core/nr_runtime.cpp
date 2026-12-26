@@ -14,6 +14,7 @@
 #include <exception>
 #include <mutex>
 #include "nr_ini_network.hpp"
+#include "nr_ini_int4.hpp"
 #ifdef _WIN32
 extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*, char*, unsigned long);
 #endif
@@ -34,21 +35,34 @@ bool silver_shaders_ready(const std::filesystem::path& root) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(dir / "fixed-attention.txt", ec) ||
         !std::filesystem::is_directory(dir / "temporal", ec)) return false;
+#if NR_ARCH_RDNA3
+    for (const char* file : {"g_fswin32.spv", "g_fswin32nh.spv"})
+        if (!std::filesystem::is_regular_file(dir / file, ec)) return false;
+    return true;
+#else
     for (const char* file : {"block-routes.txt", "g_fswin32p.spv", "g_fswin32nhp.spv",
                              "g_fswin32rv.spv", "g_fswin32nhrv.spv"})
         if (!std::filesystem::is_regular_file(dir / file, ec)) return false;
     return true;
+#endif
 }
 
 bool small_shaders_ready(const std::filesystem::path& root) {
     const auto dir = root / "shaders";
     std::error_code ec;
-    if (!std::filesystem::is_directory(dir / "temporal", ec)) return false;
+    if (!std::filesystem::is_regular_file(dir / "fixed-attention.txt", ec) ||
+        !std::filesystem::is_directory(dir / "temporal", ec)) return false;
+#if NR_ARCH_RDNA3
+    for (const char* file : {"g_fswin32.spv", "g_fswin32nh.spv"})
+        if (!std::filesystem::is_regular_file(dir / file, ec)) return false;
+    return true;
+#else
     for (const char* file : {"g_fswin32p.spv", "g_fswin32nhp.spv"})
         if (!std::filesystem::is_regular_file(dir / file, ec)) return false;
     std::ifstream routes(nr::u8::path(dir / "block-routes.txt"));
     std::string line, extra;
     return std::getline(routes, line) && line == "p fswin32 fswin32nh : 1" && !(routes >> extra);
+#endif
 }
 
 std::mutex build_mutex;
@@ -1497,6 +1511,130 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         }
         if (network != NetworkModel::SmallFp8) small_fp8_optimized = false;
     }
+#if NR_ARCH_RDNA3
+    int level = nr::kLayersQuality;
+    bool small_fp8_performance = false, small_fp8_ultra = false;
+    bool int4 = false;
+#if NR_INT4
+    std::map<std::string, std::string> int4_cfg;
+    std::filesystem::path i4weights;
+#endif
+    std::filesystem::path i4root;
+    if (silver_aardwold_optimized) {
+        level = config.layers;
+        if (level < 0) {
+            const int iv = nr::ini_layers((data.parent_path() / "dlssnr-amd.ini").string(), "cc_silver_aardwold_optimized");
+            level = iv >= 0 ? iv : installed ? nr::kLayersDefault : nr::kLayersQuality;
+        }
+        if (level < 0) level = nr::kLayersQuality;
+        if (level > nr::kLayersUltra) level = nr::kLayersQuality;
+#if NR_INT4
+        i4root = data / (level == nr::kLayersPerformance ? "CC_SILVER_AARDWOLD_OPTIMIZED-performance"
+                    : level == nr::kLayersUltra ? "CC_SILVER_AARDWOLD_OPTIMIZED-ultra"
+                    : "CC_SILVER_AARDWOLD_OPTIMIZED-balanced");
+        i4weights = data / "CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin";
+        if (level >= nr::kLayersBalanced) {
+            std::error_code ec;
+            const std::string incomplete = "dlssnr-amd/" + i4root.filename().string() + "/ is incomplete";
+            const std::string no_weights = "dlssnr-amd/" + i4weights.filename().string() + " is missing (run install.sh again)";
+            const char* missing = !installed ? "not an installed tree"
+                : !std::filesystem::is_directory(i4root / "shaders" / "temporal", ec) ||
+                          !std::filesystem::is_directory(i4root / "vit", ec) ||
+                          !std::filesystem::is_regular_file(i4root / "settings.txt", ec) ? incomplete.c_str()
+                : !std::filesystem::is_regular_file(i4weights, ec) ? no_weights.c_str()
+                : nullptr;
+            if (missing) {
+                nr::logf("[nr] optimized layers %s requested but %s: CC_SILVER_AARDWOLD_OPTIMIZED at quality",
+                         nr::layers_word(level), missing);
+                impl_->network_note = missing;
+            } else {
+                int4 = true;
+                int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+                if (std::filesystem::is_directory(i4root / "swin", ec)) int4_cfg["NR_SWI4_DIR"] = (i4root / "swin").string();
+                int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
+                std::filesystem::create_directories(i4root / "pipeline-binaries", ec);
+                if (!ec) int4_cfg["NR_I4_CACHE"] = (i4root / "pipeline-binaries").string();
+                else nr::logf("[nr] could not create %s: %s", (i4root / "pipeline-binaries").string().c_str(), ec.message().c_str());
+                const auto t = slurp((i4root / "settings.txt").string());
+                nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
+            }
+        }
+#else
+        if (level >= nr::kLayersBalanced) {
+            nr::logf("[nr] optimized layers %s requested but this build has no INT4 support: CC_SILVER_AARDWOLD_OPTIMIZED at quality",
+                     nr::layers_word(level));
+            impl_->network_note = "this build has no INT4 support";
+        }
+#endif
+    }
+
+    const std::filesystem::path sroot = data / "CC_SMALL_FP8_OPTIMIZED-performance";
+    if (small_fp8_optimized) {
+        int lv = config.layers;
+        if (lv < 0) {
+            const int iv = nr::ini_layers((data.parent_path() / "dlssnr-amd.ini").string(), "cc_small_fp8_optimized");
+            lv = iv >= 0 ? iv : nr::kSmallFp8LayersDefault;
+        }
+        const int want = nr::network_with_layers(nr::kSmallFp8Optimized, lv);
+        bool perf = want != nr::kSmallFp8Optimized;
+        bool ultra = want == nr::kSmallFp8OptimizedUltra;
+        std::error_code ec;
+        if (perf && (!std::filesystem::is_regular_file(sroot / "shaders" / "vit-kv-pool.txt", ec) ||
+                     !std::filesystem::is_directory(sroot / "shaders" / "temporal", ec))) {
+            nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: performance) requested but dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/ is "
+                     "incomplete: quality");
+            impl_->network_note = "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/ is incomplete";
+            perf = ultra = false;
+        }
+        if (ultra) {
+#if NR_INT4
+            const std::filesystem::path uroot = data / "CC_SMALL_FP8_OPTIMIZED-ultra";
+            const std::filesystem::path uweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4.bin";
+            const char* missing = !installed ? "not an installed tree"
+                : !std::filesystem::is_directory(uroot / "shaders" / "temporal", ec) ||
+                          !std::filesystem::is_directory(uroot / "vit", ec) ||
+                          !std::filesystem::is_regular_file(uroot / "settings.txt", ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-ultra/ is incomplete"
+                : !std::filesystem::is_regular_file(uweights, ec) ? "dlssnr-amd/CC_SMALL_FP8_OPTIMIZED_INT4.bin is missing (run install.sh again)"
+                : nullptr;
+            if (missing) {
+                nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: ultra performance) requested but %s: performance", missing);
+                impl_->network_note = missing;
+                ultra = false;
+            } else {
+                int4 = true;
+                i4root = uroot;
+                i4weights = uweights;
+                int4_cfg.clear();
+                int4_cfg["NR_I4_DIR"] = (i4root / "vit").string();
+                int4_cfg["NR_I4_WEIGHTS"] = i4weights.string();
+                const std::filesystem::path sweights = data / "CC_SMALL_FP8_OPTIMIZED_INT4_SINK.bin";
+                if (std::filesystem::is_directory(i4root / "vit-sink", ec) && std::filesystem::is_regular_file(sweights, ec)) {
+                    int4_cfg["NR_I4_DIR_SINK"] = (i4root / "vit-sink").string();
+                    int4_cfg["NR_I4_WEIGHTS_SINK"] = sweights.string();
+                }
+                std::filesystem::create_directories(i4root / "pipeline-binaries", ec);
+                if (!ec) int4_cfg["NR_I4_CACHE"] = (i4root / "pipeline-binaries").string();
+                else nr::logf("[nr] could not create %s: %s", (i4root / "pipeline-binaries").string().c_str(), ec.message().c_str());
+                const auto t = slurp((i4root / "settings.txt").string());
+                nr::int4_settings(std::string(t.begin(), t.end()), int4_cfg);
+            }
+#else
+            nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: ultra performance) requested but this build has no INT4 support: performance");
+            impl_->network_note = "this build has no INT4 support";
+            ultra = false;
+#endif
+        }
+        small_fp8_performance = perf;
+        small_fp8_ultra = ultra;
+        level = small_fp8_ultra ? nr::kLayersUltra
+              : small_fp8_performance ? nr::kLayersPerformance : nr::kLayersQuality;
+    }
+#if NR_INT4
+    impl_->int4 = int4;
+#endif
+    impl_->layers = small_fp8_optimized ? level
+                    : silver_aardwold_optimized && int4 ? level : nr::kLayersQuality;
+#endif
     impl_->network = network;
     impl_->small_fp8_optimized = small_fp8_optimized;
     impl_->silver_aardwold_optimized = silver_aardwold_optimized;
@@ -1584,6 +1722,31 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         }
     }
     s.ctx.require_matrix_config();
+#if NR_ARCH_RDNA3 && NR_INT4
+    if (int4 && !s.ctx.pipeline_binary) {
+        nr::logf("[nr] optimized INT4 layers %s requested but the game's Vulkan device has no VK_KHR_pipeline_binary: %s",
+                 nr::layers_word(level), small_fp8_optimized ? "CC_SMALL_FP8_OPTIMIZED" : "CC_SILVER_AARDWOLD_OPTIMIZED");
+        impl_->network_note = "the game's Vulkan device has no VK_KHR_pipeline_binary";
+        nr::logf("[nr] the launch options need VK_ADD_LAYER_PATH=\"%s\" VK_INSTANCE_LAYERS=VK_LAYER_DLSSNR_int4 "
+                 "(install.sh prints the whole line)", (data / "int4" / "layer").string().c_str());
+        int4 = false;
+        int4_cfg.clear();
+        if (small_fp8_ultra) {
+            small_fp8_ultra = false;
+            impl_->layers = nr::kLayersPerformance;
+        } else {
+            impl_->layers = nr::kLayersQuality;
+        }
+    }
+    impl_->int4 = int4;
+    if (silver_aardwold_optimized) impl_->layers = int4 ? level : nr::kLayersQuality;
+#endif
+#if NR_ARCH_RDNA3
+    if (small_fp8_optimized)
+        nr::logf("[nr] CC_SMALL_FP8_OPTIMIZED (layers: %s)", nr::layers_word(impl_->layers));
+    else if (silver_aardwold_optimized)
+        nr::logf("[nr] CC_SILVER_AARDWOLD_OPTIMIZED (layers: %s)", nr::layers_word(impl_->layers));
+#endif
     // Where the pass's own cost is measured. Two queries per ring slot. A queue
     // family is allowed to report no timestamp bits - then there is no pool, and
     // every accessor answers zero rather than a number made up from a clock.
@@ -1613,7 +1776,12 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         "--pipeline-cache", (installed ? data / "pipeline.cache" : root / "dlssnr-amd.pipelinecache").string(),
         "--lazy-images"};
     if (small_fp8_optimized || silver_aardwold_optimized) {   // CC_SMALL_FP8_OPTIMIZED, CC_SILVER_AARDWOLD_OPTIMIZED: their own shaders and pipeline caches
+#if NR_ARCH_RDNA3
+        const std::filesystem::path own = small_fp8_optimized ? (small_fp8_ultra ? i4root : small_fp8_performance ? sroot : xroot)
+                                                : (int4 ? i4root : oroot);
+#else
         const std::filesystem::path own = small_fp8_optimized ? xroot : oroot;
+#endif
         for (size_t i = 0; i + 1 < arguments.size(); ++i) {
             if (arguments[i] == "--spv-dir") arguments[i + 1] = (own / "shaders").string();
             if (arguments[i] == "--pipeline-cache") arguments[i + 1] = (own / "pipeline.cache").string();
@@ -1628,6 +1796,14 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         if (!std::filesystem::is_regular_file(pack))
             throw std::runtime_error("missing " + pack.string() + " (run install.sh again)");
         arguments.push_back("--model-pack"); arguments.push_back(pack.string());
+#if NR_ARCH_RDNA3
+        const bool performance_pack = small_fp8_performance ||
+            (silver_aardwold_optimized && int4 && level >= nr::kLayersPerformance);
+        if (performance_pack) {
+            arguments.push_back("--model-pack-variant");
+            arguments.push_back("performance");
+        }
+#endif
     }
     // One pass at the frame's own extent, not linear: every kernel only samples
     // the input image, so it can be the frame's own format filled by a copy.
@@ -1715,7 +1891,15 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
     s.capacity = config.capacity;
     s.given_act = config.act_arena ? config.act_arena->act : nullptr;
     s.act_slack = config.act_slack;
-    const int built = s.build(int(argv.size()), argv.data(), &prepared_plan);
+    int built{};
+#if NR_INT4
+    {
+        const nr::BuildCfgScope cfg_scope(installed ? &int4_cfg : nullptr);
+        built = s.build(int(argv.size()), argv.data(), &prepared_plan);
+    }
+#else
+    built = s.build(int(argv.size()), argv.data(), &prepared_plan);
+#endif
     if (built != (config.plan_only ? 4 : 0) || !s.missing.empty())
         throw std::runtime_error("NR graph initialization failed");
     timer.mark("graph");
@@ -1799,8 +1983,20 @@ Runtime::Runtime(const HostDevice& host, const RuntimeConfig& config, const Cont
         auto shaders = std::filesystem::canonical(temporal_config.shaders.empty()
             ? (installed ? data / "shaders/temporal" : root / "build/linux/rdna4/network/temporal")
             : std::filesystem::path(temporal_config.shaders));
-        if (small_fp8_optimized) shaders = std::filesystem::canonical(xroot / "shaders" / "temporal");
-        if (silver_aardwold_optimized) shaders = std::filesystem::canonical(oroot / "shaders" / "temporal");
+        if (small_fp8_optimized) {
+#if NR_ARCH_RDNA3
+            shaders = std::filesystem::canonical((small_fp8_performance ? sroot : xroot) / "shaders" / "temporal");
+#else
+            shaders = std::filesystem::canonical(xroot / "shaders" / "temporal");
+#endif
+        }
+        if (silver_aardwold_optimized) {
+#if NR_ARCH_RDNA3
+            shaders = std::filesystem::canonical((int4 ? i4root : oroot) / "shaders" / "temporal");
+#else
+            shaders = std::filesystem::canonical(oroot / "shaders" / "temporal");
+#endif
+        }
         require_variant_profile(shaders);
         const auto temporal_rel = shaders.lexically_relative(root);
         if (temporal_rel.empty() || *temporal_rel.begin() == "..")
