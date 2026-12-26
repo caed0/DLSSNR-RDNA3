@@ -88,12 +88,8 @@ jobs:
           fi
           python3 .github/scripts/release_notes.py > release-notes.md
 
-          release_index=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName \
-            --jq 'map(.tagName) | index(env.GITHUB_REF_NAME)')
-          if [[ "$release_index" == "null" ]]; then
-            gh release create "$GITHUB_REF_NAME" "${packages[0]}" --repo "$GITHUB_REPOSITORY" \
-              --title "$GITHUB_REF_NAME" --notes-file release-notes.md --latest
-          else
+          release_tags=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+          if printf '%s\n' "$release_tags" | grep -Fqx -- "$GITHUB_REF_NAME"; then
             gh release upload "$GITHUB_REF_NAME" "${packages[0]}" --repo "$GITHUB_REPOSITORY" --clobber
             expected_asset=$package_name
             assets=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
@@ -103,4 +99,7 @@ jobs:
             done <<< "$assets"
             gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
               --notes-file release-notes.md --latest
+          else
+            gh release create "$GITHUB_REF_NAME" "${packages[0]}" --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --notes-file release-notes.md --latest
           fi
