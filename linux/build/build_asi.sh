@@ -5,8 +5,7 @@
 # NGX exports and the OptiScaler-NR fixes (nr_ngx_core.cpp, nr_pe_optifix.cpp).
 #
 #   build_asi.sh [build dir]     (default artifacts/optiscaler/asi; the objects are built there first)
-# NR_INT4=1 (the default, as the package's OptiScaler route core: CC_SILVER_AARDWOLD_OPTIMIZED's and CC_SMALL_FP8_OPTIMIZED's int4 layers built in)
-# or 0.
+#   NR_INT4=1                    compile the RDNA3 INT4 network support (default 0)
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 
@@ -14,14 +13,14 @@ out=$(realpath -m -- "${1:-artifacts/optiscaler/asi}")
 case "$out" in "$(pwd)"/*) ;; *) echo 'build directory must be in the project' >&2; exit 2;; esac
 mkdir -p -- "$out"
 
-int4=${NR_INT4:-1}
 source linux/build/parallel.sh
 
 cxx=${NR_MINGW:-x86_64-w64-mingw32-g++}
 objdump=${NR_OBJDUMP:-x86_64-w64-mingw32-objdump}
 minhook=artifacts/ref/DLSS5-Feeder/external/minhook
 stamp=${NR_STAMP:-$(git rev-parse --short HEAD 2>/dev/null || cat .git-commit 2>/dev/null || echo unknown)}
-python3 linux/build/generate_device_chain.py toolchain/Vulkan-Headers "$out/nr_device_chain_sizes.hpp" > /dev/null
+int4=${NR_INT4:-0}
+[[ "$int4" == 0 || "$int4" == 1 ]] || { echo "NR_INT4 must be 0 or 1" >&2; exit 2; }
 common=(-std=c++17 -O2 -DNDEBUG -DNR_BUILD_STAMP="\"$stamp\"" -Itoolchain/Vulkan-Headers/include -Ilinux/src -Ilinux/src/core
         -Ilinux/src/layer -Ilinux/src/pe -I"$out")
 [[ "$int4" == 1 ]] && common+=(-DNR_INT4=1)

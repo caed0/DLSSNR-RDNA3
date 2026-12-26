@@ -3,19 +3,16 @@
 #
 #   dlssnr-amd/CC_SILVER_AARDWOLD.bin  CC_SILVER_AARDWOLD's weights (only with --silver-aardwold-model)
 #   dlssnr-amd/CC_SMALL_FP8.bin       CC_SMALL_FP8's weights (only with --small-fp8-model)
-#   dlssnr-amd/shaders/               the network (linux/build/arch/rdna4.sh)
+#   dlssnr-amd/shaders/               the selected network (linux/build/arch/<gpu>.sh)
 #   dlssnr-amd/shaders/runtime/       the passes around it
 #   dlssnr-amd/shaders/temporal/      the temporal variants and motion estimator
 #   dlssnr-amd/shaders/renodx/        the RenoDX-style option's shaders (RenoDX's own, MIT)
 #   dlssnr-amd/shaders/frame-reuse/   NRFrameReuse's shaders (ours)
 #   dlssnr-amd/shaders/wilsjo2/       the wilsjo2 stage's (HUD FIX on the ReShade routes too; the .asi brings its own)
-#   dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/shaders/  CC_SMALL_FP8_OPTIMIZED's network (Quality) and temporal variants (its
+#   dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/shaders/  CC_SMALL_FP8_OPTIMIZED's network and temporal variants (its
 #                                     weights are made at install, linux/build/delta_weights.py)
-#   dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/shaders/  CC_SMALL_FP8_OPTIMIZED at Performance (the same weights'
-#                                     "performance/" entries)
 #   dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/shaders/  CC_SILVER_AARDWOLD_OPTIMIZED's network and temporal variants (its
-#                                     weights are made at install the same way; its levels with int4 layers come with
-#                                     the package's int4/)
+#                                     weights are made at install the same way)
 #   dlssnr-amd/lang/                  the menus' texts: English.txt from the code (linux/build/make_lang.py) and
 #                                     README.txt, how to make another language
 #
@@ -33,7 +30,11 @@ rm -rf -- "$dst"; mkdir -p -- "$dst/shaders/runtime" "$dst/shaders/temporal"
 # Every network set and the outer shaders at once (linux/build/parallel.sh), then their files copied into place.
 source linux/build/parallel.sh
 par python3 linux/build/build_network.py "$NR_GPU_ARCH" --out "$NR_PRODUCT_SPV" > /dev/null
-for n in CC_SMALL_FP8_OPTIMIZED CC_SMALL_FP8_OPTIMIZED-performance CC_SILVER_AARDWOLD_OPTIMIZED; do
+overlays=(CC_SMALL_FP8_OPTIMIZED CC_SILVER_AARDWOLD_OPTIMIZED)
+if [[ "$gpu" == rdna3 ]]; then
+    overlays+=(CC_SMALL_FP8_OPTIMIZED-performance)
+fi
+for n in "${overlays[@]}"; do
     par python3 linux/build/build_network.py "$NR_GPU_ARCH" --network "$n" --out "$NR_PRODUCT_SPV-$n" > /dev/null
 done
 par bash linux/build/build_renodx.sh "$dst/shaders/renodx" > /dev/null
@@ -44,31 +45,23 @@ cp -- "$NR_PRODUCT_SPV"/g_*.spv "$dst/shaders/"
 for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt; do
     cp -- "$NR_PRODUCT_SPV/$f" "$dst/shaders/"
 done
+for f in const-heads.txt vit-padding.txt; do
+    [[ ! -f "$NR_PRODUCT_SPV/$f" ]] || cp -- "$NR_PRODUCT_SPV/$f" "$dst/shaders/"
+done
 cp -- "$NR_PRODUCT_SPV"/runtime/* "$dst/shaders/runtime/"
 cp -- "$NR_PRODUCT_SPV"/temporal/* "$dst/shaders/temporal/"
 # wilsjo2_classic.spv carries AMD FidelityFX Super Resolution 1 (MIT): its notice goes with it
 cp -- linux/shaders/passes/include/fsr1/LICENSE.txt "$dst/shaders/wilsjo2/FidelityFX-FSR1-LICENSE.txt"
-# vit-tail.txt is the host's marker of CC_SMALL_FP8_OPTIMIZED's levels (nr_graph.cpp: the ViT padding tail, the rules at
-# edge-padded ViT rasters): every level's folder needs it, as build_network.py writes it
-xs="$dst/CC_SMALL_FP8_OPTIMIZED/shaders"; mkdir -p -- "$xs/temporal"
-cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED"/g_*.spv "$xs/"
-for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt fixed-attention.txt vit-tail.txt; do
-    cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED/$f" "$xs/"
-done
-cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED"/temporal/* "$xs/temporal/"
-ps="$dst/CC_SMALL_FP8_OPTIMIZED-performance/shaders"; mkdir -p -- "$ps/temporal"
-cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED-performance"/g_*.spv "$ps/"
-for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt fixed-attention.txt vit-kv-pool.txt vit-tail.txt; do
-    cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED-performance/$f" "$ps/"
-done
-cp -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED-performance"/temporal/* "$ps/temporal/"
+xs="$dst/CC_SMALL_FP8_OPTIMIZED/shaders"
+mkdir -p -- "$xs"
+cp -r -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED/." "$xs/"
+if [[ "$gpu" == rdna3 ]]; then
+    ps="$dst/CC_SMALL_FP8_OPTIMIZED-performance/shaders"
+    mkdir -p -- "$ps"
+    cp -r -- "$NR_PRODUCT_SPV-CC_SMALL_FP8_OPTIMIZED-performance/." "$ps/"
+fi
 os="$dst/CC_SILVER_AARDWOLD_OPTIMIZED/shaders"; mkdir -p -- "$os/temporal"
-cp -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED"/g_*.spv "$os/"
-for f in accumulation.txt swin-bias-storage.txt coherent-act.txt shader-constants.txt fixed-attention.txt const-heads.txt \
-        block-routes.txt; do
-    cp -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED/$f" "$os/"
-done
-cp -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED"/temporal/* "$os/temporal/"
+cp -r -- "$NR_PRODUCT_SPV-CC_SILVER_AARDWOLD_OPTIMIZED/." "$os/"
 mkdir -p -- "$dst/lang"
 python3 linux/build/make_lang.py "$dst/lang/English.txt" linux/src/pe/nr_pe_menu.cpp linux/src/ui/nr_control_ui.hpp \
     linux/src/ui/nr_control_pages.hpp linux/src/core/nr_renodx_keys.hpp linux/src/ui/nr_wilsjo2_shared_keys.hpp \

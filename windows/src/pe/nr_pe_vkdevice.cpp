@@ -30,11 +30,13 @@ using nr::pe::log;
 // not the game's - nothing recorded, no features added. Nothing changes while OpenRR makes none.
 bool is_internal_vk_app(const VkInstanceCreateInfo* info) {
     return info && info->pApplicationInfo && info->pApplicationInfo->pApplicationName &&
-           _strnicmp(info->pApplicationInfo->pApplicationName, "openrr", 6) == 0;
+           (_strnicmp(info->pApplicationInfo->pApplicationName, "openrr", 6) == 0 ||
+            _strnicmp(info->pApplicationInfo->pApplicationName, "dlssnr-amd", 10) == 0);
 }
 
 std::mutex lock;
 DeviceHandles seen{};
+VkPhysicalDevice g_gpu = VK_NULL_HANDLE;   // note_gpu's (guarded by `lock`)
 nr::InstanceApiTracker instance_tracker;
 std::unordered_set<VkInstance> internal_instances;
 std::unordered_map<VkPhysicalDevice, VkInstance> internal_physicals;
@@ -69,6 +71,11 @@ using PFN_EnumeratePhysicalDevices = VkResult(VKAPI_PTR*)(VkInstance, uint32_t*,
 PFN_CreateInstance real_create_instance = nullptr;
 PFN_DestroyInstance real_destroy_instance = nullptr;
 PFN_CreateDevice real_create_device = nullptr;
+PFN_vkDestroyDevice real_destroy_device = nullptr;
+void VKAPI_PTR hooked_destroy_device(VkDevice device, const VkAllocationCallbacks* allocator) {
+    forget_device(device);
+    real_destroy_device(device, allocator);
+}
 PFN_GetDeviceQueue real_get_device_queue = nullptr;
 PFN_GetDeviceQueue2 real_get_device_queue2 = nullptr;
 PFN_EnumeratePhysicalDevices real_enumerate_physical_devices = nullptr;
@@ -87,6 +94,7 @@ VkResult VKAPI_PTR hooked_create_instance(const VkInstanceCreateInfo* info,
         } else {
             note_instance(*out, info);
             std::lock_guard<std::mutex> guard(lock);
+            internal_instances.erase(*out);
             seen.instance = *out;
         }
     }
@@ -373,6 +381,8 @@ void note_physical_devices(VkInstance instance, uint32_t count, const VkPhysical
 void forget_instance(VkInstance instance) {
     if (!instance) return;
     std::lock_guard<std::mutex> guard(lock);
+    if (instance_tracker.lookup(seen.physical).instance == instance) seen.physical = VK_NULL_HANDLE;
+    if (instance_tracker.lookup(g_gpu).instance == instance) g_gpu = VK_NULL_HANDLE;
     instance_tracker.forget_instance(instance);
     if (seen.instance == instance) seen.instance = VK_NULL_HANDLE;
 }
@@ -423,6 +433,8 @@ bool install() {
          reinterpret_cast<void**>(&real_create_instance)},
         {"vkDestroyInstance", reinterpret_cast<void*>(&hooked_destroy_instance),
          reinterpret_cast<void**>(&real_destroy_instance)},
+        {"vkDestroyDevice", reinterpret_cast<void*>(&hooked_destroy_device),
+         reinterpret_cast<void**>(&real_destroy_device)},
         {"vkCreateDevice", reinterpret_cast<void*>(&hooked_create_device),
          reinterpret_cast<void**>(&real_create_device)},
         {"vkGetDeviceQueue", reinterpret_cast<void*>(&hooked_get_device_queue),
@@ -458,7 +470,11 @@ void uninstall() {
 
 DeviceHandles handles() {
     std::lock_guard<std::mutex> guard(lock);
-    return seen;
+    DeviceHandles h = seen;
+    // Enumeration on a second instance must not change the owner of a live physical device.
+    const auto owner = instance_tracker.lookup(h.physical);
+    if (owner.instance) h.instance = owner.instance;
+    return h;
 }
 
 void note_handles(VkInstance instance, VkPhysicalDevice physical, VkDevice device) {
@@ -476,9 +492,6 @@ void note_device(VkInstance instance, VkPhysicalDevice physical, VkDevice device
     requested_families = families;
 }
 
-namespace {
-VkPhysicalDevice g_gpu = VK_NULL_HANDLE;   // note_gpu's (guarded by `lock`)
-}
 void note_gpu(VkPhysicalDevice physical) {
     std::lock_guard<std::mutex> guard(lock);
     if (physical) g_gpu = physical;

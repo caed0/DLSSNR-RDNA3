@@ -19,9 +19,6 @@
 #   NR_LANG_EXTRA=<dir> test packages only: extra language files (and fonts/) into dlssnr-amd/lang
 #   NR_SIGN=1           the package's Windows binaries signed (self-signed, linux/build/sign_pe.py)
 #
-# Packages also carry int4/, CC_SILVER_AARDWOLD_OPTIMIZED's int4 layers, which install.sh adds: the ReShade add-on
-# built again with NR_INT4=1 (this script with NR_INT4=1 NR_PROGRAMS_ONLY=1), the network with them, their data, the
-# Vulkan layer and the install-time weights generator (build_int4.sh).
 set -euo pipefail
 model=${NR_MODEL_SILVER_AARDWOLD:+$(realpath -- "$NR_MODEL_SILVER_AARDWOLD")}
 model_small_fp8=${NR_MODEL_SMALL_FP8:+$(realpath -- "$NR_MODEL_SMALL_FP8")}
@@ -52,7 +49,6 @@ source "linux/build/arch/$gpu.sh"
 common=(-std=c++17 -O2 -DNDEBUG -Itoolchain/Vulkan-Headers/include -Ilinux/src -Ilinux/src/core -Ilinux/src/layer -Ilinux/src/pe -I"$out")
 # (NR_RESHADE_ROUTE: these are the ReShade add-on's objects, all of them - the route's defaults, nr_fast_passes.hpp)
 common+=(-DNR_RESHADE_ROUTE=1)
-[[ "${NR_INT4:-0}" == 1 ]] && common+=(-DNR_INT4=1)   # the build of the programs with the int4 layers (int4/ below)
 par "$cxx" "${common[@]}" "${NR_PRODUCT_DEFINES[@]}" -c linux/src/core/nr_runtime.cpp -o "$out/nr_runtime.o"
 par "$cxx" "${common[@]}" -c linux/src/core/nr_native_plan.cpp -o "$out/nr_native_plan.o"
 par "$cxx" "${common[@]}" -c linux/src/core/nr_renodx.cpp -o "$out/nr_renodx.o"
@@ -253,9 +249,9 @@ cp -- artifacts/ref/vort_Shaders/LICENSE "$rs/reshade-shaders/Shaders/vort-LICEN
 # Wine's d3dcompiler_47 (vkd3d-shader) rejects `[fastopt]` and nested unrolls;
 # the shipped copies are patched for it.
 python3 linux/build/patch_reshade_effects.py "$rs/reshade-shaders/Shaders"
-[[ -f "artifacts/ref/reshade-6.8.0/ReShade$bits.dll" ]] || { echo "missing artifacts/ref/reshade-6.8.0/ReShade$bits.dll" >&2; exit 1; }
-cp -- "artifacts/ref/reshade-6.8.0/ReShade$bits.dll" "$rs/dxgi.dll"
-cp -- artifacts/ref/reshade-6.8.0/ReShade-LICENSE.md "$rs/ReShade-LICENSE.md"
+[[ -f "artifacts/ref/reshade-6.9.1/ReShade$bits.dll" ]] || { echo "missing artifacts/ref/reshade-6.9.1/ReShade$bits.dll" >&2; exit 1; }
+cp -- "artifacts/ref/reshade-6.9.1/ReShade$bits.dll" "$rs/dxgi.dll"
+cp -- artifacts/ref/reshade-6.9.1/ReShade-LICENSE.md "$rs/ReShade-LICENSE.md"
 # OverlayCollapsed: ReShade's built-in Generic Depth add-on folded in the Add-ons tab (its list can be very long); a
 # built-in add-on named there starts folded
 cat > "$rs/ReShade.ini" <<'INI'
@@ -285,7 +281,7 @@ vk="$pkg/vulkan"
 mkdir -p -- "$vk/vk-override/implicit_layer" "$vk/vk-override/explicit_layer"
 cp -- "$vl/vulkan-1.dll" "$vl/winevulkan.dll" "$vl/PATCHES.diff" "$vk/"
 cp -- "$vl/LICENSE.txt" "$vk/Vulkan-Loader-LICENSE.txt"
-cp -- "artifacts/ref/reshade-6.8.0/ReShade$bits.dll" "$vk/ReShade$bits.dll"
+cp -- "artifacts/ref/reshade-6.9.1/ReShade$bits.dll" "$vk/ReShade$bits.dll"
 cat > "$vk/vk-override/nr-icd.json" <<'JSON'
 { "file_format_version": "1.0.0", "ICD": { "library_path": "C:\\windows\\system32\\winevulkan.dll", "api_version": "1.3.0" } }
 JSON
@@ -316,8 +312,7 @@ sed 's/^PreprocessorDefinitions=.*/&,RESHADE_DEPTH_INPUT_IS_REVERSED=0/' "$rs/Re
 # archive, every file unmodified (optiscaler/release) - with its licence (GPL-3.0, from its source tree at that commit);
 # and our NR as an OptiScaler plugin (optiscaler/asi): dlssnr-amd.asi, installed into OptiScaler\plugins, which runs NR
 # on the game's own upscaler call and draws NR Control, and NR Control's swap-chain probe (into dlssnr-amd\; the
-# wilsjo2 processing's shaders are in dlssnr-amd\shaders\wilsjo2 for every route, assemble_product_data.sh). The plugin
-# is built with the int4 layers (it adds the device extensions they need itself: no Vulkan layer on this route).
+# wilsjo2 processing's shaders are in dlssnr-amd\shaders\wilsjo2 for every route, assemble_product_data.sh).
 if [[ "$arch" == x86_64 ]]; then
     opti_7z=${NR_OPTI_ARCHIVE:-artifacts/ref/downloads/OptiScaler_v10.0.0-pre1_20261127_a1e0e193.7z}
     opti_license=${NR_OPTI_LICENSE:-artifacts/ref/optiscaler-nightly-20261127/LICENSE}
@@ -347,7 +342,8 @@ if [[ "$arch" == x86_64 ]]; then
         fi
     } > "$pkg/optiscaler/OptiScaler_SOURCE.txt"
     # stamped with the package's version (its log line and NR Control's title), not the bare commit
-    NR_STAMP=$(bash linux/build/version.sh) bash linux/build/build_asi.sh artifacts/optiscaler/asi > /dev/null
+    asi_int4=0; [[ "$gpu" == rdna3 ]] && asi_int4=1
+    NR_INT4=$asi_int4 NR_STAMP=$(bash linux/build/version.sh) bash linux/build/build_asi.sh artifacts/optiscaler/asi > /dev/null
     cp -- artifacts/optiscaler/asi/dlssnr-amd.asi artifacts/optiscaler/asi/nr_present_probe.exe "$pkg/optiscaler/asi/"
     # the notices of what dlssnr-amd.asi has compiled in: NR Control's font (Inter, SIL OFL 1.1) and Dear ImGui (MIT)
     cp -- "${NR_MENU_FONT_LICENSE:-toolchain/fonts/inter-4.1/LICENSE.txt}" "$pkg/optiscaler/asi/Inter-LICENSE.txt"
@@ -363,12 +359,13 @@ fi
 # dlssnr-amd.ini, put in place at install (the text the programs write themselves, linux/package/make_ini.py)
 python3 linux/package/make_ini.py linux/src/pe/nr_pe_config.cpp "$pkg/ini" > /dev/null
 
-# int4/: the int4 layers of CC_SILVER_AARDWOLD_OPTIMIZED and CC_SMALL_FP8_OPTIMIZED. The int4 build of the programs that
+# int4/: the int4 layers of CC_SILVER_AARDWOLD_OPTIMIZED and CC_SMALL_FP8_OPTIMIZED. OptiScaler's plugin is built with
+# NR_INT4=1 on RDNA3, so its program has the needed features built in; the int4 build of the ReShade programs that
 # differ, dlssnr-amd/int4/layer (the Vulkan layer), CC_SILVER_AARDWOLD_OPTIMIZED's levels with int4 layers (network,
 # quantisers, recovery tables, settings), the weights generator and the SHA-256 of what it must make
 # from CC_SILVER_AARDWOLD_OPTIMIZED's weights (linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-balanced/<NR_INT4_DATA>/CC_SILVER_AARDWOLD_OPTIMIZED_INT4.bin.sha256, checked by install.sh).
 # i686: no OptiScaler route, so only the add-on; the layer comes in both widths (build_int4.sh NR_LAYER32).
-if [[ "$arch" == x86_64 || "$arch" == i686 ]]; then
+if [[ "$gpu" == rdna3 && ( "$arch" == x86_64 || "$arch" == i686 ) ]]; then
     i4="$pkg/int4"
     NR_INT4=1 NR_PROGRAMS_ONLY=1 bash linux/build/build_package.sh "$out/int4"
     layer32=0; [[ "$arch" == i686 ]] && layer32=1
@@ -395,15 +392,21 @@ fi
 # of NVIDIA's weights; Performance's own entries added as "performance/<name>"), the program that applies it, and the
 # SHA-256 of the result. Its shaders are in dlssnr-amd/CC_SMALL_FP8_OPTIMIZED/ (Quality) and
 # dlssnr-amd/CC_SMALL_FP8_OPTIMIZED-performance/.
+# The installer applies the optimized weight differences to the original model packs.
 mkdir -p -- "$pkg/CC_SMALL_FP8_OPTIMIZED"
-cp -- linux/data/CC_SMALL_FP8_OPTIMIZED/CC_SMALL_FP8_OPTIMIZED.delta linux/data/CC_SMALL_FP8_OPTIMIZED/CC_SMALL_FP8_OPTIMIZED.bin.sha256 \
+small_optimized_data=linux/data/CC_SMALL_FP8_OPTIMIZED
+silver_optimized_data=linux/data/CC_SILVER_AARDWOLD_OPTIMIZED
+if [[ "$gpu" == rdna3 ]]; then
+    small_optimized_data+=/rdna3
+    silver_optimized_data+=/rdna3
+fi
+cp -- "$small_optimized_data/CC_SMALL_FP8_OPTIMIZED.delta" "$small_optimized_data/CC_SMALL_FP8_OPTIMIZED.bin.sha256" \
     linux/build/delta_weights.py "$pkg/CC_SMALL_FP8_OPTIMIZED/"
 # CC_SILVER_AARDWOLD_OPTIMIZED/: the same for CC_SILVER_AARDWOLD_OPTIMIZED, from CC_SILVER_AARDWOLD's weights
-# (linux/data/CC_SILVER_AARDWOLD_OPTIMIZED). Its shaders are in dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/; its int4 layers'
-# weights are made from the result (int4/ above).
+# (linux/data/CC_SILVER_AARDWOLD_OPTIMIZED). Its shaders are in dlssnr-amd/CC_SILVER_AARDWOLD_OPTIMIZED/.
 mkdir -p -- "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED"
-cp -- linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.delta \
-    linux/data/CC_SILVER_AARDWOLD_OPTIMIZED/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256 linux/build/delta_weights.py \
+cp -- "$silver_optimized_data/CC_SILVER_AARDWOLD_OPTIMIZED.delta" \
+    "$silver_optimized_data/CC_SILVER_AARDWOLD_OPTIMIZED.bin.sha256" linux/build/delta_weights.py \
     "$pkg/CC_SILVER_AARDWOLD_OPTIMIZED/"
 cp -- linux/package/install.sh linux/package/README.txt linux/package/lumenite.py "$pkg/"
 chmod +x "$pkg/install.sh" "$mt/extract_model.sh"

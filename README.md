@@ -1,18 +1,21 @@
 # DLSSNR-AMD on RDNA3 (Linux)
 
 This fork runs DLSSNR-AMD's neural rendering network on AMD Radeon RX 7000 cards (RDNA3, gfx11),
-which have no FP8 matrix instructions. It supports Linux and Proton only; `windows/` is not ported.
+which have no FP8 matrix instructions. This RDNA3 port targets Linux and Proton; Windows is maintained
+as a separate implementation.
 It is independent of, and is not affiliated with or supported by, NVIDIA or AMD. This is early
 software with limited testing: expect compatibility or performance problems on untested games,
 cards, drivers and Proton versions. Do not use it in online games with anti-cheat. It is provided
 without warranty; see [LICENSE](LICENSE).
 
-- Based on upstream v0.1.1-alpha-hotfix, with all of its networks: `CC_SMALL_FP8` (the default), `CC_SILVER_AARDWOLD`,
-  and [the optimized ones](#the-optimized-networks) at every level.
+- Based on upstream v0.1.2-alpha-hotfix. RDNA3 keeps this port's earlier optimized network variants, levels
+  and matched weights; the new fitted RDNA4 optimized networks are not substituted. The supported networks are
+  `CC_SMALL_FP8` (the default), `CC_SILVER_AARDWOLD`, and [the optimized ones](#the-optimized-networks) at every level.
 - **Tested on an RX 7900 XT** (Mesa 27.0.0-devel, RADV) with the checks below. Earlier versions of this port were
   tested on an RX 7900 XTX (Mesa 26.2.3), and in one game ([below](#in-game-results)). Other RDNA3 cards should work and are untested.
-- **Not tried in a game on RDNA3 yet:** what upstream added after 0.0.8 around the network - frame reuse, Even frame
-  pacing, Anti-Latency, HDR formats, NR Control with NVIDIA Streamline. That code is upstream's, unchanged.
+- **Not tried in a game on RDNA3 yet:** the upstream frame reuse, Even frame pacing, Anti-Latency, HDR formats,
+  and NR Control with NVIDIA Streamline. The 0.1.2-alpha-hotfix host/runtime changes are integrated, but these
+  paths have not been validated in-game on RDNA3.
 - Verified on single frames against NVIDIA's own output, with the frames and settings of
   [docs/ngx-verification](docs/ngx-verification/NGX-VERIFICATION.md), at 1080p / 1440p / 4K: `CC_SMALL_FP8`
   49.43 / 49.55 / 50.62 dB (RDNA4: 49.15 / 49.40 / 50.59), `CC_SILVER_AARDWOLD` 45.62 / 47.93 / 49.11 dB
@@ -329,6 +332,8 @@ ReShade add-on, the OptiScaler DLLs and the model tools, and writes
   `linux/build/arch/rdna3.sh` and the shaders with `linux/shaders/rdna3/pipelines.json`. They have to
   agree (`shader-constants.txt` ties them together) and the runtime refuses a shader folder that does not.
   Without it the build is the RDNA4 one.
+- The RDNA3 package selects its compatible optimized weight deltas from
+  `linux/data/CC_*_OPTIMIZED/rdna3/`; RDNA4 continues to use the upstream 0.1.2 data at each network's root.
 - The package carries no model; `install.sh --dll` extracts it from your own DLL. To build one with a model
   you extracted yourself, for your own use, set `NR_MODEL_SILVER_AARDWOLD=/path/to/CC_SILVER_AARDWOLD.bin` and
   `NR_MODEL_SMALL_FP8=/path/to/CC_SMALL_FP8.bin`. Do not share it.

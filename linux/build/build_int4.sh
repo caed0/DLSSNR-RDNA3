@@ -16,13 +16,13 @@
 #                              own tables (linux/data/CC_SMALL_FP8_OPTIMIZED-ultra/<NR_INT4_DATA>/); the generator makes its int4
 #                              weights (CC_SMALL_FP8_OPTIMIZED_INT4.bin) from them
 #
-#   [NR_GPU=rdna3|rdna4] build_int4.sh <out dir>      (default rdna4)
+#   build_int4.sh <out dir>      (RDNA3 only)
 set -euo pipefail
 cd -- "$(dirname -- "$0")/../.."
 out=$(realpath -m -- "${1:?usage: build_int4.sh <out dir>}")
 case "$out" in "$(pwd)"/*) ;; *) echo 'build directory must be in the project' >&2; exit 2;; esac
-gpu=${NR_GPU:-rdna4}
-[[ -f "linux/build/arch/$gpu.sh" ]] || { echo "NR_GPU must be rdna3 or rdna4" >&2; exit 2; }
+gpu=${NR_GPU:-rdna3}
+[[ "$gpu" == rdna3 ]] || { echo "int4 network levels are only available for RDNA3" >&2; exit 2; }
 source "linux/build/arch/$gpu.sh"
 src=linux/data/CC_SILVER_AARDWOLD_OPTIMIZED-balanced/$NR_INT4_DATA
 [[ -f "$src/settings.txt" ]] || { echo "missing $src" >&2; exit 1; }
