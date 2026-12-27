@@ -220,6 +220,7 @@ lazy=("$out/vulkan_lazy_s.o" "$out/vulkan_lazy_c.o")
 # ---- package ------------------------------------------------------------------
 pkg="$out/package"
 rm -rf -- "$pkg"; mkdir -p -- "$pkg"
+cp -- LICENSE "$pkg/LICENSE"
 bash linux/build/assemble_product_data.sh "$pkg" ${model:+--silver-aardwold-model "$model"} \
     ${model:+${model_small_fp8:+--small-fp8-model "$model_small_fp8"}}
 # NR_LANG_EXTRA=<dir> (test packages only): its language files (*.txt) into dlssnr-amd/lang and its fonts with their

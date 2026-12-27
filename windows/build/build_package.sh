@@ -120,6 +120,7 @@ NR_ARCH=i686 bash windows/build/build_vulkan_loader.sh > /dev/null
 # ---- package ------------------------------------------------------------------------------------
 pkg="$out/package"
 rm -rf -- "$pkg"; mkdir -p -- "$pkg"
+cp -- LICENSE "$pkg/LICENSE"
 if [[ -n "$model" ]]; then
     bash windows/build/assemble_product_data.sh "$pkg" --silver-aardwold-model "$model" ${model_small_fp8:+--small-fp8-model "$model_small_fp8"}
 else
